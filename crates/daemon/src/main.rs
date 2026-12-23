@@ -706,7 +706,11 @@ fn unresolved(
     let queue = queue.to_ascii_uppercase();
     let found = store.forward_unresolved(&queue)?;
     if found.is_empty() {
-        println!("{queue}: every delivery's outcome is known");
+        // Only what's stored: an attempt the log shows unconfirmed, or one a
+        // hard stop cut off before its outcome was written, isn't here.
+        println!(
+            "{queue}: no stored unresolved entries (check the log too:              forwarding.unconfirmed, smtp.outcome_unknown)"
+        );
         return Ok(ExitCode::SUCCESS);
     }
     println!("{queue}: {} deliveries with an unconfirmed outcome", found.len());

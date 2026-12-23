@@ -385,6 +385,17 @@ fn import_message(
     if let Some(v) = h.get("X-BBS-Hold") {
         *report.holds.entry(v.to_string()).or_default() += 1;
     }
+    // Held for something other than a loop: its release routes it, since
+    // JNOS's queue isn't carried over. JNOS's forwarding marks say which
+    // partners already have it.
+    let route_on_release = hold.as_ref().is_some_and(|h| !matches!(h, Hold::Loop));
+    let forwarded: Vec<String> = h
+        .get_all("X-Forwarded-To")
+        .flat_map(|v| v.split([',', ' ']))
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(String::from)
+        .collect();
 
     let mut bid = match h.get("Message-Id").and_then(headers::bid_from_message_id) {
         Some(b) => match b.parse::<Bid>() {
@@ -419,6 +430,9 @@ fn import_message(
         let same_area = bids_in_this_area.contains(b);
         if raw == m.raw && !same_area && same_envelope(tx, existing, m.envelope)? {
             tx.add_to_area(existing, area_id, hold.as_ref())?;
+            if route_on_release {
+                tx.mark_import_release(existing, &forwarded)?;
+            }
             bids_in_this_area.insert(b.clone());
             report.cross_posted += 1;
             report.with_bid += 1;
@@ -451,6 +465,9 @@ fn import_message(
         origin: ORIGIN.into(),
     })?;
     tx.add_to_area(id, area_id, hold.as_ref())?;
+    if route_on_release {
+        tx.mark_import_release(id, &forwarded)?;
+    }
     if let Some(b) = bid {
         let seen = received_at.or(date_sent).unwrap_or_else(|| jiff::Timestamp::now().as_second());
         tx.record_bid(&b, seen, ORIGIN)?;

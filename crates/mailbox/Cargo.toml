@@ -30,6 +30,7 @@ qrcode = { version = "0.15.0", default-features = false }
 
 [dev-dependencies]
 ferrite-config.workspace = true
+ferrite-import.workspace = true
 ferrite-routing.workspace = true
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "test-util"] }
 tempfile = "3.27.0"

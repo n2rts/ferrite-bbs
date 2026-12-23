@@ -74,22 +74,30 @@ pub fn directory(store: &Store) -> Result<Directory, StoreError> {
     })
 }
 
-/// What a release routed: each imported message, with the queues it went to.
-pub type Routed = Vec<(i64, Vec<String>)>;
+/// What a release did beyond releasing: the imported messages it routed,
+/// with the queues each went to, and those it set aside for the sysop.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Routed {
+    pub routed: Vec<(i64, Vec<String>)>,
+    /// Each with why it wasn't routed.
+    pub review: Vec<(i64, String)>,
+}
 
 /// Releases held messages with `release` and, in the same transaction,
-/// routes the imported ones among them that have no deliveries yet.
+/// routes the mail among them that was imported held from JNOS.
 ///
 /// `import-jnos` brings messages over without their deliveries (JNOS's
-/// queues aren't carried over), so a message JNOS held, imported held,
-/// would otherwise release to nothing. Only those are routed: a message
-/// ferrite stored has its deliveries already (held ones, which the release
-/// sends), a loop's release only files it, and once routed a message has
-/// deliveries, so another held copy's release (in this call or a later
-/// one) routes nothing more. A delivery to a station already in the
-/// message's R: lines is left out: it has been there. Returns the releases,
-/// and each routed message with the queues it went to. Every release path
-/// (one message, all, the web) comes through here.
+/// queues aren't carried over), so mail JNOS was holding would otherwise
+/// release to nothing. What's routed is what the import marked: a message
+/// it found held for something other than a loop (`Tx::mark_import_release`),
+/// never ordinary history or a loop, and never mail ferrite stored itself
+/// (which has its deliveries from the start). The mark is used once, when
+/// the message's last held copy is released, whatever comes of it: routed;
+/// local (a loop's release, or no deliveries); refused (its last held copy
+/// killed instead); or set aside for review when it has no BID or no
+/// destination, rather than sent on under a new identity. Partners JNOS had
+/// already forwarded it to, and stations in its R: lines, are left out.
+/// Every release path (one message, all, the web) comes through here.
 pub fn release_and_route<F>(
     store: &mut Store,
     rules: &PostRules,
@@ -98,42 +106,82 @@ pub fn release_and_route<F>(
 where
     F: FnOnce(&Tx<'_>) -> Result<Vec<ferrite_store::Released>, StoreError>,
 {
+    use ferrite_store::ImportRelease;
     let router = Router::new((*rules.routes).clone(), rules.station.clone(), directory(store)?);
     store.transaction(|tx| {
         let released = release(tx)?;
-        let mut routed = Vec::new();
-        for r in released.iter().filter(|r| !r.was_loop) {
-            let Some(m) = tx.unrouted_import(r.message_id)? else { continue };
-            let (Some(to), Some(kind)) = (m.to_addr.as_deref(), m.kind) else { continue };
+        let mut out = Routed::default();
+        for r in &released {
+            if r.was_loop {
+                // A loop is only filed, now and on any later release.
+                tx.settle_import_release(r.message_id, ImportRelease::Local, Some("a loop"))?;
+                continue;
+            }
+            let Some(m) = tx.due_import_release(r.message_id)? else { continue };
+            let (Some(to), Some(kind), Some(_)) = (m.to_addr.as_deref(), m.kind, m.bid.as_deref())
+            else {
+                let why = "no BID, type, or To: not sent on under a new identity".to_string();
+                tx.settle_import_release(r.message_id, ImportRelease::Review, Some(&why))?;
+                out.review.push((r.message_id, why));
+                continue;
+            };
             let routed_to = router.route(&Input {
                 to,
                 from: m.from_addr.as_deref(),
                 kind: MessageType::from_letter(kind),
                 received_from: None,
             });
-            let Outcome::Delivered { deliveries, .. } = routed_to.outcome else { continue };
+            let deliveries = match routed_to.outcome {
+                Outcome::Delivered { deliveries, .. } => deliveries,
+                Outcome::Refused { by } => {
+                    let why = format!("the rules refuse it now ({by})");
+                    tx.settle_import_release(r.message_id, ImportRelease::Review, Some(&why))?;
+                    out.review.push((r.message_id, why));
+                    continue;
+                }
+                Outcome::Failed { reason } => {
+                    let why = format!("it doesn't route now ({reason})");
+                    tx.settle_import_release(r.message_id, ImportRelease::Review, Some(&why))?;
+                    out.review.push((r.message_id, why));
+                    continue;
+                }
+            };
             let been = rline_calls(&m.raw);
             let mut queues = Vec::new();
             for d in deliveries {
-                if been.iter().any(|c| c.eq_ignore_ascii_case(&d.queue)) {
+                let done_before = m.forwarded.iter().chain(&been).any(|c| {
+                    let base = c.split('-').next().unwrap_or(c);
+                    base.eq_ignore_ascii_case(d.queue.split('-').next().unwrap_or(&d.queue))
+                });
+                if done_before {
                     continue;
                 }
                 tx.queue_delivery(r.message_id, &d.queue, d.to.as_deref(), false)?;
                 queues.push(d.queue);
             }
-            routed.push((r.message_id, queues));
+            let how = if queues.is_empty() { ImportRelease::Local } else { ImportRelease::Routed };
+            tx.settle_import_release(r.message_id, how, None)?;
+            if !queues.is_empty() {
+                out.routed.push((r.message_id, queues));
+            }
         }
-        Ok((released, routed))
+        Ok((released, out))
     })
 }
 
-/// Logs what [`release_and_route`] routed, once its transaction has
-/// committed.
-pub fn log_routed(routed: &[(i64, Vec<String>)]) {
-    for (message_id, queued) in routed {
+/// Logs what [`release_and_route`] routed and set aside, once its
+/// transaction has committed.
+pub fn log_routed(r: &Routed) {
+    for (message_id, queued) in &r.routed {
         tracing::info!(
             event = "message.routed_on_release", message_id, queued = %LogList(queued),
             "message: routed on release (imported without its deliveries)"
+        );
+    }
+    for (message_id, why) in &r.review {
+        tracing::warn!(
+            event = "message.release_needs_review", message_id, reason = %why,
+            "message: released, but not sent on; the sysop should decide"
         );
     }
 }

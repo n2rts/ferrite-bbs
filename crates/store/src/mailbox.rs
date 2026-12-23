@@ -161,13 +161,38 @@ pub struct Released {
 /// their deliveries: JNOS's queues aren't carried over.
 pub const IMPORT_ORIGIN: &str = "import:jnos";
 
-/// What routing a stored message needs (see [`Tx::unrouted_import`]).
+/// A message imported held whose last held copy has been released: what
+/// routing it needs (see [`Tx::due_import_release`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unrouted {
+    pub bid: Option<String>,
     pub kind: Option<char>,
     pub to_addr: Option<String>,
     pub from_addr: Option<String>,
     pub raw: Vec<u8>,
+    /// Partners JNOS had already forwarded it to.
+    pub forwarded: Vec<String>,
+}
+
+/// How an imported held message's release was settled (see
+/// [`Tx::settle_import_release`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportRelease {
+    Routed,
+    Local,
+    Refused,
+    Review,
+}
+
+impl ImportRelease {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Routed => "routed",
+            Self::Local => "local",
+            Self::Refused => "refused",
+            Self::Review => "review",
+        }
+    }
 }
 
 /// What [`Tx::copy_or_move`] did.
@@ -1035,6 +1060,21 @@ impl Tx<'_> {
         )?;
         if hold.is_some() {
             self.settle_held(message_id, true)?;
+            // Its last held copy killed: an imported message is refused, not
+            // routed by some later release of another copy.
+            let still_held: bool = self.tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM message_areas WHERE message_id = ?1
+                                AND killed_at IS NULL AND hold_reason IS NOT NULL)",
+                [message_id],
+                |r| r.get(0),
+            )?;
+            if !still_held {
+                self.settle_import_release(
+                    message_id,
+                    ImportRelease::Refused,
+                    Some("its last held copy was killed"),
+                )?;
+            }
         }
         Ok(true)
     }
@@ -1150,29 +1190,83 @@ impl Tx<'_> {
         Ok(Some(Released { message_id, was_uid: uid, uid: now, was_loop }))
     }
 
-    /// An imported message with no deliveries at all, and what routing it
-    /// needs; `None` for any other. A message ferrite stored has its
-    /// deliveries from the start (held ones wait for a release), and once
-    /// an imported one has been routed it has them too, so this is true of
-    /// a message once.
-    pub fn unrouted_import(&self, message_id: i64) -> Result<Option<Unrouted>> {
+    /// Records that an imported message was held in JNOS for something other
+    /// than a loop, so its release routes it (JNOS's queues aren't carried
+    /// over): the import calls this, and nothing else does. `forwarded`:
+    /// the partners JNOS had already sent it to. A second call (the same
+    /// message held in another area) adds their marks to the first's.
+    pub fn mark_import_release(&self, message_id: i64, forwarded: &[String]) -> Result<()> {
+        let mut all: Vec<String> = self
+            .tx
+            .query_row(
+                "SELECT forwarded FROM import_release WHERE message_id = ?1",
+                [message_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|f| f.lines().map(String::from).collect())
+            .unwrap_or_default();
+        for f in forwarded {
+            let f = f.trim().to_ascii_uppercase();
+            if !f.is_empty() && !all.contains(&f) {
+                all.push(f);
+            }
+        }
+        self.tx.execute(
+            "INSERT INTO import_release (message_id, forwarded) VALUES (?1, ?2)
+             ON CONFLICT (message_id) DO UPDATE SET forwarded = excluded.forwarded",
+            params![message_id, all.join("\n")],
+        )?;
+        Ok(())
+    }
+
+    /// An imported held message that is due to be routed now: marked by the
+    /// import, not settled yet, and with no live copy still held (it waits
+    /// for the last). `None` for any other.
+    pub fn due_import_release(&self, message_id: i64) -> Result<Option<Unrouted>> {
         Ok(self
             .tx
             .query_row(
-                "SELECT kind, to_addr, from_addr, raw FROM messages m
-                 WHERE id = ?1 AND origin = ?2
-                   AND NOT EXISTS (SELECT 1 FROM forward_queue q WHERE q.message_id = m.id)",
-                params![message_id, IMPORT_ORIGIN],
+                "SELECT m.bid, m.kind, m.to_addr, m.from_addr, m.raw, i.forwarded
+                 FROM import_release i JOIN messages m ON m.id = i.message_id
+                 WHERE i.message_id = ?1 AND i.state = 'due'
+                   AND NOT EXISTS (SELECT 1 FROM message_areas a
+                                   WHERE a.message_id = i.message_id AND a.killed_at IS NULL
+                                     AND a.hold_reason IS NOT NULL)",
+                [message_id],
                 |r| {
                     Ok(Unrouted {
-                        kind: r.get::<_, Option<String>>(0)?.and_then(|k| k.chars().next()),
-                        to_addr: r.get(1)?,
-                        from_addr: r.get(2)?,
-                        raw: r.get(3)?,
+                        bid: r.get(0)?,
+                        kind: r.get::<_, Option<String>>(1)?.and_then(|k| k.chars().next()),
+                        to_addr: r.get(2)?,
+                        from_addr: r.get(3)?,
+                        raw: r.get(4)?,
+                        forwarded: r
+                            .get::<_, String>(5)?
+                            .lines()
+                            .filter(|l| !l.is_empty())
+                            .map(String::from)
+                            .collect(),
                     })
                 },
             )
             .optional()?)
+    }
+
+    /// Settles an imported held message's release, once: a row that's due
+    /// becomes `how`, with `note`. Returns whether it was due.
+    pub fn settle_import_release(
+        &self,
+        message_id: i64,
+        how: ImportRelease,
+        note: Option<&str>,
+    ) -> Result<bool> {
+        Ok(self.tx.execute(
+            "UPDATE import_release SET state = ?2, note = ?3,
+                    settled_at = CAST(strftime('%s', 'now') AS INTEGER)
+             WHERE message_id = ?1 AND state = 'due'",
+            params![message_id, how.as_str(), note],
+        )? > 0)
     }
 
     /// Releases every held message in an area whose hold reason is `reason`, or

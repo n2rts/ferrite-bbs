@@ -1351,7 +1351,7 @@ async fn held_action(State(web): State<Web>, headers: HeaderMap, body: String) -
                         }
                         Ok(done)
                     })
-                    .map(|done| (done, Vec::new()));
+                    .map(|done| (done, Default::default()));
             }
             let mut done = Vec::new();
             let (_, routed) = ferrite_mailbox::deliver::release_and_route(s, &rules, |tx| {

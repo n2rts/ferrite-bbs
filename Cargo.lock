@@ -860,6 +860,7 @@ dependencies = [
  "ferrite-config",
  "ferrite-convers",
  "ferrite-core",
+ "ferrite-import",
  "ferrite-net",
  "ferrite-routing",
  "ferrite-store",

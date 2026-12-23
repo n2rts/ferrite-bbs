@@ -150,7 +150,7 @@ every mailbox command).
 | Accounts (`ftpusers`, `users.dat`) | Implemented | |
 | Read state | Missing | JNOS's per-user files aren't read |
 | Mail waiting to forward, or to go out by SMTP | Missing | Messages are imported, their pending deliveries aren't: drain JNOS's queues before cutover |
-| Mail held in JNOS | Implemented | Imported as held without deliveries; releasing one (BBS, web, one or all) routes it then, once, never back to a station in its R: lines, and never a loop's |
+| Mail held in JNOS | Implemented | The import marks what JNOS held (not loops, not history); releasing its last held copy routes it once, leaving out the partners JNOS had forwarded it to and stations in its R: lines; no BID or no destination sets it aside for the sysop. A kill of the last held copy refuses it |
 | Rollback: what ferrite sent | Partial | A delivery marked sent can be a partner's refusal or duplicate; reconcile by BID before reposting anything to JNOS |
 
 ## 8. Running the station

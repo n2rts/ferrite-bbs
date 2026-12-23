@@ -144,6 +144,7 @@ mailbox.sysop_wrong_code
 mailbox.unkilled
 message.held
 message.not_stored
+message.release_needs_review
 message.routed_on_release
 message.stored
 netrom.circuit_closed

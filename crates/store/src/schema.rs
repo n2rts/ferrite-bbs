@@ -256,4 +256,21 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         locked_until INTEGER
     );
     "#,
+    // 14: mail imported held from JNOS, which its release routes (JNOS's
+    // queues aren't carried over). A row only for a message the import found
+    // held for something other than a loop, so ordinary history and loops
+    // never route. It's due until the message's last held copy is released,
+    // then settled once: routed, local (a loop's release, or only local
+    // deliveries), refused (its last held copy killed), or review (no BID or
+    // no destination: not sent under a new identity).
+    r#"
+    CREATE TABLE import_release (
+        message_id INTEGER PRIMARY KEY REFERENCES messages (id),
+        state      TEXT NOT NULL DEFAULT 'due',
+        -- Partners JNOS had already forwarded it to (X-Forwarded-To), a line each.
+        forwarded  TEXT NOT NULL DEFAULT '',
+        settled_at INTEGER,
+        note       TEXT
+    );
+    "#,
 ];
