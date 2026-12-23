@@ -17,3 +17,13 @@ pub mod wp;
 pub use deliver::{Filed, Post, PostError, PostRules, Posted, post, post_all};
 pub use session::{Context, Ended, Identity, NodeInfo, SID, SID_B1, run};
 pub use terminal::Terminal;
+
+/// The span every log line of one connection is in (for the web, one
+/// request): `conn` is a number that's new for each since the daemon
+/// started, with the `service` and the far end's address, so one
+/// connection's lines can be picked out from the rest.
+pub fn connection_span(service: &str, peer: &str) -> tracing::Span {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let conn = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    tracing::info_span!("conn", conn, service, peer)
+}

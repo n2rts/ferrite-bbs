@@ -72,7 +72,9 @@ impl Server {
         peer: SocketAddr,
     ) -> io::Result<()> {
         let conn = Conn { server: self.clone(), peer, user: None, channels: HashMap::new() };
-        let running = russh::server::run_stream(self.config.clone(), stream, conn)
+        // start_stream, not run_stream: the session runs in this task, so
+        // its log lines are in the connection's span.
+        let (_handle, running) = russh::server::start_stream(self.config.clone(), stream, conn)
             .await
             .map_err(io::Error::other)?;
         running.await.map_err(io::Error::other)
@@ -244,23 +246,21 @@ impl russh::server::Handler for Conn {
             SshTerminal::new(rx, handle.clone(), channel, chan.pty, format!("ssh {}", self.peer))
                 .with_size(chan.size.clone());
         let (cx, peer) = (self.server.mailbox.clone(), self.peer);
-        tokio::spawn(async move {
-            let started = std::time::Instant::now();
+        // The BBS session, carrying the connection's span into its own task.
+        let bbs = async move {
             let mut term = term;
             match ferrite_mailbox::run(&mut term, &cx, Identity::Account(user)).await {
                 Ok(Ended::Forwarding { login, .. }) => {
                     tracing::info!(%peer, user = login, "ssh: forwarding isn't offered over SSH");
                 }
-                Ok(ended) => tracing::info!(
-                    %peer, reason = ended.reason(), duration_secs = started.elapsed().as_secs(),
-                    "ssh: session ended"
-                ),
-                Err(e) => tracing::debug!(%peer, error = %e, "ssh: session ended with an error"),
+                Ok(ended) => tracing::info!(%peer, reason = ended.reason(), "ssh: session ended"),
+                Err(e) => tracing::info!(%peer, error = %e, "ssh: session ended with an error"),
             }
             let _ = handle.exit_status_request(channel, 0).await;
             let _ = handle.eof(channel).await;
             let _ = handle.close(channel).await;
-        });
+        };
+        tokio::spawn(tracing::Instrument::in_current_span(bbs));
         session.channel_success(channel)
     }
 

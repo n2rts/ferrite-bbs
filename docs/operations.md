@@ -425,7 +425,8 @@ or JSON.
 Every line is a message that names what happened, `component: event`
 (`forwarding: confirmed`, `login: failed`), and named fields: `peer` for a
 connection's far end, `user` for the account acting, `message_id` and `bid`
-for a message, `reason` and `error` for why, durations in `_secs`. The same
+for a message, `reason` and `error` for why, `outcome` (`ok` or `failed`)
+and `duration_ms` where something ends, other times in `_secs`. The same
 name always means the same thing, in every service; `docs/logging.md` lists
 them all. To follow a field in JSON: `journalctl -u ferrite-bbs -o cat | jq
 'select(.fields.bid == "1V4_Q1ABC")'`.
@@ -454,14 +455,19 @@ submission to the partner's confirmation. Internet mail logs `smtp: sent`,
 `not sent` (with the next retry), or `rejected`, per recipient, by the
 stored line's `message_id`.
 
-**Sessions.** Each forwarding session's lines, its summary at the end
-included, carry a `forward{session=N partner=... direction=call|answer}`
-prefix, so one session's lines can be told from another's. A call out
-logs which `connect` line it used (`attempt` of `connects`) and its `local`
-and `peer` addresses. `forwarding: session done` counts what was sent and
-received, with the session's `duration_secs`. The BBS's own sessions
-(telnet, plain TCP, SSH, NET/ROM) end with `session ended`, its `reason`,
-and `duration_secs`.
+**Connections and sessions.** Every connection's lines, in every service
+(and each NET/ROM circuit's session, and each web request), carry a
+`conn{conn=N service=... peer=...}` prefix, so one connection's lines can
+be picked out: `grep 'conn{conn=42 '`. Each ends with `daemon: connection
+closed`, its `outcome` (`ok`, or `failed` with the `error`), and
+`duration_ms`. The BBS's own sessions also log why they ended (`session
+ended`, with a `reason`: bye, idle timeout, ...).
+
+A forwarding session's lines, its summary at the end included, also carry
+a `forward{session=N partner=... direction=call|answer}` prefix. A call
+out logs which `connect` line it used (`attempt` of `connects`) and its
+`local` and `peer` addresses. `forwarding: session ended` gives its
+`outcome`, counts what was sent and received, and its `duration_ms`.
 
 **Failed logins.** Every service logs `login: failed` at warn, with the
 `service`, the `peer`, the `login` tried, and the `reason` (no such account,

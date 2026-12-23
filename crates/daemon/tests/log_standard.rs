@@ -2,6 +2,8 @@
 //! message is a constant `component: what happened`, and its fields are
 //! from the page's table (a list's only, by `Debug`). Each documented field
 //! is used somewhere, so the table doesn't collect names nobody logs.
+//! Spans too: a span's name must be one the page describes, and its fields
+//! from the table.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -61,6 +63,8 @@ fn sources() -> Vec<PathBuf> {
 struct Call {
     line: usize,
     args: Vec<String>,
+    /// A span (`info_span!`), whose first argument is its name.
+    span: bool,
 }
 
 /// The calls in a file, skipping its `#[cfg(test)]` module (test code may
@@ -73,13 +77,19 @@ fn calls(text: &str) -> Vec<Call> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     for level in ["trace", "debug", "info", "warn", "error"] {
-        let needle = format!("tracing::{level}!(");
-        let mut from = 0;
-        while let Some(i) = text[from..].find(&needle) {
-            let start = from + i + needle.len();
-            let (args, end) = split_args(bytes, start);
-            out.push(Call { line: text[..start].matches('\n').count() + 1, args });
-            from = end;
+        for span in [false, true] {
+            let needle = if span {
+                format!("tracing::{level}_span!(")
+            } else {
+                format!("tracing::{level}!(")
+            };
+            let mut from = 0;
+            while let Some(i) = text[from..].find(&needle) {
+                let start = from + i + needle.len();
+                let (args, end) = split_args(bytes, start);
+                out.push(Call { line: text[..start].matches('\n').count() + 1, args, span });
+                from = end;
+            }
         }
     }
     out.sort_by_key(|c| c.line);
@@ -147,6 +157,7 @@ fn field(arg: &str) -> Option<(String, bool)> {
 #[test]
 fn every_log_line_follows_the_standard() {
     let (components, fields) = standard();
+    let doc = std::fs::read_to_string(root().join("docs/logging.md")).unwrap();
     let mut used = BTreeSet::new();
     let mut wrong = Vec::new();
     for path in sources() {
@@ -154,6 +165,21 @@ fn every_log_line_follows_the_standard() {
         let rel = path.strip_prefix(root()).unwrap_or(&path).display().to_string();
         for call in calls(&text) {
             let at = format!("{rel}:{}", call.line);
+            if call.span {
+                let name = call.args.first().map_or("", |a| a.trim_matches('"'));
+                if !doc.contains(&format!("`{name}` span")) {
+                    wrong.push(format!("{at}: span `{name}` isn't in docs/logging.md"));
+                }
+                for arg in call.args.iter().skip(1) {
+                    match field(arg) {
+                        Some((f, _)) if fields.contains_key(&f) => {
+                            used.insert(f);
+                        }
+                        _ => wrong.push(format!("{at}: span field {arg} isn't in docs/logging.md")),
+                    }
+                }
+                continue;
+            }
             let Some(m) = call.args.iter().position(|a| a.starts_with('"')) else {
                 wrong.push(format!("{at}: no constant message"));
                 continue;
@@ -186,7 +212,6 @@ fn every_log_line_follows_the_standard() {
             }
         }
     }
-    // The forwarding span's fields are documented under Correlation.
     for unused in fields.keys().filter(|f| !used.contains(*f)) {
         wrong.push(format!("docs/logging.md: `{unused}` is never logged"));
     }

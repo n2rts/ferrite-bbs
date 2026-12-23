@@ -19,6 +19,9 @@ source and checks it against this page, including the field table below.
   and no arguments after the message.
 - **A message is a name.** Changing one changes the interface: if
   `docs/operations.md` lists it, update it there too.
+- **The message is the event.** There's no separate `event` field: it
+  would only repeat the message, which is already constant and names one
+  kind of event. In JSON it's `fields.message`.
 
 Components: `admin`, `aprs-is`, `ax25`, `axip`, `config`, `convers`,
 `daemon`, `expiry`, `forwarding`, `http`, `https`, `imap`, `irc`, `login`,
@@ -39,17 +42,32 @@ Components: `admin`, `aprs-is`, `ax25`, `axip`, `config`, `convers`,
 - Strings, addresses, and errors by `Display` (`%`); numbers and booleans
   as they are.
 - `Debug` (`?`) only for fields the table calls a list.
-- Durations in whole seconds, in a field ending `_secs`. Times as RFC 3339.
+- How long something took that just ended (a connection, a session):
+  `duration_ms`, milliseconds. Other spans of time in whole seconds, in a
+  field ending `_secs`. Times as RFC 3339.
 - Counts are plural nouns (`messages`, `entries`), never `n`.
 - **Never** passwords, authentication tokens, one-time codes, message
   bodies, or subjects. SSH keys by fingerprint.
 
+- A line that ends a connection or session has an `outcome`: `ok`, or
+  `failed` with the `error`.
+
 ## Correlation
 
-A forwarding session's lines are inside a `forward` span, with the fields
-`session` (a number, one per session), `partner`, and `direction` (`call`
-or `answer`). Lines about a connection carry `peer`; lines about a
-message carry `message_id`, and `bid` where it has one.
+Every connection's lines are inside a `conn` span: `conn` (a number, new
+for each since the daemon started), `service`, and `peer`. That's every
+TCP service, each NET/ROM circuit's session, and, for the web, each
+request. The listener ends each connection with `daemon: connection
+closed`, its `outcome`, and `duration_ms`.
+
+A forwarding session's lines are inside a `forward` span too (inside the
+connection's, when the partner called in): `session` (a number, one per
+session), `partner`, and `direction` (`call` or `answer`). It ends with
+`forwarding: session ended`.
+
+Lines about a message carry `message_id`, and `bid` where it has one, in
+every service, so one message can be followed from where it was stored to
+where it went.
 
 ## Fields
 
@@ -125,6 +143,7 @@ of value gets a row here first.
 
 | Field | Value | Meaning |
 |---|---|---|
+| `outcome` | string | How a connection or session ended: `ok` or `failed` |
 | `reason` | string | Why: a refusal, a hold, a session's end, something dropped. A short stable phrase |
 | `error` | string | An error, as it describes itself |
 | `removed` | boolean | Whether something was there to remove |
@@ -151,7 +170,7 @@ of value gets a row here first.
 
 | Field | Value | Meaning |
 |---|---|---|
-| `duration_secs` | number | How long a session or connection lasted |
+| `duration_ms` | number | How long a connection or session lasted, in milliseconds |
 | `retry_in_secs` | number | When the next try is due |
 | `failed_for_secs` | number | How long something has been failing (or had failed, once it works again) |
 | `over_secs` | number | The time a count covers |
@@ -180,3 +199,11 @@ of value gets a row here first.
 | `line` | string | A protocol line, as received |
 | `max_bytes` | number | A length limit |
 | `pid` | number | An AX.25 protocol id |
+
+### Span fields
+
+| Field | Value | Meaning |
+|---|---|---|
+| `conn` | number | A connection, in the `conn` span |
+| `session` | number | A forwarding session, in the `forward` span |
+| `direction` | string | A forwarding session's: `call` or `answer` |

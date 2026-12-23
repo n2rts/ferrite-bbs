@@ -14,7 +14,8 @@ use crate::registry::{ListenerInfo, ListenerState, Registry};
 /// Serves `name` on `addr` until `stop` turns true. Each permitted connection is
 /// shown in `status` while `handle` runs. The listener is in `status`, as
 /// starting, as soon as this is called, so the daemon isn't ready until it
-/// has bound (F61).
+/// has bound (F61). Each connection runs in its own span
+/// ([`ferrite_mailbox::connection_span`]), and its result is its last line.
 pub fn serve<F, Fut>(
     name: &'static str,
     addr: SocketAddr,
@@ -25,7 +26,7 @@ pub fn serve<F, Fut>(
 ) -> impl Future<Output = ()> + Send + 'static
 where
     F: Fn(TcpStream, SocketAddr) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = ()> + Send + 'static,
+    Fut: Future<Output = std::io::Result<()>> + Send + 'static,
 {
     registry.set_listener(ListenerInfo {
         name: name.into(),
@@ -45,7 +46,7 @@ async fn run<F, Fut>(
     handle: F,
 ) where
     F: Fn(TcpStream, SocketAddr) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = ()> + Send + 'static,
+    Fut: Future<Output = std::io::Result<()>> + Send + 'static,
 {
     let record = |state| {
         registry.set_listener(ListenerInfo {
@@ -103,15 +104,31 @@ async fn run<F, Fut>(
                     let _ = stream.set_nodelay(true);
                     let (handle, registry) = (handle.clone(), registry.clone());
                     tokio::spawn(async move {
+                        use tracing::Instrument;
                         let _ticket = ticket;
                         let _guard = registry.session(name, &peer.to_string());
-                        handle(stream, peer).await;
+                        let span = ferrite_mailbox::connection_span(name, &peer.to_string());
+                        let started = std::time::Instant::now();
+                        let result = handle(stream, peer).instrument(span.clone()).await;
+                        span.in_scope(|| log_closed(&result, started));
                     });
                 }
                 Err(e) => tracing::warn!(service = name, error = %e, "daemon: accept failed"),
             },
             _ = stop.wait_for(|s| *s) => break,
         }
+    }
+}
+
+/// A connection's last line, in its span (which names the service and the
+/// peer): whether it ended normally, and how long it lasted.
+pub(crate) fn log_closed(result: &std::io::Result<()>, started: std::time::Instant) {
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match result {
+        Ok(()) => tracing::info!(outcome = "ok", duration_ms, "daemon: connection closed"),
+        Err(e) => tracing::info!(
+            outcome = "failed", error = %e, duration_ms, "daemon: connection closed"
+        ),
     }
 }
 
@@ -156,17 +173,7 @@ pub fn serve_pair<S, P, PF, T, TF>(
             permit(),
             registry.clone(),
             stop.clone(),
-            move |stream, peer| {
-                let server = server.clone();
-                async move {
-                    if let Err(e) = plain(server, stream, peer).await {
-                        tracing::debug!(
-                            %peer, error = %e, service = name,
-                            "daemon: session ended with an error",
-                        );
-                    }
-                }
-            },
+            move |stream, peer| plain(server.clone(), stream, peer),
         ));
     }
     for addr in pair.listen_tls {
@@ -181,21 +188,10 @@ pub fn serve_pair<S, P, PF, T, TF>(
             move |stream, peer| {
                 let (server, tls) = (server.clone(), tls.clone());
                 async move {
-                    match tls.accept(stream).await {
-                        Ok(s) => {
-                            if let Err(e) = secure(server, s, peer).await {
-                                tracing::debug!(
-                                    %peer, error = %e, service = tls_name,
-                                    "daemon: session ended with an error",
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            tracing::debug!(
-                                %peer, error = %e, service = tls_name, "tls: handshake failed",
-                            )
-                        }
-                    }
+                    let s = tls.accept(stream).await.map_err(|e| {
+                        std::io::Error::new(e.kind(), format!("TLS handshake failed: {e}"))
+                    })?;
+                    secure(server, s, peer).await
                 }
             },
         ));
@@ -294,5 +290,97 @@ mod tests {
         tx.send(true).unwrap();
         supervise(r.clone(), info(ListenerState::Listening), async { Ok(()) }, stop).await;
         assert_eq!(state(&r), ListenerState::Stopped);
+    }
+
+    struct Writer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Writer {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Each connection's lines are in a `conn` span of its own (its number,
+    /// service, and peer), and the listener ends each with one line: its
+    /// outcome and how long it lasted (docs/logging.md, "Correlation").
+    #[tokio::test]
+    async fn each_connection_has_its_span_and_closing_line() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // A process-wide subscriber: a thread's own default can miss spans
+        // whose callsites other tests' threads registered first. Lines are
+        // told apart by this test's service name.
+        static LOG: std::sync::OnceLock<Arc<std::sync::Mutex<Vec<u8>>>> =
+            std::sync::OnceLock::new();
+        let log = LOG.get_or_init(|| {
+            let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let w = log.clone();
+            let subscriber =
+                tracing_subscriber::fmt().json().with_writer(move || Writer(w.clone())).finish();
+            tracing::subscriber::set_global_default(subscriber).unwrap();
+            log
+        });
+
+        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let (_tx, stop) = watch::channel(false);
+        let permit = ferrite_core::Live::new(vec!["127.0.0.0/8".parse::<Cidr>().unwrap()]);
+        // A byte `x` ends normally; anything else fails.
+        let handle = |mut s: TcpStream, _| async move {
+            let mut b = [0u8];
+            s.read_exact(&mut b).await?;
+            tracing::info!(user = "Q3DEF", "mailbox: logged in");
+            if b[0] == b'x' { Ok(()) } else { Err(std::io::Error::other("boom")) }
+        };
+        tokio::spawn(serve("span-test", addr, permit, registry(), stop, handle));
+        let events = || -> Vec<serde_json::Value> {
+            let text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+            text.lines()
+                .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+                .filter(|e| e["span"]["service"] == "span-test")
+                .collect()
+        };
+        let closed = |e: &serde_json::Value| e["fields"]["message"] == "daemon: connection closed";
+        for byte in *b"xy" {
+            let mut c = loop {
+                match tokio::net::TcpStream::connect(addr).await {
+                    Ok(c) => break c,
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                }
+            };
+            c.write_all(&[byte]).await.unwrap();
+            let mut rest = Vec::new();
+            let _ = c.read_to_end(&mut rest).await;
+        }
+        for _ in 0..200 {
+            if events().iter().filter(|e| closed(e)).count() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let events = events();
+        let mut ends: Vec<_> = events.iter().filter(|e| closed(e)).collect();
+        assert_eq!(ends.len(), 2, "{events:?}");
+        ends.sort_by_key(|e| e["fields"]["outcome"] != "ok");
+        for (end, outcome) in ends.iter().zip(["ok", "failed"]) {
+            assert_eq!(end["fields"]["outcome"], outcome);
+            assert!(end["fields"]["duration_ms"].is_u64());
+            assert_eq!(end["span"]["name"], "conn");
+            assert!(end["span"]["peer"].as_str().unwrap().starts_with("127.0.0.1:"));
+        }
+        assert_eq!(ends[1]["fields"]["error"], "boom");
+        assert_ne!(ends[0]["span"]["conn"], ends[1]["span"]["conn"]);
+        // A line the session logged is in the same span as its end.
+        for end in &ends {
+            let conn = &end["span"]["conn"];
+            assert!(
+                events.iter().any(|e| e["fields"]["message"] == "mailbox: logged in"
+                    && &e["span"]["conn"] == conn),
+                "{events:?}"
+            );
+        }
     }
 }

@@ -457,7 +457,13 @@ async fn access(
     if !ferrite_config::permits(&web.permit.get(), peer.ip()) {
         return (StatusCode::FORBIDDEN, "not permitted from this network").into_response();
     }
-    next.run(req).await
+    // One request's lines share a span (axum runs each connection in a
+    // task of its own, out of reach of one per connection).
+    use tracing::Instrument;
+    let https = req.extensions().get::<Https>().is_some_and(|h| h.0);
+    let span =
+        ferrite_mailbox::connection_span(if https { "https" } else { "http" }, &peer.to_string());
+    next.run(req).instrument(span).await
 }
 
 fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {

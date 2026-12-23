@@ -782,23 +782,28 @@ impl Driver {
     }
 
     fn spawn_session(&self, mut t: CircuitTerminal, user: Address) {
+        use tracing::Instrument;
         let (cx, fwd) = (self.mailbox.clone(), self.fwd.clone());
+        let span = ferrite_mailbox::connection_span("netrom", &user.to_string());
         tokio::spawn(async move {
             let started = std::time::Instant::now();
-            let Ok(call) = user.to_string().parse::<ferrite_core::Callsign>() else {
-                let _ = t.write_text("Not a callsign.\n").await;
-                return;
-            };
-            match ferrite_mailbox::run(&mut t, &cx, Identity::Callsign(call)).await {
-                Ok(Ended::Forwarding { login, sid }) => {
-                    crate::forward::answer(&mut t, &fwd, &login, &sid).await
+            let session = async {
+                let Ok(call) = user.to_string().parse::<ferrite_core::Callsign>() else {
+                    t.write_text("Not a callsign.\n").await?;
+                    return Ok(());
+                };
+                match ferrite_mailbox::run(&mut t, &cx, Identity::Callsign(call)).await? {
+                    Ended::Forwarding { login, sid } => {
+                        crate::forward::answer(&mut t, &fwd, &login, &sid).await
+                    }
+                    ended => {
+                        tracing::info!(%user, reason = ended.reason(), "netrom: session ended")
+                    }
                 }
-                Ok(ended) => tracing::info!(
-                    %user, reason = ended.reason(), duration_secs = started.elapsed().as_secs(),
-                    "netrom: session ended"
-                ),
-                Err(e) => tracing::debug!(%user, error = %e, "netrom: session ended with an error"),
-            }
+                Ok(())
+            };
+            let result = session.instrument(span.clone()).await;
+            span.in_scope(|| crate::listen::log_closed(&result, started));
         });
     }
 

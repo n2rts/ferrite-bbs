@@ -10,23 +10,22 @@ use ferrite_mailbox::{Context, Ended, Identity};
 use ferrite_telnet::{RawTerminal, TelnetTerminal};
 use tokio::net::TcpStream;
 
-pub async fn session(stream: TcpStream, peer: SocketAddr, cx: Arc<Context>, fwd: Arc<Forwarder>) {
-    let started = std::time::Instant::now();
+pub async fn session(
+    stream: TcpStream,
+    peer: SocketAddr,
+    cx: Arc<Context>,
+    fwd: Arc<Forwarder>,
+) -> std::io::Result<()> {
     let mut t = TelnetTerminal::new(stream, format!("telnet {peer}"));
     // Ask for the window size, for paging.
-    if t.start().await.is_err() {
-        return;
-    }
-    match ferrite_mailbox::run(&mut t, &cx, Identity::Password).await {
-        Ok(Ended::Forwarding { login, sid }) => {
+    t.start().await?;
+    match ferrite_mailbox::run(&mut t, &cx, Identity::Password).await? {
+        Ended::Forwarding { login, sid } => {
             crate::forward::answer(&mut t, &fwd, &login, &sid).await
         }
-        Ok(ended) => tracing::info!(
-            %peer, reason = ended.reason(), duration_secs = started.elapsed().as_secs(),
-            "telnet: session ended"
-        ),
-        Err(e) => tracing::debug!(%peer, error = %e, "telnet: session ended with an error"),
+        ended => tracing::info!(%peer, reason = ended.reason(), "telnet: session ended"),
     }
+    Ok(())
 }
 
 /// The same over plain TCP: binary-clean, so a partner's SID can agree on
@@ -37,18 +36,14 @@ pub async fn raw_session(
     peer: SocketAddr,
     cx: Arc<Context>,
     fwd: Arc<Forwarder>,
-) {
-    let started = std::time::Instant::now();
+) -> std::io::Result<()> {
     let _ = stream.set_nodelay(true);
     let mut t = RawTerminal::new(stream, format!("tcp {peer}"));
-    match ferrite_mailbox::run(&mut t, &cx, Identity::Password).await {
-        Ok(Ended::Forwarding { login, sid }) => {
+    match ferrite_mailbox::run(&mut t, &cx, Identity::Password).await? {
+        Ended::Forwarding { login, sid } => {
             crate::forward::answer(&mut t, &fwd, &login, &sid).await
         }
-        Ok(ended) => tracing::info!(
-            %peer, reason = ended.reason(), duration_secs = started.elapsed().as_secs(),
-            "tcp: session ended"
-        ),
-        Err(e) => tracing::debug!(%peer, error = %e, "tcp: session ended with an error"),
+        ended => tracing::info!(%peer, reason = ended.reason(), "tcp: session ended"),
     }
+    Ok(())
 }

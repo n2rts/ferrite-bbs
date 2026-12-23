@@ -53,16 +53,16 @@ fn log_session_end(
     result: &std::io::Result<ferrite_fwd::Summary>,
     started: std::time::Instant,
 ) {
-    let duration_secs = started.elapsed().as_secs();
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     match result {
         Ok(s) => tracing::info!(
-            %partner, sent = s.sent, received = s.received,
+            %partner, outcome = "ok", sent = s.sent, received = s.received,
             declined_by_partner = s.declined_by_partner, declined_by_us = s.declined_by_us,
-            received_held = s.held, duration_secs, "forwarding: session done"
+            received_held = s.held, duration_ms, "forwarding: session ended"
         ),
-        Err(e) => {
-            tracing::warn!(%partner, error = %e, duration_secs, "forwarding: session failed")
-        }
+        Err(e) => tracing::warn!(
+            %partner, outcome = "failed", error = %e, duration_ms, "forwarding: session ended"
+        ),
     }
 }
 
@@ -1094,7 +1094,7 @@ mod tests {
             let far = far.clone();
             tokio::spawn(async move {
                 let (s, peer) = listener.accept().await.unwrap();
-                crate::telnet::raw_session(s, peer, cx, far).await;
+                let _ = crate::telnet::raw_session(s, peer, cx, far).await;
             })
         };
         let near = forwarder("Q1ABC", &[("Q3DEF", &format!("tcp {addr}"))]);

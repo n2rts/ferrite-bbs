@@ -97,8 +97,11 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
   Public test fixtures are synthetic, with calls mapped to `Q#XXX`.
 - **Logging** follows `docs/logging.md`: constant `component: event`
   messages, fields only from its table (one name per meaning),
-  durations in `_secs`; `daemon/tests/log_standard.rs` checks every
-  `tracing` call. No passwords, tokens, bodies, or subjects.
+  `outcome` and `duration_ms` where something ends, other times in
+  `_secs`; each connection in a `conn` span (`listen::serve`), each
+  forwarding session in a `forward` one; `daemon/tests/log_standard.rs`
+  checks every `tracing` call and span. No passwords, tokens, bodies, or
+  subjects.
 - US English in prose, comments, and docs.
 
 ## Status

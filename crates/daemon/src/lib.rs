@@ -403,7 +403,13 @@ pub async fn run_until(
             permit_for(|c| c.finger.permit.clone()),
             registry.clone(),
             stop_rx.clone(),
-            move |stream, _peer| finger::session(stream, cx.clone()),
+            move |stream, _peer| {
+                let cx = cx.clone();
+                async move {
+                    finger::session(stream, cx).await;
+                    Ok(())
+                }
+            },
         ));
     }
 
@@ -566,16 +572,7 @@ pub async fn run_until(
                 permit_for(|c| c.ssh.permit.clone()),
                 registry.clone(),
                 stop_rx.clone(),
-                move |stream, peer| {
-                    let server = server.clone();
-                    async move {
-                        if let Err(e) = server.session(stream, peer).await {
-                            tracing::debug!(
-                                %peer, error = %e, "ssh: connection ended with an error",
-                            );
-                        }
-                    }
-                },
+                move |stream, peer| server.clone().session(stream, peer),
             ));
         }
     }
