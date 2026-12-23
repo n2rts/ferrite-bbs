@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ferrite_config::{Gateway, GatewayKind};
-use ferrite_core::{Callsign, Live, MessageType};
+use ferrite_core::{Callsign, Live, LogList, MessageType};
 use ferrite_routing::{Routes, Station};
 use ferrite_store::{AreaKind, Hold, ListEntry, StoreHandle, User, UserRecord};
 
@@ -1152,7 +1152,7 @@ impl<'a> Session<'a> {
         if n > 0 {
             tracing::info!(
                 event = "mailbox.killed_read", user = %self.user.login, area = %self.area,
-                uids = ?uids, "mailbox: killed the read ones (KM)",
+                uids = %LogList(&uids), "mailbox: killed the read ones (KM)",
             );
         }
         t.write_text(&format!("{n} read message{} killed.\n", if n == 1 { "" } else { "s" })).await
@@ -1335,12 +1335,12 @@ impl<'a> Session<'a> {
             let (user, area) = (&self.user.login, &self.area);
             if copy {
                 tracing::info!(
-                    event = "mailbox.copied", %user, %area, to_area = %target, uids = ?refiled,
+                    event = "mailbox.copied", %user, %area, to_area = %target, uids = %LogList(&refiled),
                     "mailbox: copied",
                 );
             } else {
                 tracing::info!(
-                    event = "mailbox.moved", %user, %area, to_area = %target, uids = ?refiled,
+                    event = "mailbox.moved", %user, %area, to_area = %target, uids = %LogList(&refiled),
                     "mailbox: moved",
                 );
             }
@@ -1393,7 +1393,7 @@ impl<'a> Session<'a> {
             .await?;
         if done > 0 {
             tracing::info!(
-                event = "mailbox.held", user = %self.user.login, area = %self.area, uids = ?picked,
+                event = "mailbox.held", user = %self.user.login, area = %self.area, uids = %LogList(&picked),
                 messages = done, %reason, "mailbox: held",
             );
         }

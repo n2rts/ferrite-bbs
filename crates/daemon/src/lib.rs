@@ -51,7 +51,7 @@ pub fn install_reload(registry: &Arc<Registry>, reloader: &Arc<reload::Reloader>
         };
         match &result {
             Ok(m) => tracing::info!(
-                event = "daemon.configuration_reloaded", changes = %m,
+                event = "daemon.configuration_reloaded", change = %m,
                 "daemon: configuration reloaded",
             ),
             Err(e) => tracing::warn!(

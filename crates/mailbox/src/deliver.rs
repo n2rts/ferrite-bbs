@@ -5,7 +5,7 @@
 //! each partner, and record the BID. [`post_all`] does several in one
 //! transaction, all or nothing.
 
-use ferrite_core::{Bid, Callsign, MessageType};
+use ferrite_core::{Bid, Callsign, LogList, MessageType};
 use ferrite_routing::{Delivery, Directory, Filing, Input, Outcome, Router, Routes, Station};
 use ferrite_store::{AreaKind, Hold, NewMessage, Store, StoreError, Tx};
 
@@ -128,18 +128,18 @@ fn log_posted(p: &Post<'_>, posted: &Posted, prepared: &Prepared) {
         {
             tracing::warn!(
                 event = "message.held", message_id = id, bid = %posted.bid, %kind, from = p.from,
-                to = p.to, origin = p.origin, filed = ?filed, queued = ?queued, waiting = ?waiting,
+                to = p.to, origin = p.origin, filed = %LogList(&filed), queued = %LogList(queued), waiting = %LogList(&waiting),
                 reason = held, "message: held",
             )
         }
         Some(held) => tracing::info!(
             event = "message.held", message_id = id, bid = %posted.bid, %kind, from = p.from,
-            to = p.to, origin = p.origin, filed = ?filed, queued = ?queued, waiting = ?waiting,
+            to = p.to, origin = p.origin, filed = %LogList(&filed), queued = %LogList(queued), waiting = %LogList(&waiting),
             reason = held, "message: held",
         ),
         None => tracing::info!(
             event = "message.stored", message_id = id, bid = %posted.bid, %kind, from = p.from,
-            to = p.to, origin = p.origin, filed = ?filed, queued = ?queued, "message: stored",
+            to = p.to, origin = p.origin, filed = %LogList(&filed), queued = %LogList(queued), "message: stored",
         ),
     }
 }

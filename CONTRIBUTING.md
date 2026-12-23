@@ -91,9 +91,11 @@ input, and fail if it's missing. Leave them alone unless you have that data.
 - **Permissive dependencies only.** `deny.toml` lists the licenses allowed.
   Don't add one to make a build pass: that's a project decision. The release
   notices (`about.toml`) accept the same list.
-- **Log lines follow `docs/logging.md`:** a constant `component: event`
-  message, and fields only from its table (add a row for a new one). A
-  test reads every `tracing` call and checks. Never log passwords,
+- **Log lines follow `docs/logging.md`:** a stable `event` first, a
+  constant `component: what happened` message, and fields only from its
+  table (add a row for a new one). A new event goes in
+  `docs/log-events.txt`; one that's renamed or removed stays there,
+  marked `retired`. A test reads every `tracing` call and checks. Never log passwords,
   tokens, one-time codes, message bodies, or subjects.
 - **US English** in prose, comments, and docs.
 

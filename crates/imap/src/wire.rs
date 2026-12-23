@@ -197,30 +197,6 @@ impl SeqSet {
     }
 }
 
-/// Formats numbers as a compact sequence set: `1:3,5`.
-pub fn compact(mut nums: Vec<u32>) -> String {
-    nums.sort_unstable();
-    nums.dedup();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < nums.len() {
-        let start = nums[i];
-        while i + 1 < nums.len() && nums[i + 1] == nums[i] + 1 {
-            i += 1;
-        }
-        if !out.is_empty() {
-            out.push(',');
-        }
-        if nums[i] == start {
-            out.push_str(&start.to_string());
-        } else {
-            out.push_str(&format!("{start}:{}", nums[i]));
-        }
-        i += 1;
-    }
-    out
-}
-
 const MONTHS: [&str; 12] =
     ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
@@ -295,7 +271,6 @@ mod tests {
         assert!(s.contains(2) && s.contains(7) && s.contains(12) && !s.contains(8));
         assert_eq!(SeqSet::parse("*:4", 2).unwrap().0, vec![(2, 4)]);
         assert!(SeqSet::parse("0", 5).is_none());
-        assert_eq!(compact(vec![5, 1, 2, 3, 9, 10]), "1:3,5,9:10");
     }
 
     #[test]

@@ -285,23 +285,23 @@ impl Forwarder {
             let bid = m.bid.clone().unwrap_or_default();
             tracing::info!(
                 event = "forwarding.offered", %partner, proposal = %line, message_id = m.message_id,
-                "forwarding: offered",
+                %bid, "forwarding: offered",
             );
             t.write_text(&format!("{line}\n")).await?;
             let reply = read_reply(t).await?.ok_or_else(closed)?;
             let reply_up = reply.trim().to_ascii_uppercase();
             let answer = |a: &str| {
                 tracing::info!(
-                    event = "forwarding.answered", %partner, %bid, reply = %reply.trim(),
-                    answer = a, "forwarding: answered",
+                    event = "forwarding.answered", %partner, message_id = m.message_id, %bid,
+                    reply = %reply.trim(), answer = a, "forwarding: answered",
                 );
             };
             if reply_up.starts_with("OK") {
                 answer("accepted");
                 self.send_message(t, &m, partner).await?;
                 tracing::info!(
-                    event = "forwarding.transmitted", %partner, %bid, bytes = m.raw.len(),
-                    "forwarding: transmitted",
+                    event = "forwarding.transmitted", %partner, message_id = m.message_id, %bid,
+                    bytes = m.raw.len(), "forwarding: transmitted",
                 );
                 // The prompt after /EX is the partner saying it has it; one
                 // that never comes (or a session cut off by its time limit
@@ -325,8 +325,8 @@ impl Forwarder {
                 if reply_up.starts_with("REJ") { "rejected" } else { "sent" }
             } else {
                 tracing::warn!(
-                    event = "forwarding.unexpected_reply", %partner, reply = %reply.trim(),
-                    "forwarding: unexpected reply; stopping",
+                    event = "forwarding.unexpected_reply", %partner, message_id = m.message_id,
+                    %bid, reply = %reply.trim(), "forwarding: unexpected reply; stopping",
                 );
                 return Err(io::Error::other(format!("unexpected reply {:?}", reply.trim())));
             };
@@ -580,8 +580,8 @@ impl Forwarder {
             Ok(posted) => {
                 summary.received += 1;
                 tracing::info!(
-                    event = "forwarding.received", %partner, bid = %posted.bid, to = %p.to,
-                    "forwarding: received",
+                    event = "forwarding.received", %partner, message_id = posted.message_id,
+                    bid = %posted.bid, to = %p.to, "forwarding: received",
                 );
                 Ok(Receipt::Stored)
             }

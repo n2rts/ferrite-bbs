@@ -100,10 +100,13 @@ fn handle(request: &str, registry: &Registry) -> Response {
             }
         },
         Ok(Request::Audit { what, by, changes }) => {
-            tracing::info!(
-                event = "admin.cli_change", command = %what, local_user = %by, changes = ?changes,
-                "admin: changed from the command line",
-            );
+            // One line per change: a change is free text, not a list item.
+            for change in &changes {
+                tracing::info!(
+                    event = "admin.cli_change", command = %what, local_user = %by, %change,
+                    "admin: changed from the command line",
+                );
+            }
             Response::Ok { message: "logged".into() }
         }
         Err(e) => Response::Error { message: format!("bad request: {e}") },

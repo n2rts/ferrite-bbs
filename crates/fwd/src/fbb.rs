@@ -418,7 +418,7 @@ impl Forwarder {
         for (m, offer) in batch.iter().zip(&offers) {
             tracing::info!(
                 event = "forwarding.offered", %partner, proposal = %offer.line(),
-                message_id = m.message_id, "forwarding: offered",
+                message_id = m.message_id, bid = %offer.bid, "forwarding: offered",
             );
         }
         t.write_text(&lines).await?;
@@ -445,8 +445,8 @@ impl Forwarder {
                 Answer::Defer => "deferred",
             };
             tracing::info!(
-                event = "forwarding.answered", %partner, bid = %offer.bid, %answer,
-                "forwarding: answered",
+                event = "forwarding.answered", %partner, message_id = m.message_id,
+                bid = %offer.bid, %answer, "forwarding: answered",
             );
             match a {
                 Answer::Accept => {
@@ -460,8 +460,9 @@ impl Forwarder {
                     t.write_bytes(&block).await?;
                     // Not yet received: the partner's next turn confirms it.
                     tracing::info!(
-                        event = "forwarding.transmitted", %partner, bid = %offer.bid,
-                        bytes = text.len(), compressed = block.len(), "forwarding: transmitted",
+                        event = "forwarding.transmitted", %partner, message_id = m.message_id,
+                        bid = %offer.bid, bytes = text.len(), compressed = block.len(),
+                        "forwarding: transmitted",
                     );
                     unconfirmed.push((m.message_id, offer.bid.clone()));
                 }

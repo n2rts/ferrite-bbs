@@ -101,8 +101,10 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
   `outcome` and `duration_ms` where something ends, other times in
   `_secs`; each connection in a `conn` span (`listen::serve`), each
   forwarding session in a `forward` one; `daemon/tests/log_standard.rs`
-  checks every `tracing` call and span. No passwords, tokens, bodies, or
-  subjects.
+  checks every `tracing` call and span, and the event catalog
+  `docs/log-events.txt` (a renamed or removed event is marked `retired`,
+  never deleted). Lists by `LogList`, never `Debug`. Store jobs log in
+  their caller's span. No passwords, tokens, bodies, or subjects.
 - US English in prose, comments, and docs.
 
 ## Status

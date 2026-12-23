@@ -430,7 +430,10 @@ connection's far end, `user` for the account acting, `message_id` and `bid`
 for a message, `reason` and `error` for why, `outcome` (`ok` or `failed`)
 and `duration_ms` where something ends, other times in `_secs`. The same
 name always means the same thing, in every service; `docs/logging.md` lists
-them all. To follow a field in JSON: `journalctl -u ferrite-bbs -o cat | jq
+them all, and `docs/log-events.txt` every event; an event that's renamed or
+removed stays in that list marked `retired`, so check it when you upgrade if
+something watches for one. A list (the areas a message was filed in, say) is
+one comma-separated string. To follow a field in JSON: `journalctl -u ferrite-bbs -o cat | jq
 'select(.fields.bid == "1V4_Q1ABC")'`, or to count failed logins: `jq
 'select(.fields.event == "login.failed")'`.
 

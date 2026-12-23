@@ -182,6 +182,14 @@ impl StoreHandle {
     }
 
     fn send(&self, job: Job, place: OwnedSemaphorePermit) -> Result<(), StoreGone> {
+        // The caller's span goes with the job: what it logs on the store
+        // thread (a message stored, a forwarding outcome) is still in the
+        // caller's connection and session.
+        let span = tracing::Span::current();
+        let job: Job = Box::new(move |store| {
+            let _in = span.enter();
+            job(store)
+        });
         self.stats.queued.fetch_add(1, Ordering::SeqCst);
         self.jobs.send(Msg::Job(job, Instant::now(), place)).map_err(|_| {
             self.stats.queued.fetch_sub(1, Ordering::SeqCst);
@@ -269,6 +277,43 @@ impl StoreHandle {
 
 #[cfg(test)]
 mod tests {
+    /// What a job logs is in the span of the code that sent it, though it
+    /// runs on the store's own thread.
+    #[test]
+    fn a_job_logs_in_its_callers_span() {
+        use tracing::Instrument;
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let w = log.clone();
+        // Process-wide: the job runs on another thread.
+        let subscriber =
+            tracing_subscriber::fmt().json().with_writer(move || Writer(w.clone())).finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+        let store = super::StoreHandle::spawn(crate::Store::open_in_memory().unwrap());
+        let span = tracing::info_span!("conn", conn = 7u64);
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(
+            store.call(|_| tracing::info!(event = "store.test", "store: test")).instrument(span),
+        )
+        .unwrap();
+        let text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        let line = text.lines().find(|l| l.contains("store.test")).expect("logged");
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(v["span"]["conn"], 7, "{line}");
+    }
+
+    struct Writer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Writer {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     use super::*;
     use crate::Table;
 

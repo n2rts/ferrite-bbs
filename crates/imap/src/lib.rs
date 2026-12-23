@@ -38,7 +38,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use command::{Candidate, Item, Key, fetch_items, search_keys, section_bytes};
 use mime::Part;
-use wire::{SeqSet, Tok, astring, compact, internal_date, literal, literal_announced, tokenize};
+use wire::{SeqSet, Tok, astring, internal_date, literal, literal_announced, tokenize};
 
 /// RFC 3501's autologout timer is at least 30 minutes.
 const TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -1193,7 +1193,7 @@ impl Session {
         // user's own views.
         tracing::info!(
             event = "imap.expunged", peer = %self.peer, user = %user.login, %folder,
-            uids = %compact(uids.iter().map(|&u| u as u32).collect()), "imap: expunged",
+            uids = %ferrite_core::LogList(&uids), "imap: expunged",
         );
         Ok(self.forget(idx))
     }

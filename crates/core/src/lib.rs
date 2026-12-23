@@ -9,10 +9,12 @@ pub mod admission;
 pub mod base64;
 pub mod callsign;
 pub mod live;
+pub mod loglist;
 pub mod message;
 pub mod trouble;
 
 pub use address::{Address, AddressError, Classified, Classifier, Rule};
 pub use callsign::{Callsign, CallsignError};
 pub use live::Live;
+pub use loglist::LogList;
 pub use message::{Bid, BidError, MessageType};

@@ -421,6 +421,15 @@ impl Store {
         Ok(CorpusLeftOut { killed: killed.unwrap_or(0), unfiled: unfiled.unwrap_or(0) })
     }
 
+    /// A stored message's BID, if it has one (for the log's `bid`).
+    pub fn message_bid(&self, id: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT bid FROM messages WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?
+            .flatten())
+    }
+
     /// True if this BID is in the history or on a stored message.
     pub fn bid_seen(&self, bid: &str) -> Result<bool> {
         Ok(self.conn.query_row(

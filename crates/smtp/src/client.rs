@@ -182,9 +182,11 @@ impl Client {
             match self.record(&key, state, next, note.as_deref()).await {
                 Recorded::Yes => {
                     self.lock_unrecorded().remove(&key);
+                    let bid = self.bid_of(id).await;
                     tracing::info!(
                         event = "smtp.outcome_recorded_at_last",
                         message_id = id,
+                        %bid,
                         to = key.recipient.as_deref().unwrap_or(""),
                         state,
                         "smtp: outcome recorded at last",
@@ -248,12 +250,14 @@ impl Client {
             let mut note = None;
             let next = (state == "deferred").then(|| done + backoff(m.attempts));
             let (to, attempt) = (recipient(&m).unwrap_or(""), m.attempts + 1);
+            let bid = m.bid.as_deref().unwrap_or("");
             let retry_in = next.map(|n| n - done);
             match &result {
                 Attempt::Sent => {
                     tracing::info!(
                         event = "smtp.sent",
                         message_id = m.message_id,
+                        bid,
                         to,
                         attempt,
                         "smtp: sent",
@@ -261,19 +265,20 @@ impl Client {
                 }
                 Attempt::Temporary(e) => {
                     tracing::warn!(
-                        event = "smtp.not_sent", message_id = m.message_id, to, attempt,
+                        event = "smtp.not_sent", message_id = m.message_id, bid, to, attempt,
                         retry_in_secs = retry_in, error = %e, state, "smtp: not sent",
                     )
                 }
                 Attempt::Permanent(e) => {
                     tracing::warn!(
-                        event = "smtp.rejected", message_id = m.message_id, to, attempt, error = %e,
+                        event = "smtp.rejected", message_id = m.message_id, bid, to, attempt,
+                        error = %e,
                         "smtp: rejected",
                     )
                 }
                 Attempt::Unconfirmed(e) => {
                     tracing::warn!(
-                        event = "smtp.no_final_reply", message_id = m.message_id, to, attempt,
+                        event = "smtp.no_final_reply", message_id = m.message_id, bid, to, attempt,
                         retry_in_secs = retry_in, error = %e, state,
                         "smtp: no final reply after the whole message was sent; the peer may \
                          have it, so a retry may duplicate it",
@@ -286,6 +291,7 @@ impl Client {
                     tracing::error!(
                         event = "smtp.delivered_not_recorded",
                         message_id = m.message_id,
+                        bid,
                         to,
                         "smtp: delivered, but not recorded; it stays offered and won't be sent again",
                     );
@@ -353,9 +359,11 @@ impl Client {
         {
             Ok(Ok(true)) => Recorded::Yes,
             Ok(Ok(false)) => {
+                let bid = self.bid_of(id).await;
                 tracing::warn!(
                     event = "smtp.changed_in_flight",
                     message_id = id,
+                    %bid,
                     to = key.recipient.as_deref().unwrap_or(""),
                     state,
                     "smtp: outcome not recorded: the delivery changed while in flight (a sysop's \
@@ -364,14 +372,24 @@ impl Client {
                 Recorded::Superseded
             }
             Ok(Err(e)) => {
+                let bid = self.bid_of(id).await;
                 tracing::warn!(
-                    event = "smtp.outcome_not_recorded", message_id = id,
+                    event = "smtp.outcome_not_recorded", message_id = id, %bid,
                     to = key.recipient.as_deref().unwrap_or(""), state, error = %e,
                     "smtp: outcome not recorded",
                 );
                 Recorded::Failed
             }
             Err(_) => Recorded::Failed,
+        }
+    }
+
+    /// A message's BID for the log, where only its id is at hand ('' if it
+    /// has none, or the store can't say).
+    async fn bid_of(&self, id: i64) -> String {
+        match self.store.read(move |s| s.message_bid(id)).await {
+            Ok(Ok(Some(bid))) => bid,
+            _ => String::new(),
         }
     }
 
@@ -382,8 +400,9 @@ impl Client {
                 for (id, to) in found {
                     // The command that sends it again.
                     let command = format!("ferrite-bbs forward requeue {id} --to {to}");
+                    let bid = self.bid_of(id).await;
                     tracing::error!(
-                        event = "smtp.outcome_unknown", message_id = id, %to, %command,
+                        event = "smtp.outcome_unknown", message_id = id, %bid, %to, %command,
                         "smtp: delivery outcome unknown (stopped mid-delivery?); not resent",
                     );
                 }
@@ -395,8 +414,9 @@ impl Client {
         }
         if let Ok(found) = self.unresolved().await {
             for u in found.iter().filter(|u| u.state != "offered") {
+                let bid = self.bid_of(u.message_id).await;
                 tracing::warn!(
-                    event = "smtp.unresolved_from_earlier", message_id = u.message_id,
+                    event = "smtp.unresolved_from_earlier", message_id = u.message_id, %bid,
                     header_message_id = %u.msgid, to = %u.address, state = %u.state,
                     error = u.unconfirmed.as_deref().unwrap_or(""),
                     "smtp: an earlier attempt got no final reply after the whole message was \

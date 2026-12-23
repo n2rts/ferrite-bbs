@@ -241,12 +241,11 @@ fn every_log_line_follows_the_standard() {
                     wrong.push(format!("{at}: not a field: {arg}"));
                     continue;
                 };
-                match fields.get(&name) {
-                    None => wrong.push(format!("{at}: field `{name}` isn't in docs/logging.md")),
-                    Some(kind) if debug && kind != "list" => {
-                        wrong.push(format!("{at}: `{name}` by Debug, but it isn't a list"))
-                    }
-                    Some(_) => {}
+                if !fields.contains_key(&name) {
+                    wrong.push(format!("{at}: field `{name}` isn't in docs/logging.md"));
+                }
+                if debug {
+                    wrong.push(format!("{at}: `{name}` by Debug (a list is a LogList)"));
                 }
                 used.insert(name);
             }
@@ -257,6 +256,38 @@ fn every_log_line_follows_the_standard() {
     }
     for (m, events) in by_message.iter().filter(|(_, e)| e.len() > 1) {
         wrong.push(format!("message {m:?} has more than one event: {events:?}"));
+    }
+    // The catalog: every event in the source is in it, active, and every
+    // active one is in the source. A retired event stays listed.
+    let catalog = std::fs::read_to_string(root().join("docs/log-events.txt")).unwrap();
+    let (mut active, mut retired) = (BTreeSet::new(), BTreeSet::new());
+    let mut last = String::new();
+    for line in catalog.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let (name, mark) = line.split_once(' ').unwrap_or((line, ""));
+        match mark.trim() {
+            "" => active.insert(name.to_string()),
+            "retired" => retired.insert(name.to_string()),
+            other => {
+                wrong.push(format!("docs/log-events.txt: {name}: what's `{other}`?"));
+                true
+            }
+        };
+        if name <= last.as_str() {
+            wrong.push(format!("docs/log-events.txt: {name} is out of order, or twice"));
+        }
+        last = name.to_string();
+    }
+    for e in by_event.keys() {
+        if retired.contains(e) {
+            wrong.push(format!("event {e} is logged, but the catalog says it's retired"));
+        } else if !active.contains(e) {
+            wrong.push(format!("event {e} isn't in docs/log-events.txt"));
+        }
+    }
+    for e in active.iter().filter(|e| !by_event.contains_key(*e)) {
+        wrong.push(format!(
+            "docs/log-events.txt: {e} is never logged (if it's gone, mark it retired)"
+        ));
     }
     for unused in fields.keys().filter(|f| !used.contains(*f)) {
         wrong.push(format!("docs/logging.md: `{unused}` is never logged"));

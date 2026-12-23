@@ -24,6 +24,10 @@ source and checks it against this page, including the field table below.
   (`forwarding.confirmed`, `login.failed`), its component the message's.
   One event, one message, both ways. The event is what tools key on: a
   message may be reworded for people, an event name isn't changed.
+- **Every event is in `docs/log-events.txt`**, the catalog, and the test
+  holds the source to it. A new event is added there. One that goes away,
+  or is renamed, stays there marked `retired`: a rename can't happen
+  without saying so, and anyone watching for the old name can be told.
 
 Components: `admin`, `aprs-is`, `ax25`, `axip`, `config`, `convers`,
 `daemon`, `expiry`, `forwarding`, `http`, `https`, `imap`, `irc`, `login`,
@@ -43,7 +47,11 @@ Components: `admin`, `aprs-is`, `ax25`, `axip`, `config`, `convers`,
 
 - Strings, addresses, and errors by `Display` (`%`); numbers and booleans
   as they are.
-- `Debug` (`?`) only for fields the table calls a list.
+- Never by `Debug` (`?`): it gives Rust's notation, not data.
+- A list (the table says which) as one string of comma-separated items,
+  `general,tech`, with `%ferrite_core::LogList(&items)`. `tracing` has no
+  stable way to record an array, so the same string goes to text and
+  JSON; split it at commas. An item never holds a comma.
 - How long something took that just ended (a connection, a session):
   `duration_ms`, milliseconds. Other spans of time in whole seconds, in a
   field ending `_secs`. Times as RFC 3339.
@@ -196,7 +204,7 @@ of value gets a row here first.
 | `worker` | string | A background worker, by name |
 | `operation` | string | Which operation failed |
 | `command` | string | A command: one that was run, or one to run |
-| `changes` | list | What a change changed |
+| `change` | string | What a change changed, in words |
 | `roles` | string | An account's roles |
 | `warning` | string | A warning about the configuration |
 | `line` | string | A protocol line, as received |
