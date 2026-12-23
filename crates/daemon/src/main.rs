@@ -442,22 +442,35 @@ fn check_config(config_path: PathBuf, database: bool) -> anyhow::Result<ExitCode
                             eprintln!("warning: partner {}: {}", p.call, not_local(s));
                         }
                         let source = loaded.config.forward.source;
-                        match ferrite_daemon::forward::describe_connect(p, login, node, source) {
-                            Ok(how) => {
-                                println!("  partner   {}: {how}{relay}", p.call);
-                                if p.relay && how.starts_with("NET/ROM") {
-                                    eprintln!(
-                                        "warning: partner {}: relay = true is for a JNOS \
-                                         relaying under this station's call; on the air, \
-                                         ferrite must add its own R: line, so take it out",
-                                        p.call
-                                    );
-                                }
+                        // Each connect line: the usable ones in order (the
+                        // first, then its alternates), a warning for each
+                        // that isn't.
+                        let ways =
+                            ferrite_daemon::forward::describe_connect(p, login, node, source);
+                        if ways.is_empty() {
+                            println!(
+                                "  partner   {}: no connect line: waits to be called{relay}",
+                                p.call
+                            );
+                        } else if ways.iter().all(Result::is_err) {
+                            println!("  partner   {}: can't call out{relay}", p.call);
+                        }
+                        for (i, how) in ways.iter().flatten().enumerate() {
+                            match i {
+                                0 => println!("  partner   {}: {how}{relay}", p.call),
+                                _ => println!("            then {how}"),
                             }
-                            Err(problem) => {
-                                println!("  partner   {}: can't call out{relay}", p.call);
-                                eprintln!("warning: partner {}: {problem}", p.call);
-                            }
+                        }
+                        for problem in ways.iter().filter_map(|w| w.as_ref().err()) {
+                            eprintln!("warning: partner {}: {problem}", p.call);
+                        }
+                        if p.relay && ways.iter().flatten().any(|how| how.starts_with("NET/ROM")) {
+                            eprintln!(
+                                "warning: partner {}: relay = true is for a JNOS \
+                                 relaying under this station's call; on the air, \
+                                 ferrite must add its own R: line, so take it out",
+                                p.call
+                            );
                         }
                     }
                     if loaded.config.paths.secrets_file.is_none() {

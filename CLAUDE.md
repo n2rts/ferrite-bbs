@@ -124,7 +124,8 @@ a network namespace with no route out). **Unverified on the air.**
 - **Forwarding:** MBL/RLI ASCII and FBB B1 both directions. Partners call in
   (accounts with the `bbs` role) over telnet, plain TCP (`listen_raw`), or
   NET/ROM; the scheduler calls them by `connect = "telnet host:port"`,
-  `"tcp host:port"`, or `"netrom CALL-n"`, each call its own task, from a
+  `"tcp host:port"`, or `"netrom CALL-n"` (or a list of these, alternates
+  tried in order until one connects), each call its own task, from a
   chosen `source` address if set. The SID offers `B1F` only where the
   terminal is binary-clean (`Terminal::binary`: NET/ROM circuits and plain
   TCP, and telnet to a partner with `b1_over_telnet`, LinFBB's way). B1 is

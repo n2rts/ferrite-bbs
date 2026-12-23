@@ -33,7 +33,7 @@
 //!
 //! [[partner]]
 //! call = "Q2XYZ"
-//! connect = "netrom Q2XYZ-7"
+//! connect = ["netrom Q2XYZ-7", "telnet q2xyz.example.org:6300"]
 //! areas = ["tech", "all"]
 //! queues = ["q2xyz"]
 //!
@@ -164,9 +164,16 @@ pub struct Partner {
     pub hours: Option<String>,
     /// How to connect: `netrom Q2XYZ-7`, `telnet host:port`, or `tcp host:port`
     /// (a plain TCP connection, binary-clean, so B1 can run over it: LinBPQ's
-    /// FBB port, FBB stations).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub connect: Option<String>,
+    /// FBB port, FBB stations). One, or a list of alternates tried in order
+    /// on each call: the first that connects is used, and the next is tried
+    /// only when one can't connect (not when its session fails after).
+    #[serde(
+        default,
+        deserialize_with = "one_or_more",
+        serialize_with = "one_or_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub connect: Vec<String>,
     /// Areas whose messages are forwarded to this partner.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub areas: Vec<String>,
@@ -195,6 +202,46 @@ pub struct Partner {
     /// `[forward] source`: for a partner reached over another network.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<std::net::IpAddr>,
+}
+
+impl Partner {
+    /// The connect lines to try, in order (blank ones skipped).
+    pub fn connects(&self) -> impl Iterator<Item = &str> {
+        self.connect.iter().map(|c| c.trim()).filter(|c| !c.is_empty())
+    }
+}
+
+/// `connect = "..."` or `connect = ["...", ...]`.
+fn one_or_more<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    struct V;
+    impl<'de> serde::de::Visitor<'de> for V {
+        type Value = Vec<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a connect line, or a list of them")
+        }
+        fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+            Ok(vec![s.to_string()])
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut a: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut v = Vec::new();
+            while let Some(s) = a.next_element::<String>()? {
+                v.push(s);
+            }
+            Ok(v)
+        }
+    }
+    d.deserialize_any(V)
+}
+
+/// One connect line is written as a string, as it was before lists.
+fn one_or_list<S: serde::Serializer>(v: &[String], s: S) -> Result<S::Ok, S::Error> {
+    match v {
+        [one] => s.serialize_str(one),
+        _ => v.serialize(s),
+    }
 }
 
 impl Routes {
@@ -427,6 +474,33 @@ mod tests {
         };
         let text = toml::to_string(&r).unwrap();
         assert_eq!(Routes::parse("x", &text).unwrap(), r);
+    }
+
+    /// `connect` is one line or a list of alternates; one is written back
+    /// as a string.
+    #[test]
+    fn connect_one_or_more() {
+        let one = Routes::parse(
+            "r.toml",
+            "[[partner]]\ncall = \"Q2XYZ\"\nconnect = \"netrom Q2XYZ-7\"\n",
+        )
+        .unwrap();
+        assert_eq!(one.partner[0].connect, ["netrom Q2XYZ-7"]);
+        assert!(toml::to_string(&one).unwrap().contains("connect = \"netrom Q2XYZ-7\"\n"));
+        let more = Routes::parse(
+            "r.toml",
+            "[[partner]]\ncall = \"Q2XYZ\"\nconnect = [\"netrom Q2XYZ-7\", \" \", \"tcp q2xyz.example.org:8772\"]\n",
+        )
+        .unwrap();
+        let p = &more.partner[0];
+        assert_eq!(
+            p.connects().collect::<Vec<_>>(),
+            ["netrom Q2XYZ-7", "tcp q2xyz.example.org:8772"]
+        );
+        assert_eq!(Routes::parse("x", &toml::to_string(&more).unwrap()).unwrap(), more);
+        let e =
+            Routes::parse("r.toml", "[[partner]]\ncall = \"Q2XYZ\"\nconnect = 7\n").unwrap_err();
+        assert!(e.to_string().contains("a connect line, or a list of them"), "{e}");
     }
 
     #[test]

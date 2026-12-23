@@ -146,7 +146,7 @@ pub fn translate(files: &JnosFiles<'_>, station: &Station, areas: &HashSet<Strin
         let mut p = Partner { call, hours, ..Default::default() };
         for (i, (_, line)) in b.iter().enumerate().skip(1) {
             if i == 1 && line.split_whitespace().count() > 1 {
-                p.connect = Some(line.trim().to_string());
+                p.connect = vec![line.trim().to_string()];
                 continue;
             }
             for entry in line.split_whitespace().map(str::to_lowercase) {
@@ -557,7 +557,7 @@ jnos*@ww tcpip
         assert_eq!(spam.from.as_deref(), Some("spam"));
         assert_eq!(r.partner[0].call, "Q2XYZ");
         assert_eq!(r.partner[0].hours.as_deref(), Some("00-23"));
-        assert_eq!(r.partner[0].connect.as_deref(), Some("netrom Q2XYZ-7"));
+        assert_eq!(r.partner[0].connect, ["netrom Q2XYZ-7"]);
         assert_eq!(r.partner[0].queues, vec!["q2xyz"]);
         assert_eq!(r.partner[0].areas, vec!["all", "tech", "tcpip"]);
         // *@*noam* catches both kinds of address; flagged.

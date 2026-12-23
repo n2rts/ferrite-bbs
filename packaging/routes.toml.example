@@ -71,6 +71,10 @@ postmaster = ["q1abc"]
 call = "Q2XYZ"
 hours = "00-23"
 connect = "netrom Q2XYZ-7"
+# Or alternates, tried in order on each call until one connects (a NET/ROM
+# circuit opens, or a TCP connection is made). Once one has connected, the
+# rest aren't tried, even if that session fails.
+# connect = ["netrom Q2XYZ-7", "netrom Q2XYZ-2", "telnet q2xyz.example.org:6300"]
 # Messages filed in these areas are forwarded to Q2XYZ.
 areas = ["all", "tech", "tcpip"]
 # Delivering to this name sends straight to Q2XYZ without filing locally.

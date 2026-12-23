@@ -364,7 +364,7 @@ mod tests {
             registry.clone(),
         ));
         let pair = |f: &ForwardSettings| {
-            (f.partners[0].connect.clone().unwrap(), f.logins["Q2XYZ"].password.clone().unwrap())
+            (f.partners[0].connect[0].clone(), f.logins["Q2XYZ"].password.clone().unwrap())
         };
         let round = forward.get();
         write("new.example.org", "new-pass");

@@ -279,7 +279,7 @@ async fn publish(
     for p in partners {
         let call = p.call.to_uppercase();
         let queued = counts.iter().find(|(c, _)| *c == call).map_or(0, |(_, n)| *n);
-        let connect = p.connect.clone().unwrap_or_default();
+        let connect = connect_summary(p);
         registry.update_partner(&call, |info| {
             info.queued = queued;
             info.connect = connect.clone();
@@ -288,36 +288,104 @@ async fn publish(
     Ok(())
 }
 
-/// One forwarding session with `p`, by NET/ROM or telnet.
+/// A partner's `connect` lines in a few words, for `status`: the first,
+/// and how many alternates follow it.
+pub fn connect_summary(p: &Partner) -> String {
+    let all: Vec<&str> = p.connects().collect();
+    match all[..] {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [first, ..] => {
+            let n = all.len() - 1;
+            format!("{first} (+{n} alternate{})", if n == 1 { "" } else { "s" })
+        }
+    }
+}
+
+/// One forwarding session with `p`: its `connect` lines are tried in order,
+/// and the first that connects carries the session. Once one has connected,
+/// no other is tried, whatever happens in the session.
 async fn call_partner(
     fwd: &Forwarder,
     node: Option<&crate::node::NodeHandle>,
     p: &Partner,
     round: &crate::reload::ForwardSettings,
 ) -> std::io::Result<ferrite_fwd::Summary> {
-    let logins = &round.logins;
-    if let Some(dest) = netrom_target(p) {
+    let connects: Vec<&str> = p.connects().collect();
+    let mut failed: Vec<String> = Vec::new();
+    let mut kind = std::io::ErrorKind::Other;
+    for (i, c) in connects.iter().enumerate() {
+        match open_link(fwd, node, p, c, round).await {
+            Ok(link) => {
+                if i > 0 {
+                    tracing::info!(partner = %p.call, connect = %c, "forwarding: by an alternate");
+                }
+                return run_link(fwd, p, link).await;
+            }
+            Err(e) => {
+                if i + 1 < connects.len() {
+                    tracing::warn!(partner = %p.call, connect = %c, error = %e,
+                        "forwarding: can't connect; trying the next");
+                }
+                kind = e.kind();
+                failed.push(if connects.len() > 1 { format!("{c}: {e}") } else { e.to_string() });
+            }
+        }
+    }
+    if failed.is_empty() {
+        return Err(std::io::Error::other("no connect line"));
+    }
+    Err(std::io::Error::new(kind, failed.join("; ")))
+}
+
+/// A connection made to a partner, not yet logged in.
+enum Link {
+    Netrom(crate::node::CircuitTerminal),
+    Tcp { raw: bool, stream: TcpStream, addr: String, login: ForwardLogin },
+}
+
+/// Opens one `connect` line: the NET/ROM circuit, or the TCP connection.
+async fn open_link(
+    fwd: &Forwarder,
+    node: Option<&crate::node::NodeHandle>,
+    p: &Partner,
+    c: &str,
+    round: &crate::reload::ForwardSettings,
+) -> std::io::Result<Link> {
+    if let Some(dest) = netrom_target(c) {
         let node = node.ok_or_else(|| {
             std::io::Error::other("netrom connect, but no NET/ROM node is configured")
         })?;
         let user =
             ferrite_ax25::Address::new(fwd.station.callsign.base(), 0).expect("station call");
-        let mut t = node.connect(user, dest).await?;
-        return fwd.call(&mut t, &p.call.to_uppercase()).await;
+        return Ok(Link::Netrom(node.connect(user, dest).await?));
     }
     let (raw, addr) =
-        ip_target(p).ok_or_else(|| std::io::Error::other("no usable connect string"))?;
+        ip_target(c).ok_or_else(|| std::io::Error::other("no usable connect string"))?;
+    let logins = &round.logins;
     let login = logins
         .get(&p.call.to_uppercase())
         .or_else(|| logins.get(&p.call))
-        .ok_or_else(|| std::io::Error::other("no login for this partner in the secrets file"))?;
+        .ok_or_else(|| std::io::Error::other("no login for this partner in the secrets file"))?
+        .clone();
     // The partner's own source, else [forward]'s. Never another: a call that
     // can't be made from it fails.
     let stream = open(&addr, p.source.or(round.source)).await?;
-    if raw {
-        call_raw(fwd, p, stream, &addr, login).await
-    } else {
-        call(fwd, p, stream, &addr, login).await
+    Ok(Link::Tcp { raw, stream, addr, login })
+}
+
+/// The session over an opened link.
+async fn run_link(
+    fwd: &Forwarder,
+    p: &Partner,
+    link: Link,
+) -> std::io::Result<ferrite_fwd::Summary> {
+    match link {
+        Link::Netrom(mut t) => fwd.call(&mut t, &p.call.to_uppercase()).await,
+        Link::Tcp { raw: true, stream, addr, login } => {
+            call_raw(fwd, p, stream, &addr, &login).await
+        }
+        Link::Tcp { raw: false, stream, addr, login } => call(fwd, p, stream, &addr, &login).await,
     }
 }
 
@@ -340,8 +408,8 @@ async fn due(store: &StoreHandle, p: &Partner) -> Result<(), String> {
 }
 
 /// `netrom CALL-n`: the partner's node.
-fn netrom_target(p: &Partner) -> Option<ferrite_ax25::Address> {
-    let c = p.connect.as_deref()?.trim();
+fn netrom_target(c: &str) -> Option<ferrite_ax25::Address> {
+    let c = c.trim();
     let (kind, rest) = c.split_once(char::is_whitespace)?;
     kind.eq_ignore_ascii_case("netrom").then(|| ferrite_ax25::Address::parse(rest.trim())).flatten()
 }
@@ -351,8 +419,8 @@ fn netrom_target(p: &Partner) -> Option<ferrite_ax25::Address> {
 /// if none is given. Other kinds (`netrom ...`) aren't served here, and
 /// neither is anything after the port (F116: `host port` used to become one
 /// host name).
-fn ip_target(p: &Partner) -> Option<(bool, String)> {
-    let c = p.connect.as_deref()?.trim();
+fn ip_target(c: &str) -> Option<(bool, String)> {
+    let c = c.trim();
     let (kind, rest) = c.split_once(char::is_whitespace)?;
     let raw = match kind.to_ascii_lowercase().as_str() {
         "telnet" => false,
@@ -371,27 +439,35 @@ fn ip_target(p: &Partner) -> Option<(bool, String)> {
     Some((raw, addr))
 }
 
-/// How the scheduler reaches `p`, for `check-config`: `Ok` with a
-/// description, or `Err` with what's wrong. `login` is whether the secrets
-/// file has a login for it; `node` whether `[netrom]` is configured;
-/// `source` is `[forward] source`.
+/// How the scheduler reaches `p`, for `check-config`: for each connect
+/// line in order, `Ok` with a description or `Err` with what's wrong. None
+/// means it waits to be called. `login` is whether the secrets file has a
+/// login for it; `node` whether `[netrom]` is configured; `source` is
+/// `[forward] source`.
 pub fn describe_connect(
     p: &Partner,
     login: bool,
     node: bool,
     source: Option<std::net::IpAddr>,
+) -> Vec<Result<String, String>> {
+    p.connects().map(|c| describe_one(p, c, login, node, source)).collect()
+}
+
+fn describe_one(
+    p: &Partner,
+    c: &str,
+    login: bool,
+    node: bool,
+    source: Option<std::net::IpAddr>,
 ) -> Result<String, String> {
-    let Some(c) = p.connect.as_deref().map(str::trim).filter(|c| !c.is_empty()) else {
-        return Ok("no connect line: waits to be called".into());
-    };
-    if let Some(dest) = netrom_target(p) {
+    if let Some(dest) = netrom_target(c) {
         return if node {
             Ok(format!("NET/ROM to {dest}"))
         } else {
             Err(format!("connect = {c:?} needs [netrom], which isn't configured"))
         };
     }
-    if let Some((raw, addr)) = ip_target(p) {
+    if let Some((raw, addr)) = ip_target(c) {
         let how = match (raw, p.b1_over_telnet) {
             (true, _) => "plain TCP (B1 possible)",
             (false, true) => "telnet, B1 with 0xFF doubled (FBB's way)",
@@ -709,7 +785,7 @@ mod tests {
         };
         let unusable: std::net::IpAddr = "192.0.2.1".parse().unwrap();
         let mut p = near.routes.get().partner[0].clone();
-        p.connect = Some(format!("telnet {}", working_partner().await));
+        p.connect = vec![format!("telnet {}", working_partner().await)];
 
         let e = super::call_partner(&near, None, &p, &round(Some(unusable))).await.unwrap_err();
         assert!(e.to_string().contains("source 192.0.2.1"), "{e}");
@@ -718,13 +794,65 @@ mod tests {
         let s = super::call_partner(&near, None, &p, &round(Some(unusable))).await.unwrap();
         assert_eq!(s.sent, 0, "called from the partner's own source");
 
-        p.connect = Some(format!("telnet {}", working_partner().await));
+        p.connect = vec![format!("telnet {}", working_partner().await)];
         p.source = Some(unusable);
         let e = super::call_partner(&near, None, &p, &round(None)).await.unwrap_err();
         assert!(
             e.to_string().contains("source 192.0.2.1"),
             "the partner's, though [forward] has none"
         );
+    }
+
+    /// The connect lines are tried in order until one connects. Once one
+    /// has, a failed session ends the call: the next isn't tried.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn alternates_until_one_connects() {
+        let near = forwarder("Q1ABC", &[("Q3DEF", "telnet 127.0.0.1:1")]);
+        let round = crate::reload::ForwardSettings {
+            generation: 0,
+            partners: vec![],
+            logins: [(
+                "Q3DEF".to_string(),
+                ferrite_config::ForwardLogin { login: "Q1ABC".into(), password: Some("pw".into()) },
+            )]
+            .into(),
+            interval: std::time::Duration::from_secs(3600),
+            max_sessions: 1,
+            session_limit: std::time::Duration::from_secs(60),
+            source: None,
+        };
+        let closed = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap()
+        };
+        let mut p = near.routes.get().partner[0].clone();
+        p.connect = vec![
+            "netrom Q3DEF-7".into(),
+            format!("telnet {closed}"),
+            format!("telnet {}", working_partner().await),
+        ];
+        let s = super::call_partner(&near, None, &p, &round).await.unwrap();
+        assert_eq!(s.sent, 0, "the third line carried the session");
+
+        // None connects: the error names each line and why.
+        p.connect.truncate(2);
+        let e = super::call_partner(&near, None, &p, &round).await.unwrap_err().to_string();
+        assert!(e.starts_with("netrom Q3DEF-7: netrom connect, but no NET/ROM node"), "{e}");
+        assert!(e.contains(&format!("; telnet {closed}: ")), "{e}");
+
+        // The first connects, then hangs up before the login.
+        let hangs_up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hangs_up_at = hangs_up.local_addr().unwrap();
+        tokio::spawn(async move { drop(hangs_up.accept().await) });
+        let spare = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        p.connect = vec![
+            format!("telnet {hangs_up_at}"),
+            format!("telnet {}", spare.local_addr().unwrap()),
+        ];
+        assert!(super::call_partner(&near, None, &p, &round).await.is_err());
+        let called =
+            tokio::time::timeout(std::time::Duration::from_millis(300), spare.accept()).await;
+        assert!(called.is_err(), "the alternate isn't called once one has connected");
     }
 
     /// Each partner's call is its own: one that logs in and then goes quiet

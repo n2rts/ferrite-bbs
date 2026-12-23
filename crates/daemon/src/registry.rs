@@ -371,7 +371,7 @@ impl Registry {
             let call = p.call.to_uppercase();
             known.entry(call.clone()).or_insert_with(|| PartnerInfo {
                 call,
-                connect: p.connect.clone().unwrap_or_default(),
+                connect: crate::forward::connect_summary(p),
                 ..Default::default()
             });
         }
