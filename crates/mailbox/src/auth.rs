@@ -46,7 +46,7 @@ pub fn login_failed(service: &str, peer: &str, login: &str, reason: &'static str
     let mut guard = seen();
     let table = guard.get_or_insert_with(HashMap::new);
     if let Some(failures) = note_failure(table, service, peer, login, reason, now) {
-        tracing::warn!(service, peer, login, reason, failures, "login failed");
+        tracing::warn!(service, peer, login, reason, failures, "login: failed");
     }
     drop_oldest(table, now);
     drop(guard);
@@ -113,7 +113,7 @@ fn log_unlogged((service, peer): &(String, String), f: &Failures, now: Instant) 
         let over = now.duration_since(f.logged).as_secs();
         tracing::warn!(
             service = %service, peer = %peer, login = %f.login, reason = f.reason,
-            failures = f.unlogged, over_seconds = over, "login failed (repeats)"
+            failures = f.unlogged, over_secs = over, "login: failed (repeats)",
         );
     }
 }
@@ -243,7 +243,7 @@ pub async fn verify_logged(
         Err(Denied::Unavailable(e)) => {
             tracing::error!(
                 service, peer, login, error = %e,
-                "can't check a login: the account store didn't answer"
+                "login: can't check: the account store didn't answer",
             );
             None
         }

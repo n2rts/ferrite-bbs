@@ -368,7 +368,9 @@ impl Session {
                             .await
                         {
                             Some(u) => {
-                                tracing::info!(peer = %self.peer, login = %u.login, "nntp: logged in");
+                                tracing::info!(
+                                    peer = %self.peer, user = %u.login, "nntp: logged in",
+                                );
                                 self.user = Some(u);
                                 reply(io, "281 logged in".into()).await?;
                             }
@@ -946,7 +948,7 @@ impl Session {
             .await;
         match result {
             Ok(Ok(p)) => {
-                tracing::info!(peer = %self.peer, login = %user.login, bid = %p.bid, "nntp: posted");
+                tracing::info!(peer = %self.peer, user = %user.login, bid = %p.bid, "nntp: posted");
                 send(io, format!("240 posted, BID {}\r\n", p.bid).as_bytes()).await
             }
             Ok(Err(e)) => send(io, format!("441 {e}\r\n").as_bytes()).await,

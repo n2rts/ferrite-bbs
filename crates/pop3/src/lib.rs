@@ -308,10 +308,8 @@ impl Server {
                             .await;
                         if !matches!(marked, Ok(Ok(_))) {
                             tracing::warn!(
-                                user_id,
-                                area,
-                                uid,
-                                "pop3: retrieved, but not marked read"
+                                user = %mb.user.login, area_id = area, uid,
+                                "pop3: retrieved, but not marked read",
                             );
                         }
                     }

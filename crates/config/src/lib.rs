@@ -971,6 +971,16 @@ pub enum AxipKind {
     Udp,
 }
 
+impl AxipKind {
+    /// As the config spells it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AxipKind::Ip => "ip",
+            AxipKind::Udp => "udp",
+        }
+    }
+}
+
 fn default_maxframe() -> u8 {
     4
 }

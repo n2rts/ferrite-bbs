@@ -118,8 +118,10 @@ pub async fn run(cfg: Config, call: String, passcode: i32, mut stop: watch::Rece
         let session = connect_and_serve(&cfg, &server, &call, passcode, stop.clone(), &mut log);
         tokio::select! {
             result = session => match result {
-                Ok(()) => tracing::info!(%server, "aprs-is: connection closed"),
-                Err(e) => tracing::warn!(%server, error = %e, "aprs-is: connection failed"),
+                Ok(()) => tracing::info!(target = %server, "aprs-is: connection closed"),
+                Err(e) => tracing::warn!(
+                    target = %server, error = %e, "aprs-is: connection failed",
+                ),
             },
             () = stopped(&mut stop) => return,
         }
@@ -149,7 +151,7 @@ async fn connect_and_serve(
     let mut r = BufReader::new(r);
     w.write_all(format!("{}\r\n", login_line(call, passcode, cfg.filter.as_deref())).as_bytes())
         .await?;
-    tracing::info!(%server, %call, "aprs-is: login sent");
+    tracing::info!(target = %server, %call, "aprs-is: login sent");
 
     // Beacons go only once the server says this login is verified, on this
     // connection: an unverified login is receive-only (F68).
@@ -263,7 +265,10 @@ impl PacketLog {
         match self.rotate(&path).await {
             Ok(()) => {
                 if let ferrite_core::trouble::Say::Recovered { after } = self.rotation.ok(now) {
-                    tracing::info!(path = %path.display(), after = ?after, "aprs-is: the packet log rotates again");
+                    tracing::info!(
+                        path = %path.display(), failed_for_secs = after.as_secs(),
+                        "aprs-is: the packet log rotates again",
+                    );
                 }
             }
             Err(e) => {
@@ -271,11 +276,8 @@ impl PacketLog {
                     self.rotation.failed(now)
                 {
                     tracing::warn!(
-                        path = %path.display(),
-                        error = %e,
-                        failing_for = ?since,
-                        repeats,
-                        "aprs-is: the packet log can't be rotated; it keeps growing"
+                        path = %path.display(), error = %e, failed_for_secs = since.as_secs(),
+                        repeats, "aprs-is: the packet log can't be rotated; it keeps growing",
                     );
                 }
             }
@@ -284,10 +286,8 @@ impl PacketLog {
             Ok(()) => {
                 if let ferrite_core::trouble::Say::Recovered { after } = self.trouble.ok(now) {
                     tracing::info!(
-                        path = %path.display(),
-                        unlogged = std::mem::take(&mut self.dropped_now),
-                        after = ?after,
-                        "aprs-is: the packet log works again"
+                        path = %path.display(), packets = std::mem::take(&mut self.dropped_now),
+                        failed_for_secs = after.as_secs(), "aprs-is: the packet log works again",
                     );
                 }
             }
@@ -298,12 +298,9 @@ impl PacketLog {
                     self.trouble.failed(now)
                 {
                     tracing::warn!(
-                        path = %path.display(),
-                        operation = op,
-                        error = %e,
-                        failing_for = ?since,
-                        repeats,
-                        "aprs-is: packets aren't being logged"
+                        path = %path.display(), operation = op, error = %e,
+                        failed_for_secs = since.as_secs(), repeats,
+                        "aprs-is: packets aren't being logged",
                     );
                 }
             }

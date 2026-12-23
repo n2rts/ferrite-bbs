@@ -596,7 +596,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Conn<'_, S> {
                 let text = format!("You are now logged in as {acct}");
                 self.numeric("900", &[&m, &acct, &text]).await?;
                 self.numeric("903", &["SASL authentication successful"]).await?;
-                tracing::info!(user = %u.login, peer = %self.peer, "irc: logged in (SASL)");
+                tracing::info!(
+                    user = %u.login, peer = %self.peer, method = "sasl", "irc: logged in",
+                );
                 self.account = Some(u);
             }
             None => {
@@ -643,7 +645,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Conn<'_, S> {
             match ferrite_mailbox::auth::verify_logged(store, "irc", &peer, &login, &password).await
             {
                 Some(u) => {
-                    tracing::info!(user = %u.login, peer = %self.peer, "irc: logged in (PASS)");
+                    tracing::info!(
+                        user = %u.login, peer = %self.peer, method = "pass", "irc: logged in",
+                    );
                     self.account = Some(u);
                 }
                 None => {

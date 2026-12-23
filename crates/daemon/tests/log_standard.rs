@@ -1,0 +1,206 @@
+//! Every `tracing` call in the source follows `docs/logging.md`: its
+//! message is a constant `component: what happened`, and its fields are
+//! from the page's table (a list's only, by `Debug`). Each documented field
+//! is used somewhere, so the table doesn't collect names nobody logs.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// The page's components, and its fields with their value column.
+fn standard() -> (Vec<String>, BTreeMap<String, String>) {
+    let doc = std::fs::read_to_string(root().join("docs/logging.md")).unwrap();
+    let start = doc.find("Components: ").expect("the components list") + "Components: ".len();
+    let end = start + doc[start..].find("\n\n").unwrap();
+    let components = doc[start..end]
+        .split(',')
+        .map(|c| c.trim().trim_end_matches('.').trim_start_matches("and ").trim_matches('`'))
+        .map(String::from)
+        .collect();
+    let fields_at = doc.find("## Fields").expect("a Fields section");
+    let mut fields = BTreeMap::new();
+    for line in doc[fields_at..].lines() {
+        let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+        if cells.len() < 4 || !cells[1].starts_with('`') {
+            continue;
+        }
+        let name = cells[1].trim_matches('`').to_string();
+        assert!(fields.insert(name.clone(), cells[2].to_string()).is_none(), "{name} twice");
+    }
+    (components, fields)
+}
+
+/// The Rust files of every crate's `src`.
+fn sources() -> Vec<PathBuf> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for c in std::fs::read_dir(root().join("crates")).unwrap() {
+        let src = c.unwrap().path().join("src");
+        if src.is_dir() {
+            walk(&src, &mut out);
+        }
+    }
+    out.sort();
+    out
+}
+
+/// One `tracing::level!(...)` call: its line, and its arguments split at
+/// the top level.
+struct Call {
+    line: usize,
+    args: Vec<String>,
+}
+
+/// The calls in a file, skipping its `#[cfg(test)]` module (test code may
+/// log what it likes).
+fn calls(text: &str) -> Vec<Call> {
+    let text = match text.find("#[cfg(test)]\nmod tests") {
+        Some(i) => &text[..i],
+        None => text,
+    };
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    for level in ["trace", "debug", "info", "warn", "error"] {
+        let needle = format!("tracing::{level}!(");
+        let mut from = 0;
+        while let Some(i) = text[from..].find(&needle) {
+            let start = from + i + needle.len();
+            let (args, end) = split_args(bytes, start);
+            out.push(Call { line: text[..start].matches('\n').count() + 1, args });
+            from = end;
+        }
+    }
+    out.sort_by_key(|c| c.line);
+    out
+}
+
+/// Splits from `start` (just inside the parenthesis) to the matching close,
+/// at top-level commas, minding strings and nesting.
+fn split_args(b: &[u8], start: usize) -> (Vec<String>, usize) {
+    let (mut depth, mut i, mut cur, mut args) = (1usize, start, Vec::new(), Vec::new());
+    let (mut in_str, mut esc) = (false, false);
+    while i < b.len() {
+        let c = b[i];
+        i += 1;
+        if in_str {
+            cur.push(c);
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            b'"' => in_str = true,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            b',' if depth == 1 => {
+                args.push(String::from_utf8_lossy(&cur).trim().to_string());
+                cur.clear();
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(c);
+    }
+    let last = String::from_utf8_lossy(&cur).trim().to_string();
+    if !last.is_empty() {
+        args.push(last);
+    }
+    (args, i)
+}
+
+/// A field argument's name and whether it's by `Debug`: `name = ?x`,
+/// `?name`, `%name`, `name`.
+fn field(arg: &str) -> Option<(String, bool)> {
+    let (name, value) = match arg.split_once('=') {
+        Some((n, v)) if !v.starts_with('=') => (n.trim(), v.trim()),
+        _ => (arg, arg),
+    };
+    let bare = name.trim_start_matches(['%', '?']);
+    let ok = !bare.is_empty()
+        && bare.starts_with(|c: char| c.is_ascii_lowercase())
+        && bare.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    ok.then(|| (bare.to_string(), value.starts_with('?')))
+}
+
+#[test]
+fn every_log_line_follows_the_standard() {
+    let (components, fields) = standard();
+    let mut used = BTreeSet::new();
+    let mut wrong = Vec::new();
+    for path in sources() {
+        let text = std::fs::read_to_string(&path).unwrap();
+        let rel = path.strip_prefix(root()).unwrap_or(&path).display().to_string();
+        for call in calls(&text) {
+            let at = format!("{rel}:{}", call.line);
+            let Some(m) = call.args.iter().position(|a| a.starts_with('"')) else {
+                wrong.push(format!("{at}: no constant message"));
+                continue;
+            };
+            let message = &call.args[m];
+            if m + 1 != call.args.len() {
+                wrong.push(format!("{at}: arguments after the message"));
+            }
+            if message.replace("{{", "").replace("}}", "").contains('{') {
+                wrong.push(format!("{at}: a value in the message: {message}"));
+            }
+            let text = message.trim_matches('"');
+            match text.split_once(": ") {
+                Some((c, _)) if components.iter().any(|k| k == c) => {}
+                _ => wrong.push(format!("{at}: no known component: {message}")),
+            }
+            for arg in &call.args[..m] {
+                let Some((name, debug)) = field(arg) else {
+                    wrong.push(format!("{at}: not a field: {arg}"));
+                    continue;
+                };
+                match fields.get(&name) {
+                    None => wrong.push(format!("{at}: field `{name}` isn't in docs/logging.md")),
+                    Some(kind) if debug && kind != "list" => {
+                        wrong.push(format!("{at}: `{name}` by Debug, but it isn't a list"))
+                    }
+                    Some(_) => {}
+                }
+                used.insert(name);
+            }
+        }
+    }
+    // The forwarding span's fields are documented under Correlation.
+    for unused in fields.keys().filter(|f| !used.contains(*f)) {
+        wrong.push(format!("docs/logging.md: `{unused}` is never logged"));
+    }
+    assert!(wrong.is_empty(), "{} problems:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+#[test]
+fn the_checker_reads_calls_as_written() {
+    let src = "fn f() {\n    tracing::info!(peer = %p, ?uids, n, \"x: y {z}\", 3);\n}\n";
+    let c = &calls(src)[0];
+    assert_eq!(c.line, 2);
+    assert_eq!(c.args, ["peer = %p", "?uids", "n", "\"x: y {z}\"", "3"]);
+    assert_eq!(field("peer = %p"), Some(("peer".into(), false)));
+    assert_eq!(field("?uids"), Some(("uids".into(), true)));
+    assert_eq!(field("uids = ?x"), Some(("uids".into(), true)));
+    assert_eq!(field("a == b"), None);
+}

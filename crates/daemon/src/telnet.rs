@@ -11,6 +11,7 @@ use ferrite_telnet::{RawTerminal, TelnetTerminal};
 use tokio::net::TcpStream;
 
 pub async fn session(stream: TcpStream, peer: SocketAddr, cx: Arc<Context>, fwd: Arc<Forwarder>) {
+    let started = std::time::Instant::now();
     let mut t = TelnetTerminal::new(stream, format!("telnet {peer}"));
     // Ask for the window size, for paging.
     if t.start().await.is_err() {
@@ -20,8 +21,11 @@ pub async fn session(stream: TcpStream, peer: SocketAddr, cx: Arc<Context>, fwd:
         Ok(Ended::Forwarding { login, sid }) => {
             crate::forward::answer(&mut t, &fwd, &login, &sid).await
         }
-        Ok(ended) => tracing::info!(%peer, ?ended, "telnet session ended"),
-        Err(e) => tracing::debug!(%peer, error = %e, "telnet session ended with an error"),
+        Ok(ended) => tracing::info!(
+            %peer, reason = ended.reason(), duration_secs = started.elapsed().as_secs(),
+            "telnet: session ended"
+        ),
+        Err(e) => tracing::debug!(%peer, error = %e, "telnet: session ended with an error"),
     }
 }
 
@@ -34,13 +38,17 @@ pub async fn raw_session(
     cx: Arc<Context>,
     fwd: Arc<Forwarder>,
 ) {
+    let started = std::time::Instant::now();
     let _ = stream.set_nodelay(true);
     let mut t = RawTerminal::new(stream, format!("tcp {peer}"));
     match ferrite_mailbox::run(&mut t, &cx, Identity::Password).await {
         Ok(Ended::Forwarding { login, sid }) => {
             crate::forward::answer(&mut t, &fwd, &login, &sid).await
         }
-        Ok(ended) => tracing::info!(%peer, ?ended, "tcp session ended"),
-        Err(e) => tracing::debug!(%peer, error = %e, "tcp session ended with an error"),
+        Ok(ended) => tracing::info!(
+            %peer, reason = ended.reason(), duration_secs = started.elapsed().as_secs(),
+            "tcp: session ended"
+        ),
+        Err(e) => tracing::debug!(%peer, error = %e, "tcp: session ended with an error"),
     }
 }

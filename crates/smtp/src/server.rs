@@ -524,17 +524,19 @@ impl Server {
                 for f in &filed {
                     match f {
                         ferrite_mailbox::Filed::Posted(p) => {
-                            tracing::info!(to = %rc_dest_for_log(p), bid = %p.bid, "smtp message accepted")
+                            tracing::info!(
+                                to = %rc_dest_for_log(p), bid = %p.bid, "smtp: message accepted",
+                            )
                         }
                         ferrite_mailbox::Filed::Duplicate(b) => {
-                            tracing::info!(bid = %b, "smtp message is a duplicate; dropped")
+                            tracing::info!(bid = %b, "smtp: duplicate; dropped")
                         }
                     }
                 }
                 "250 2.0.0 OK queued".into()
             }
             Ok(Err(e)) => {
-                tracing::warn!(error = %e, "smtp delivery failed; nothing stored");
+                tracing::warn!(error = %e, "smtp: delivery failed; nothing stored");
                 format!("451 4.3.0 not delivered: {e}")
             }
             Err(_) => "451 4.3.0 not delivered: store unavailable".into(),

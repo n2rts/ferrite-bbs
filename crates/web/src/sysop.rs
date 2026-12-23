@@ -98,7 +98,9 @@ pub(crate) async fn set_roles(
     match changed {
         Ok(Some(id)) => {
             web.refresh_sessions(id, &roles);
-            tracing::info!(by = %me.login, user = %login, roles = %roles, "web: roles changed");
+            tracing::info!(
+                user = %me.login, account = %login, roles = %roles, "web: roles changed",
+            );
             Redirect::to("/sysop/users").into_response()
         }
         Ok(None) => (StatusCode::NOT_FOUND, "no such user").into_response(),

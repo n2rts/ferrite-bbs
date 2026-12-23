@@ -95,6 +95,10 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
 - **Private data stays out.** Real messages, captures (`*.pcap`), user files, and
   station configs never go in the repo, and `.gitignore` blocks the obvious ones.
   Public test fixtures are synthetic, with calls mapped to `Q#XXX`.
+- **Logging** follows `docs/logging.md`: constant `component: event`
+  messages, fields only from its table (one name per meaning),
+  durations in `_secs`; `daemon/tests/log_standard.rs` checks every
+  `tracing` call. No passwords, tokens, bodies, or subjects.
 - US English in prose, comments, and docs.
 
 ## Status

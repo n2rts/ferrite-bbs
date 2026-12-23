@@ -251,8 +251,8 @@ impl Client {
                 }
                 Attempt::Temporary(e) => {
                     tracing::warn!(
-                        message_id = m.message_id, to, attempt, retry_in_seconds = ?retry_in,
-                        error = %e, state, "smtp: not sent"
+                        message_id = m.message_id, to, attempt, retry_in_secs = retry_in,
+                        error = %e, state, "smtp: not sent",
                     )
                 }
                 Attempt::Permanent(e) => {
@@ -260,14 +260,10 @@ impl Client {
                 }
                 Attempt::Unconfirmed(e) => {
                     tracing::warn!(
-                        message_id = m.message_id,
-                        to,
-                        attempt,
-                        retry_in_seconds = ?retry_in,
-                        error = %e,
-                        state,
+                        message_id = m.message_id, to, attempt, retry_in_secs = retry_in,
+                        error = %e, state,
                         "smtp: no final reply after the whole message was sent; the peer may \
-                         have it, so a retry may duplicate it"
+                         have it, so a retry may duplicate it",
                     );
                     note = Some(e.clone());
                 }
@@ -365,11 +361,11 @@ impl Client {
         match self.uncertain().await {
             Ok(found) => {
                 for (id, to) in found {
+                    // The command that sends it again.
+                    let command = format!("ferrite-bbs forward requeue {id} --to {to}");
                     tracing::error!(
-                        message_id = id,
-                        %to,
-                        "smtp: delivery outcome unknown (stopped mid-delivery?); not resent. \
-                         To send it again: ferrite-bbs forward requeue {id} --to {to}"
+                        message_id = id, %to, %command,
+                        "smtp: delivery outcome unknown (stopped mid-delivery?); not resent"
                     );
                 }
             }
@@ -381,13 +377,10 @@ impl Client {
         if let Ok(found) = self.unresolved().await {
             for u in found.iter().filter(|u| u.state != "offered") {
                 tracing::warn!(
-                    message_id = u.message_id,
-                    msgid = %u.msgid,
-                    to = %u.address,
-                    state = %u.state,
-                    what = u.unconfirmed.as_deref().unwrap_or(""),
+                    message_id = u.message_id, header_message_id = %u.msgid, to = %u.address,
+                    state = %u.state, error = u.unconfirmed.as_deref().unwrap_or(""),
                     "smtp: an earlier attempt got no final reply after the whole message was \
-                     sent; the peer may have it. Listed by: ferrite-bbs forward unresolved"
+                     sent; the peer may have it. Listed by: ferrite-bbs forward unresolved",
                 );
             }
         }
@@ -397,7 +390,10 @@ impl Client {
             match self.poll().await {
                 Ok(_) => {
                     if let ferrite_core::trouble::Say::Recovered { after } = trouble.ok(now) {
-                        tracing::info!(after = ?after, "smtp: the outbound queue can be read again");
+                        tracing::info!(
+                            failed_for_secs = after.as_secs(),
+                            "smtp: the outbound queue can be read again",
+                        );
                     }
                 }
                 Err(e) => {
@@ -405,10 +401,8 @@ impl Client {
                         trouble.failed(now)
                     {
                         tracing::warn!(
-                            error = %e,
-                            failing_for = ?since,
-                            repeats,
-                            "smtp: outbound mail isn't being sent: the queue can't be read"
+                            error = %e, failed_for_secs = since.as_secs(), repeats,
+                            "smtp: outbound mail isn't being sent: the queue can't be read",
                         );
                     }
                 }

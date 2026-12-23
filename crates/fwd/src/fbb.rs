@@ -568,7 +568,7 @@ impl Forwarder {
             };
             match why {
                 Some(why) => {
-                    tracing::info!(%partner, proposal = %p.line(), %answer, %why, "forwarding: offered to us")
+                    tracing::info!(%partner, proposal = %p.line(), %answer, reason = %why, "forwarding: offered to us")
                 }
                 None => {
                     tracing::info!(%partner, proposal = %p.line(), %answer, "forwarding: offered to us")

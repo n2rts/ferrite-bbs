@@ -877,11 +877,8 @@ fn keep_original(conn: &Connection, path: &Path, version: i64) -> Result<()> {
     }
     conn.execute("VACUUM INTO ?1", [copy.to_string_lossy()])?;
     tracing::info!(
-        database = %path.display(),
-        from = version,
-        to = schema::MIGRATIONS.len(),
-        copy = %copy.display(),
-        "store: upgrading the schema; the original is kept"
+        path = %path.display(), from_version = version, to_version = schema::MIGRATIONS.len(),
+        backup_path = %copy.display(), "store: upgrading the schema; the original is kept",
     );
     Ok(())
 }

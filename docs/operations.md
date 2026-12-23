@@ -422,8 +422,16 @@ The daemon logs to standard error: under systemd, the journal
 (`journalctl -u ferrite-bbs`). `[log]` sets the level and the format, text
 or JSON.
 
+Every line is a message that names what happened, `component: event`
+(`forwarding: confirmed`, `login: failed`), and named fields: `peer` for a
+connection's far end, `user` for the account acting, `message_id` and `bid`
+for a message, `reason` and `error` for why, durations in `_secs`. The same
+name always means the same thing, in every service; `docs/logging.md` lists
+them all. To follow a field in JSON: `journalctl -u ferrite-bbs -o cat | jq
+'select(.fields.bid == "1V4_Q1ABC")'`.
+
 **A message's history.** Every message has one line when it's stored
-(`message stored`, or `message held` with the reason), whichever way it
+(`message: stored`, or `message: held` with the reason), whichever way it
 came in: the BBS, SMTP, NNTP, the web, or forwarding. The line has its
 BID and `message_id`, where it was filed, and the queues it's waiting in. From there,
 each forwarding partner's session logs, per message:
@@ -448,12 +456,16 @@ stored line's `message_id`.
 
 **Sessions.** Each forwarding session's lines, its summary at the end
 included, carry a `forward{session=N partner=... direction=call|answer}`
-prefix, so one session's lines can be told from another's. A call out logs which `connect` line it used, its local
-and remote addresses, and whether that was an alternate.
+prefix, so one session's lines can be told from another's. A call out
+logs which `connect` line it used (`attempt` of `connects`) and its `local`
+and `peer` addresses. `forwarding: session done` counts what was sent and
+received, with the session's `duration_secs`. The BBS's own sessions
+(telnet, plain TCP, SSH, NET/ROM) end with `session ended`, its `reason`,
+and `duration_secs`.
 
-**Failed logins.** Every service logs a failed login at warn, with the
-address, the login tried, and why (no such account, account disabled, no
-password, wrong password). Repeats from one address within ten minutes are
+**Failed logins.** Every service logs `login: failed` at warn, with the
+`service`, the `peer`, the `login` tried, and the `reason` (no such account,
+account disabled, no password, wrong password). Repeats from one address within ten minutes are
 counted and logged together. A store that can't be read is logged as an
 error, not as failed logins.
 

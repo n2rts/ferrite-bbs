@@ -311,7 +311,10 @@ pub async fn start(
         // Two ports to one peer on one socket: its frames couldn't be told
         // apart.
         if let Some((other, ..)) = wanted.iter().find(|(_, _, s, q)| *s == shared && *q == peer) {
-            tracing::error!(port = %p.name, other = %other.name, %peer, "axip: another port has this peer; port skipped");
+            tracing::error!(
+                port = %p.name, other_port = %other.name, %peer,
+                "axip: another port has this peer; port skipped",
+            );
             continue;
         }
         wanted.push((p, neighbor, shared, peer));
@@ -337,7 +340,10 @@ pub async fn start(
         let Some((_, transport, by_peer)) = sockets.iter_mut().find(|(s, ..)| *s == shared) else {
             continue;
         };
-        tracing::info!(port = %p.name, kind = ?p.kind, peer = %p.peer, %neighbor, "axip port open");
+        tracing::info!(
+            port = %p.name, transport = p.kind.as_str(), peer = %p.peer, %neighbor,
+            "axip: port open",
+        );
         let idx = driver.ports.len();
         by_peer.insert(peer, idx);
         driver.ports.push((transport.clone(), peer));
@@ -375,10 +381,12 @@ pub async fn start(
                         }
                     }
                     Ok(Received::Dropped { from, why }) => {
-                        tracing::debug!(socket = %shared, %from, why, "axip: dropped")
+                        tracing::debug!(
+                            local = %shared, peer = %from, reason = why, "axip: dropped",
+                        )
                     }
                     Err(e) => {
-                        tracing::warn!(socket = %shared, error = %e, "axip: receive failed");
+                        tracing::warn!(local = %shared, error = %e, "axip: receive failed");
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                 }
@@ -607,7 +615,7 @@ impl Driver {
                 let known = self.neighbors.iter().any(|(n, _)| *n == f.source);
                 let recent =
                     self.poll_answered.is_some_and(|t| t.elapsed() < Duration::from_secs(60));
-                tracing::debug!(from = %f.source, %alias, known, recent, "netrom: NODES poll");
+                tracing::debug!(neighbor = %f.source, %alias, known, recent, "netrom: NODES poll");
                 if known && !recent {
                     self.poll_answered = Some(tokio::time::Instant::now());
                     self.send_nodes().await;
@@ -615,7 +623,9 @@ impl Driver {
                 return;
             }
             if let Some(nodes) = Nodes::decode(&f.info) {
-                tracing::debug!(from = %f.source, entries = nodes.entries.len(), "netrom: NODES received");
+                tracing::debug!(
+                    neighbor = %f.source, entries = nodes.entries.len(), "netrom: NODES received",
+                );
                 self.port_of.entry(f.source.clone()).or_insert(port);
                 self.node.receive_nodes(&f.source, &nodes);
                 self.publish();
@@ -646,7 +656,7 @@ impl Driver {
             return;
         }
         self.busy = busy;
-        tracing::info!(queued, busy, "ax25: receiver busy changed");
+        tracing::info!(backlog = queued, busy, "ax25: receiver busy changed");
         let now = Instant::now();
         let neighbors: Vec<Address> = self.links.keys().cloned().collect();
         for n in neighbors {
@@ -671,7 +681,9 @@ impl Driver {
                     tracing::debug!(%neighbor, pid, "ax25: data that isn't NET/ROM; ignored")
                 }
                 Event::Connected => tracing::info!(%neighbor, "ax25: link up"),
-                Event::Disconnected(why) => tracing::info!(%neighbor, why, "ax25: link down"),
+                Event::Disconnected(why) => tracing::info!(
+                    %neighbor, reason = why, "ax25: link down",
+                ),
             }
         }
         for data in received {
@@ -772,6 +784,7 @@ impl Driver {
     fn spawn_session(&self, mut t: CircuitTerminal, user: Address) {
         let (cx, fwd) = (self.mailbox.clone(), self.fwd.clone());
         tokio::spawn(async move {
+            let started = std::time::Instant::now();
             let Ok(call) = user.to_string().parse::<ferrite_core::Callsign>() else {
                 let _ = t.write_text("Not a callsign.\n").await;
                 return;
@@ -780,8 +793,11 @@ impl Driver {
                 Ok(Ended::Forwarding { login, sid }) => {
                     crate::forward::answer(&mut t, &fwd, &login, &sid).await
                 }
-                Ok(ended) => tracing::info!(%user, ?ended, "netrom session ended"),
-                Err(e) => tracing::debug!(%user, error = %e, "netrom session ended with an error"),
+                Ok(ended) => tracing::info!(
+                    %user, reason = ended.reason(), duration_secs = started.elapsed().as_secs(),
+                    "netrom: session ended"
+                ),
+                Err(e) => tracing::debug!(%user, error = %e, "netrom: session ended with an error"),
             }
         });
     }

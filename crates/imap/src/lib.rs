@@ -750,7 +750,7 @@ impl Session {
             s.transaction(|tx| tx.ensure_area(&own, None, AreaKind::Private, false).map(|_| ()))
         })
         .await?;
-        tracing::info!(peer = %self.peer, login = %user.login, "imap: logged in");
+        tracing::info!(peer = %self.peer, user = %user.login, "imap: logged in");
         self.user = Some(user);
         let out = format!("{tag} OK [CAPABILITY {}] logged in\r\n", self.capabilities());
         send(io, out.as_bytes()).await
@@ -1341,7 +1341,12 @@ impl Session {
                     }
                     None => {}
                 }
-                tracing::info!(by = %user.login, from = %src.area, to = %dest.area, n = idx.len(), moving, "imap: refiled");
+                let (area, to_area, messages) = (&src.area, &dest.area, idx.len());
+                if moving {
+                    tracing::info!(user = %user.login, %area, %to_area, messages, "imap: moved");
+                } else {
+                    tracing::info!(user = %user.login, %area, %to_area, messages, "imap: copied");
+                }
                 Ok(Ok(if moving { self.forget(idx) } else { Vec::new() }))
             }
         }

@@ -58,12 +58,14 @@ async fn run<F, Fut>(
     let listener = match TcpListener::bind(addr).await {
         Ok(l) => l,
         Err(e) => {
-            tracing::error!(service = name, %addr, error = %e, "listener failed to start");
+            tracing::error!(
+                service = name, listen = %addr, error = %e, "daemon: listener failed to start",
+            );
             record(ListenerState::Failed { error: e.to_string() });
             return;
         }
     };
-    tracing::info!(service = name, %addr, "listening");
+    tracing::info!(service = name, listen = %addr, "daemon: listening");
     record(ListenerState::Listening);
     let handle = Arc::new(handle);
     // This service's places, shared by its addresses, inside the overall
@@ -75,7 +77,9 @@ async fn run<F, Fut>(
             accepted = listener.accept() => match accepted {
                 Ok((stream, peer)) => {
                     if !ferrite_config::permits(&permit.get(), peer.ip()) {
-                        tracing::info!(service = name, %peer, "connection refused by access list");
+                        tracing::info!(
+                            service = name, %peer, "daemon: connection refused by access list",
+                        );
                         continue;
                     }
                     // A place before any work: held by the task, and given
@@ -84,16 +88,17 @@ async fn run<F, Fut>(
                     let Some(ticket) = places.try_admit() else {
                         if let ferrite_core::trouble::Say::Failing { repeats, .. } = full.failed(now) {
                             tracing::warn!(
-                                service = name,
-                                %peer,
-                                refused = repeats,
-                                "connection refused: too many at once ([limits])"
+                                service = name, %peer, repeats,
+                                "daemon: connection refused: too many at once ([limits])",
                             );
                         }
                         continue;
                     };
                     if let ferrite_core::trouble::Say::Recovered { after } = full.ok(now) {
-                        tracing::info!(service = name, after = ?after, "accepting connections again");
+                        tracing::info!(
+                            service = name, failed_for_secs = after.as_secs(),
+                            "daemon: accepting connections again",
+                        );
                     }
                     let _ = stream.set_nodelay(true);
                     let (handle, registry) = (handle.clone(), registry.clone());
@@ -103,7 +108,7 @@ async fn run<F, Fut>(
                         handle(stream, peer).await;
                     });
                 }
-                Err(e) => tracing::warn!(service = name, error = %e, "accept failed"),
+                Err(e) => tracing::warn!(service = name, error = %e, "daemon: accept failed"),
             },
             _ = stop.wait_for(|s| *s) => break,
         }
@@ -155,7 +160,10 @@ pub fn serve_pair<S, P, PF, T, TF>(
                 let server = server.clone();
                 async move {
                     if let Err(e) = plain(server, stream, peer).await {
-                        tracing::debug!(%peer, error = %e, service = name, "session ended with an error");
+                        tracing::debug!(
+                            %peer, error = %e, service = name,
+                            "daemon: session ended with an error",
+                        );
                     }
                 }
             },
@@ -176,11 +184,16 @@ pub fn serve_pair<S, P, PF, T, TF>(
                     match tls.accept(stream).await {
                         Ok(s) => {
                             if let Err(e) = secure(server, s, peer).await {
-                                tracing::debug!(%peer, error = %e, service = tls_name, "session ended with an error");
+                                tracing::debug!(
+                                    %peer, error = %e, service = tls_name,
+                                    "daemon: session ended with an error",
+                                );
                             }
                         }
                         Err(e) => {
-                            tracing::debug!(%peer, error = %e, service = tls_name, "TLS handshake failed")
+                            tracing::debug!(
+                                %peer, error = %e, service = tls_name, "tls: handshake failed",
+                            )
                         }
                     }
                 }
@@ -207,11 +220,16 @@ pub async fn supervise<Fut>(
     info.state = match (result, asked) {
         (Ok(()), true) => ListenerState::Stopped,
         (Ok(()), false) => {
-            tracing::error!(service = %info.name, address = %info.address, "listener stopped unexpectedly");
+            tracing::error!(
+                service = %info.name, listen = %info.address,
+                "daemon: listener stopped unexpectedly",
+            );
             ListenerState::Failed { error: "stopped unexpectedly".into() }
         }
         (Err(e), _) => {
-            tracing::error!(service = %info.name, address = %info.address, error = %e, "listener failed");
+            tracing::error!(
+                service = %info.name, listen = %info.address, error = %e, "daemon: listener failed",
+            );
             ListenerState::Failed { error: e.to_string() }
         }
     };

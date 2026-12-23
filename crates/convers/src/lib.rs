@@ -793,7 +793,7 @@ impl Hub {
                     .map(|(id, _)| *id)
                     .collect();
                 if ids.is_empty() {
-                    tracing::debug!(%to, "convers: private message for no one here");
+                    tracing::debug!(nick = %to, "convers: private message for no one here");
                 }
                 for id in ids {
                     st.deliver(
@@ -815,7 +815,9 @@ impl Hub {
                 // name, so every host settles on the same one (F67).
                 let at = (time, host.to_ascii_lowercase());
                 if c.topic_at.as_ref().is_some_and(|last| at <= *last) {
-                    tracing::debug!(channel, time, %host, "convers: older topic ignored");
+                    tracing::debug!(
+                        channel, topic_time = time, %host, "convers: older topic ignored",
+                    );
                     return None;
                 }
                 c.topic_at = Some(at);

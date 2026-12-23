@@ -394,7 +394,7 @@ impl Forwarder {
                 continue;
             };
             if let Some(why) = self.decline(&p, partner).await? {
-                tracing::info!(%partner, proposal = %trimmed, answer = "declined", %why, "forwarding: offered to us");
+                tracing::info!(%partner, proposal = %trimmed, answer = "declined", reason = %why, "forwarding: offered to us");
                 summary.declined_by_us += 1;
                 t.write_text(&format!("NO - {why}\n>\n")).await?;
                 continue;

@@ -112,7 +112,7 @@ pub fn post(
 
 /// One line per message stored, whichever way it came in (the BBS, SMTP,
 /// NNTP, the web, forwarding): its trail in the log starts here, and ends
-/// at "forwarding: sent" or "smtp: sent". A hold that needs the sysop is a
+/// at "forwarding: confirmed" or "smtp: sent". A hold that needs the sysop is a
 /// warning; loop and age holds, which protect the network, aren't.
 fn log_posted(p: &Post<'_>, posted: &Posted, prepared: &Prepared) {
     let filed: Vec<&str> = posted.filings.iter().map(|f| f.area.as_str()).collect();
@@ -128,18 +128,17 @@ fn log_posted(p: &Post<'_>, posted: &Posted, prepared: &Prepared) {
         {
             tracing::warn!(
                 message_id = id, bid = %posted.bid, %kind, from = p.from, to = p.to,
-                origin = p.origin, filed = ?filed, queued = ?queued, waiting = ?waiting, held,
-                "message held"
+                origin = p.origin, filed = ?filed, queued = ?queued, waiting = ?waiting,
+                reason = held, "message: held",
             )
         }
         Some(held) => tracing::info!(
-            message_id = id, bid = %posted.bid, %kind, from = p.from, to = p.to,
-            origin = p.origin, filed = ?filed, queued = ?queued, waiting = ?waiting, held,
-            "message held"
+            message_id = id, bid = %posted.bid, %kind, from = p.from, to = p.to, origin = p.origin,
+            filed = ?filed, queued = ?queued, waiting = ?waiting, reason = held, "message: held",
         ),
         None => tracing::info!(
-            message_id = id, bid = %posted.bid, %kind, from = p.from, to = p.to,
-            origin = p.origin, filed = ?filed, queued = ?queued, "message stored"
+            message_id = id, bid = %posted.bid, %kind, from = p.from, to = p.to, origin = p.origin,
+            filed = ?filed, queued = ?queued, "message: stored",
         ),
     }
 }
@@ -148,8 +147,8 @@ fn log_posted(p: &Post<'_>, posted: &Posted, prepared: &Prepared) {
 fn log_not_posted(p: &Post<'_>, e: &PostError) {
     if matches!(e, PostError::Refused(_) | PostError::Unroutable(_) | PostError::BadBid(_)) {
         tracing::info!(
-            kind = %p.kind.letter(), from = p.from, to = p.to, origin = p.origin,
-            why = %e, "message not stored"
+            kind = %p.kind.letter(), from = p.from, to = p.to, origin = p.origin, reason = %e,
+            "message: not stored",
         );
     }
 }

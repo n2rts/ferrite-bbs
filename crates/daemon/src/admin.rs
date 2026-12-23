@@ -88,7 +88,10 @@ fn handle(request: &str, registry: &Registry) -> Response {
             }
         },
         Ok(Request::Audit { what, by, changes }) => {
-            tracing::info!(command = %what, %by, changes = ?changes, "admin: changed from the command line");
+            tracing::info!(
+                command = %what, local_user = %by, changes = ?changes,
+                "admin: changed from the command line",
+            );
             Response::Ok { message: "logged".into() }
         }
         Err(e) => Response::Error { message: format!("bad request: {e}") },
@@ -126,7 +129,7 @@ where
 {
     tokio::spawn(async move {
         if let Err(e) = serve_connection(stream, registry).await {
-            tracing::debug!(error = %e, "admin connection ended with an error");
+            tracing::debug!(error = %e, "admin: connection ended with an error");
         }
     });
 }
@@ -225,19 +228,19 @@ mod imp {
         let listener = match bound {
             Ok(l) => l,
             Err(e) => {
-                tracing::error!(endpoint = %endpoint.display(), error = %e, "admin socket failed to start");
+                tracing::error!(listen = %endpoint.display(), error = %e, "admin: failed to start");
                 record(&registry, "unix", endpoint, ListenerState::Failed { error: e.to_string() });
                 return Ok(());
             }
         };
-        tracing::info!(endpoint = %endpoint.display(), "admin socket listening");
+        tracing::info!(listen = %endpoint.display(), "admin: listening");
         record(&registry, "unix", endpoint, ListenerState::Listening);
 
         loop {
             tokio::select! {
                 accepted = listener.accept() => match accepted {
                     Ok((stream, _)) => spawn_connection(stream, registry.clone()),
-                    Err(e) => tracing::warn!(error = %e, "admin accept failed"),
+                    Err(e) => tracing::warn!(error = %e, "admin: accept failed"),
                 },
                 _ = shutdown.wait_for(|stop| *stop) => break,
             }
@@ -283,19 +286,19 @@ mod imp {
                 bail!("another ferrite-bbs is already running: {} exists", endpoint.display());
             }
             Err(e) => {
-                tracing::error!(endpoint = %endpoint.display(), error = %e, "admin pipe failed to start");
+                tracing::error!(listen = %endpoint.display(), error = %e, "admin: failed to start");
                 record(&registry, "pipe", endpoint, ListenerState::Failed { error: e.to_string() });
                 return Ok(());
             }
         };
-        tracing::info!(endpoint = %endpoint.display(), "admin pipe listening");
+        tracing::info!(listen = %endpoint.display(), "admin: listening");
         record(&registry, "pipe", endpoint, ListenerState::Listening);
 
         loop {
             tokio::select! {
                 connected = server.connect() => {
                     if let Err(e) = connected {
-                        tracing::warn!(error = %e, "admin pipe connect failed");
+                        tracing::warn!(error = %e, "admin: accept failed");
                         continue;
                     }
                     // Create the next instance before handing this one off, so a

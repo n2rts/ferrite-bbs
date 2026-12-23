@@ -158,9 +158,8 @@ impl Tls {
             }
             match self.reload_if_changed() {
                 Ok(true) => tracing::info!(
-                    cert = %self.cert.display(),
-                    sha256 = %self.fingerprint(),
-                    "tls: certificate reloaded"
+                    path = %self.cert.display(), fingerprint = %self.fingerprint(),
+                    "tls: certificate reloaded",
                 ),
                 Ok(false) => {}
                 Err(e) => {

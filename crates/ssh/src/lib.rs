@@ -127,7 +127,9 @@ impl russh::server::Handler for Conn {
         let (store, peer) = (&self.server.mailbox.store, self.peer.to_string());
         match ferrite_mailbox::auth::verify_logged(store, "ssh", &peer, user, password).await {
             Some(u) => {
-                tracing::info!(peer = %self.peer, login = %u.login, "ssh: password login");
+                tracing::info!(
+                    peer = %self.peer, user = %u.login, method = "password", "ssh: logged in",
+                );
                 self.user = Some(u);
                 Ok(Auth::Accept)
             }
@@ -155,15 +157,19 @@ impl russh::server::Handler for Conn {
         match self.user(user).await {
             Some(u) if self.has_key(&u, key.public_key).await => {
                 tracing::info!(
-                    peer = %self.peer, login = %u.login,
-                    key = %key.public_key.fingerprint(HashAlg::Sha256), "ssh: key login"
+                    peer = %self.peer, user = %u.login,
+                    fingerprint = %key.public_key.fingerprint(HashAlg::Sha256), method = "key",
+                    "ssh: logged in",
                 );
                 self.user = Some(u);
                 Ok(Auth::Accept)
             }
             _ => {
                 let fingerprint = key.public_key.fingerprint(HashAlg::Sha256);
-                tracing::info!(peer = %self.peer, login = user, key = %fingerprint, "ssh: key login refused");
+                tracing::info!(
+                    peer = %self.peer, login = user, fingerprint = %fingerprint,
+                    "ssh: key login refused",
+                );
                 Ok(Auth::reject())
             }
         }
@@ -239,13 +245,17 @@ impl russh::server::Handler for Conn {
                 .with_size(chan.size.clone());
         let (cx, peer) = (self.server.mailbox.clone(), self.peer);
         tokio::spawn(async move {
+            let started = std::time::Instant::now();
             let mut term = term;
             match ferrite_mailbox::run(&mut term, &cx, Identity::Account(user)).await {
                 Ok(Ended::Forwarding { login, .. }) => {
-                    tracing::info!(%peer, login, "ssh: forwarding isn't offered over SSH");
+                    tracing::info!(%peer, user = login, "ssh: forwarding isn't offered over SSH");
                 }
-                Ok(ended) => tracing::info!(%peer, ?ended, "ssh session ended"),
-                Err(e) => tracing::debug!(%peer, error = %e, "ssh session ended with an error"),
+                Ok(ended) => tracing::info!(
+                    %peer, reason = ended.reason(), duration_secs = started.elapsed().as_secs(),
+                    "ssh: session ended"
+                ),
+                Err(e) => tracing::debug!(%peer, error = %e, "ssh: session ended with an error"),
             }
             let _ = handle.exit_status_request(channel, 0).await;
             let _ = handle.eof(channel).await;

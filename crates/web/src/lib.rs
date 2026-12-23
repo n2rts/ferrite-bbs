@@ -603,7 +603,10 @@ async fn login(
     let u = match ferrite_mailbox::auth::check(&web.mailbox.store, &login, &f.password).await {
         Ok(u) => u,
         Err(ferrite_mailbox::auth::Denied::Unavailable(e)) => {
-            tracing::error!(%peer, login, error = %e, "can't check a login: the account store didn't answer");
+            tracing::error!(
+                service = "web", %peer, login, error = %e,
+                "login: can't check: the account store didn't answer",
+            );
             return (StatusCode::SERVICE_UNAVAILABLE, "can't check logins just now")
                 .into_response();
         }
@@ -626,7 +629,7 @@ async fn login(
         expires: Instant::now() + SESSION_LIFETIME,
     };
     web.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(token.clone(), session);
-    tracing::info!(%peer, user = %u.login, "web login");
+    tracing::info!(%peer, user = %u.login, "web: logged in");
     let cookie = format!(
         "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
         SESSION_LIFETIME.as_secs()
@@ -1137,7 +1140,7 @@ async fn kill(
     }
     match web.store(move |s| s.transaction(|tx| tx.kill(id, n))).await {
         Ok(_) => {
-            tracing::info!(user = %me.login, area = %name, n, "web: killed");
+            tracing::info!(user = %me.login, area = %name, messages = n, "web: killed");
             Redirect::to(&format!("/area/{}", seg(&name))).into_response()
         }
         Err(r) => r,

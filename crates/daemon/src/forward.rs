@@ -23,13 +23,16 @@ pub async fn answer<T: Terminal>(t: &mut T, fwd: &Forwarder, login: &str, sid: &
 }
 
 async fn answer_in_session<T: Terminal>(t: &mut T, fwd: &Forwarder, login: &str, sid: &str) {
+    let started = std::time::Instant::now();
     let l = login.to_string();
     let is_bbs = matches!(
         fwd.store.read(move |s| s.user_by_login(&l)).await,
         Ok(Ok(Some(u))) if u.has_role("bbs") && !u.has_role("disabled")
     );
     if !is_bbs {
-        tracing::warn!(%login, %sid, "forwarding refused: account doesn't have the bbs role");
+        tracing::warn!(
+            user = %login, %sid, "forwarding: refused: the account doesn't have the bbs role",
+        );
         let _ = t.write_text("*** This account isn't set up for forwarding.\n").await;
         return;
     }
@@ -40,9 +43,26 @@ async fn answer_in_session<T: Terminal>(t: &mut T, fwd: &Forwarder, login: &str,
     // In session meanwhile, so the scheduler doesn't call it too. If we're
     // calling it already, it's still answered.
     let _in_session = fwd.sessions.begin(login);
-    match fwd.answer(t, login, &sid).await {
-        Ok(s) => tracing::info!(partner = %login, summary = ?s, "forwarding session done"),
-        Err(e) => tracing::warn!(partner = %login, error = %e, "forwarding session failed"),
+    let result = fwd.answer(t, login, &sid).await;
+    log_session_end(login, &result, started);
+}
+
+/// A forwarding session's last line: what it did, and how long it took.
+fn log_session_end(
+    partner: &str,
+    result: &std::io::Result<ferrite_fwd::Summary>,
+    started: std::time::Instant,
+) {
+    let duration_secs = started.elapsed().as_secs();
+    match result {
+        Ok(s) => tracing::info!(
+            %partner, sent = s.sent, received = s.received,
+            declined_by_partner = s.declined_by_partner, declined_by_us = s.declined_by_us,
+            received_held = s.held, duration_secs, "forwarding: session done"
+        ),
+        Err(e) => {
+            tracing::warn!(%partner, error = %e, duration_secs, "forwarding: session failed")
+        }
     }
 }
 
@@ -82,17 +102,18 @@ pub async fn scheduler(
         match &refreshed {
             Ok(()) => {
                 if let ferrite_core::trouble::Say::Recovered { after } = trouble.ok(now) {
-                    tracing::info!(after = ?after, "forwarding: queue counts can be read again");
+                    tracing::info!(
+                        failed_for_secs = after.as_secs(),
+                        "forwarding: queue counts can be read again",
+                    );
                 }
             }
             Err(e) => {
                 if let ferrite_core::trouble::Say::Failing { since, repeats } = trouble.failed(now)
                 {
                     tracing::warn!(
-                        error = %e,
-                        failing_for = ?since,
-                        repeats,
-                        "forwarding: queue counts couldn't be read; status shows old ones"
+                        error = %e, failed_for_secs = since.as_secs(), repeats,
+                        "forwarding: queue counts couldn't be read; status shows old ones",
                     );
                 }
             }
@@ -139,7 +160,7 @@ pub async fn scheduler(
                 continue;
             }
             if !forced && let Err(why) = due(&fwd.store, p).await {
-                tracing::debug!(partner = %call, %why, "forwarding: not calling");
+                tracing::debug!(partner = %call, reason = %why, "forwarding: not calling");
                 continue;
             }
             lock(&calling).insert(call.clone());
@@ -185,6 +206,7 @@ impl CallOne {
                 None
             }
             Some(in_session) => {
+                let started = std::time::Instant::now();
                 let limit = self.settings.get().session_limit;
                 // The session's span covers the time limit and the summary
                 // too, so they're logged with its session number.
@@ -206,16 +228,13 @@ impl CallOne {
                     )),
                 };
                 drop(in_session);
-                Some((result, session_span))
+                Some((result, session_span, started))
             }
         };
         drop(slot);
         lock(&self.calling).remove(&call);
-        let Some((result, session_span)) = result else { return };
-        session_span.in_scope(|| match &result {
-            Ok(s) => tracing::info!(partner = %call, summary = ?s, "forwarding session done"),
-            Err(e) => tracing::warn!(partner = %call, error = %e, "forwarding call failed"),
-        });
+        let Some((result, session_span, started)) = result else { return };
+        session_span.in_scope(|| log_session_end(&call, &result, started));
         self.registry.update_partner(&call, |info| {
             info.last_session = Some(jiff::Timestamp::now());
             info.last_result = Some(match &result {
@@ -358,8 +377,8 @@ async fn call_partner_in_session(
                 };
                 // Line 1 is the main connect line; higher ones are alternates.
                 tracing::info!(
-                    partner = %p.call, connect = %c, line = i + 1, of = connects.len(),
-                    %local, %remote, "forwarding: connected"
+                    partner = %p.call, connect = %c, attempt = i + 1, connects = connects.len(),
+                    %local, peer = %remote, "forwarding: connected",
                 );
                 return run_link(fwd, p, link).await;
             }
@@ -661,11 +680,15 @@ pub async fn expiry(
         match store.call(move |s| s.transaction(|tx| tx.expire_bulletins(cutoff))).await {
             Ok(Ok(n)) => {
                 last_run = Some(now.date());
-                tracing::info!(killed = n, days, "expiry: old bulletins killed");
+                tracing::info!(messages = n, days, "expiry: old bulletins killed");
             }
             // Tried again at the next tick.
-            _ => {
-                tracing::warn!("expiry failed");
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "expiry: bulletins not expired");
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "expiry: bulletins not expired");
                 continue;
             }
         }
@@ -680,7 +703,8 @@ pub async fn expiry(
                     days = purge_days,
                     "expiry: killed messages purged"
                 ),
-                _ => tracing::warn!("purge failed"),
+                Ok(Err(e)) => tracing::warn!(error = %e, "expiry: purge failed"),
+                Err(e) => tracing::warn!(error = %e, "expiry: purge failed"),
             }
         }
     }

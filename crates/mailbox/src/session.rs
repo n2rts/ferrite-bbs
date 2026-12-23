@@ -146,6 +146,20 @@ pub enum Ended {
     },
 }
 
+impl Ended {
+    /// How it ended, for the log's `reason`.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Ended::Bye => "bye",
+            Ended::Disconnected => "disconnected",
+            Ended::LoginFailed => "login failed",
+            Ended::IdleTimeout => "idle timeout",
+            Ended::Revoked => "account disabled or removed",
+            Ended::Forwarding { .. } => "forwarding",
+        }
+    }
+}
+
 /// Runs one session to the end.
 pub async fn run<T: Terminal>(t: &mut T, cx: &Context, identity: Identity) -> io::Result<Ended> {
     t.write_text(&format!("{} mailbox (ferrite-bbs {})\n", cx.own(), env!("CARGO_PKG_VERSION")))
@@ -161,13 +175,13 @@ pub async fn run<T: Terminal>(t: &mut T, cx: &Context, identity: Identity) -> io
     };
     let id = cx.next_id.fetch_add(1, Ordering::Relaxed);
     lock(&cx.online).insert(id, user.login.clone());
-    tracing::info!(user = %user.login, peer = %t.peer(), "mailbox login");
+    tracing::info!(user = %user.login, peer = %t.peer(), "mailbox: logged in");
     // Interactive output is paged, and the transport may echo and edit lines
     // itself. A BBS logging in to forward gets neither.
     let setting = if user.has_role("bbs") {
         // A partner set for FBB's B1 over telnet is offered B1 in the SID.
         if cx.routes.get().b1_over_telnet(&user.login) && !t.binary() && t.allow_binary() {
-            tracing::info!(user = %user.login, "B1 over telnet, FBB's way");
+            tracing::info!(user = %user.login, "mailbox: B1 over telnet, FBB's way");
         }
         Some(0)
     } else {
@@ -390,6 +404,17 @@ enum Via {
     Radio,
     /// SSH, by password or key, over an encrypted connection.
     Ssh,
+}
+
+impl Via {
+    /// For the log's `via`.
+    fn name(self) -> &'static str {
+        match self {
+            Via::Telnet => "telnet",
+            Via::Radio => "radio",
+            Via::Ssh => "ssh",
+        }
+    }
 }
 
 impl<'a> Session<'a> {
@@ -997,8 +1022,8 @@ impl<'a> Session<'a> {
                 // How it came in (the stored origin names only the account):
                 // the peer says telnet, plain TCP, SSH, or the radio call.
                 tracing::info!(
-                    user = %self.user.login, via = ?self.via, peer = %t.peer(),
-                    message_id = p.message_id, bid = %p.bid, "mailbox: message entered"
+                    user = %self.user.login, via = self.via.name(), peer = %t.peer(),
+                    message_id = p.message_id, bid = %p.bid, "mailbox: message entered",
                 );
                 let mut msg = format!("Message queued, BID {}.", p.bid);
                 if let Some(h) = p.filings.iter().find_map(|f| f.hold.as_ref()) {
@@ -1289,14 +1314,12 @@ impl<'a> Session<'a> {
             .map(|(n, _)| *n)
             .collect();
         if !refiled.is_empty() {
-            tracing::info!(
-                user = %self.user.login,
-                area = %self.area,
-                to = %target,
-                messages = ?refiled,
-                "{}",
-                if copy { "mailbox: copied" } else { "mailbox: moved" }
-            );
+            let (user, area) = (&self.user.login, &self.area);
+            if copy {
+                tracing::info!(%user, %area, to_area = %target, uids = ?refiled, "mailbox: copied");
+            } else {
+                tracing::info!(%user, %area, to_area = %target, uids = ?refiled, "mailbox: moved");
+            }
         }
         let mut out = String::new();
         for (n, r) in results {
@@ -1345,7 +1368,10 @@ impl<'a> Session<'a> {
             })
             .await?;
         if done > 0 {
-            tracing::info!(user = %self.user.login, area = %self.area, messages = ?picked, held = done, %reason, "mailbox: held");
+            tracing::info!(
+                user = %self.user.login, area = %self.area, uids = ?picked, messages = done,
+                %reason, "mailbox: held",
+            );
         }
         t.write_text(&format!("{done} of {n} held.\n")).await
     }
@@ -1707,12 +1733,18 @@ impl<'a> Session<'a> {
             GatewayKind::Finger => {
                 let (user, host) = g.target.split_once('@').unwrap_or(("", g.target.as_str()));
                 let addr = if host.contains(':') { host.to_string() } else { format!("{host}:79") };
-                tracing::info!(user = %self.user.login, gateway = %g.name, %addr, "mailbox: gateway (finger)");
+                tracing::info!(
+                    user = %self.user.login, gateway = %g.name, target = %addr,
+                    "mailbox: gateway (finger)",
+                );
                 t.write_text(&format!("Trying {addr}...\n")).await?;
                 match finger(&addr, user).await {
                     Ok(text) => t.write_raw(&text).await?,
                     Err(e) => {
-                        tracing::info!(user = %self.user.login, gateway = %g.name, %addr, error = %e, "mailbox: gateway failed");
+                        tracing::info!(
+                            user = %self.user.login, gateway = %g.name, target = %addr, error = %e,
+                            "mailbox: gateway failed",
+                        );
                         t.write_text(&format!("{}: {e}\n", g.name)).await?
                     }
                 }
@@ -1724,7 +1756,10 @@ impl<'a> Session<'a> {
                 } else {
                     format!("{}:23", g.target)
                 };
-                tracing::info!(user = %self.user.login, gateway = %g.name, %addr, "mailbox: gateway (telnet)");
+                tracing::info!(
+                    user = %self.user.login, gateway = %g.name, target = %addr,
+                    "mailbox: gateway (telnet)",
+                );
                 t.write_text(&format!("Trying {addr}...\n")).await?;
                 let connect = tokio::time::timeout(
                     Duration::from_secs(30),
@@ -1747,11 +1782,17 @@ impl<'a> Session<'a> {
                         }
                     }
                     Ok(Err(e)) => {
-                        tracing::info!(user = %self.user.login, gateway = %g.name, %addr, error = %e, "mailbox: gateway failed");
+                        tracing::info!(
+                            user = %self.user.login, gateway = %g.name, target = %addr, error = %e,
+                            "mailbox: gateway failed",
+                        );
                         t.write_text(&format!("{}: {e}\n", g.name)).await
                     }
                     Err(_) => {
-                        tracing::info!(user = %self.user.login, gateway = %g.name, %addr, error = "timed out", "mailbox: gateway failed");
+                        tracing::info!(
+                            user = %self.user.login, gateway = %g.name, target = %addr,
+                            error = "timed out", "mailbox: gateway failed",
+                        );
                         t.write_text(&format!("{}: timed out\n", g.name)).await
                     }
                 }
