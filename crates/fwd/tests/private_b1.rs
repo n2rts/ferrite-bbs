@@ -8,8 +8,8 @@
 //!
 //! The capture is raw IP of protocol 93 (tcpdump on the WireGuard interface)
 //! holding NET/ROM circuits on which a neighbor calls the local JNOS and
-//! forwards with B1. For each session, in order and on one store, the
-//! neighbor's bytes are fed to ferrite's answering side. ferrite must answer
+//! forwards with B1. For each session, in order with one store per answerer, the
+//! caller's bytes are fed to ferrite's answering side. ferrite must answer
 //! line for line as JNOS did, and file each message with its text intact.
 //! Sessions in which JNOS offered mail of its own are only decoded: ferrite
 //! has no such mail, so the neighbor's side of them can't be replayed.
@@ -156,9 +156,19 @@ async fn ferrite_answers_a_real_b1_partner_as_jnos_did() {
     assert!(!sessions.is_empty(), "no NET/ROM sessions with data");
     println!("replaying {} B1 sessions from the capture", sessions.len());
 
-    // One station for the whole replay, so BIDs accepted early are known
-    // later, as they were to JNOS. Areas for everything proposed.
-    let local = sessions[0].answerer.clone();
+    // Either end can call. Each answerer keeps its own BID history.
+    let mut stations: BTreeMap<String, Vec<Session>> = BTreeMap::new();
+    for session in sessions {
+        stations.entry(session.answerer.clone()).or_default().push(session);
+    }
+    let mut total = 0;
+    for (local, group) in stations {
+        total += replay_station(local, group).await;
+    }
+    assert!(total > 0, "no sessions were replayed");
+}
+
+async fn replay_station(local: String, sessions: Vec<Session>) -> usize {
     let mut store = Store::open_in_memory().unwrap();
     for s in &sessions {
         for l in split(&s.from_caller).0 {
@@ -189,7 +199,7 @@ async fn ferrite_answers_a_real_b1_partner_as_jnos_did() {
         // JNOS's side starts with its SID and prompt; ferrite's mailbox sends
         // those before the forwarder runs.
         let jnos_replies: Vec<&String> = jnos_text.iter().skip(2).collect();
-        if s.answerer != local || jnos_replies.iter().any(|l| l.starts_with("FA ")) {
+        if jnos_replies.iter().any(|l| l.starts_with("FA ")) {
             decoded_only += 1;
             eprintln!(
                 "session {n}: {} -> {}: decoded only ({} and {} messages)",
@@ -204,7 +214,8 @@ async fn ferrite_answers_a_real_b1_partner_as_jnos_did() {
         let sid_end = s.from_caller.iter().position(|&b| b == b'\r').unwrap() + 1;
         let mut t = support::Script::new(&s.from_caller[sid_end..]);
         let sid = Sid::parse(&caller_text[0]).unwrap();
-        let summary = fwd.answer(&mut t, &s.caller, &sid).await;
+        let summary =
+            fwd.answer(&mut t, &s.caller, &sid).await.expect("captured session completed");
         let (ours, _) = split(&t.written);
         eprintln!(
             "session {n}: {} -> {}: JNOS {:?}, ferrite {:?} ({summary:?})",
@@ -249,5 +260,5 @@ async fn ferrite_answers_a_real_b1_partner_as_jnos_did() {
         replayed.len(),
         stored.len()
     );
-    assert!(!replayed.is_empty());
+    replayed.len()
 }

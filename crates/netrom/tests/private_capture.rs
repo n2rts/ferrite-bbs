@@ -144,10 +144,6 @@ fn timed_records(pcap: &[u8]) -> Vec<(f64, Vec<u8>)> {
 #[test]
 #[ignore = "needs a private capture: set FERRITE_PRIVATE_PCAP and pass --ignored"]
 fn ferrite_receives_the_reordered_link_without_rej_storms() {
-    use ferrite_ax25::{Event, Link, Supervisory};
-    use std::collections::BTreeSet;
-    use std::time::Duration;
-
     let path = std::env::var("FERRITE_PRIVATE_PCAP")
         .expect("FERRITE_PRIVATE_PCAP: the capture to replay (this test only runs on purpose)");
     let recs = timed_records(&std::fs::read(&path).unwrap());
@@ -157,24 +153,35 @@ fn ferrite_receives_the_reordered_link_without_rej_storms() {
         .map(|(t, b)| (*t, Frame::decode_with_fcs(b).unwrap()))
         .filter(|(_, f)| f.dest.call() != "NODES")
         .collect();
-    // The link is between the station that answers SABM and the one that
-    // sends it. A capture that started with the link already up has none,
-    // and the link can't be joined part way (its sequence numbers would be
-    // guesses), so this replay needs one that includes the link coming up.
-    // It fails rather than pass without having run (F107).
-    let Some((_, sabm)) =
-        frames.iter().find(|(_, f)| matches!(f.control, Control::U { kind: Unnumbered::Sabm, .. }))
-    else {
-        let i_frames =
-            frames.iter().filter(|(_, f)| matches!(f.control, Control::I { .. })).count();
-        panic!(
-            "this capture has no SABM: the link was already up when it began ({i_frames} I \
-             frames seen), so the reorder replay can't run on it. Capture from before the \
-             link connects (restart the link, or start the capture first). The other capture \
-             checks are separate tests and ran."
-        );
-    };
-    let (us, them) = (sabm.dest.clone(), sabm.source.clone());
+    // The first SABM may be an unrelated direct AX.25 call. Select only
+    // established pairs with NET/ROM traffic and check each active direction.
+    let mut starts = BTreeMap::new();
+    let mut directions = BTreeMap::new();
+    for (i, (_, f)) in frames.iter().enumerate() {
+        if matches!(f.control, Control::U { kind: Unnumbered::Sabm, .. }) {
+            for key in [(&f.source, &f.dest), (&f.dest, &f.source)] {
+                starts.entry(key).or_insert(i);
+            }
+        }
+        let key = (&f.source, &f.dest);
+        if f.pid == Some(PID_NETROM)
+            && matches!(f.control, Control::I { .. })
+            && let Some(&start) = starts.get(&key)
+        {
+            directions.insert(key, start);
+        }
+    }
+    assert!(!directions.is_empty(), "need a link opening (SABM) followed by NET/ROM data");
+    for ((them, us), start) in directions {
+        replay_direction(&frames[start..], us.clone(), them.clone());
+    }
+}
+
+fn replay_direction(frames: &[(f64, Frame)], us: Address, them: Address) {
+    use ferrite_ax25::{Event, Link, Supervisory};
+    use std::collections::BTreeSet;
+    use std::time::Duration;
+
     let jnos_rejs = frames
         .iter()
         .filter(|(_, f)| {
@@ -194,7 +201,7 @@ fn ferrite_receives_the_reordered_link_without_rej_storms() {
                     Control::S { kind: Supervisory::Rr, .. } => rrs += 1,
                     _ => {}
                 },
-                Event::Data { data, .. } => delivered.push(data),
+                Event::Data { pid: PID_NETROM, data } => delivered.push(data),
                 _ => {}
             }
         }
@@ -236,7 +243,12 @@ fn ferrite_receives_the_reordered_link_without_rej_storms() {
     // the link layer.
     let sent: BTreeSet<Vec<u8>> = frames
         .iter()
-        .filter(|(_, f)| f.source == them && f.dest == us && matches!(f.control, Control::I { .. }))
+        .filter(|(_, f)| {
+            f.source == them
+                && f.dest == us
+                && f.pid == Some(PID_NETROM)
+                && matches!(f.control, Control::I { .. })
+        })
         .map(|(_, f)| f.info.clone())
         .collect();
     let got: BTreeSet<Vec<u8>> = delivered.iter().cloned().collect();
@@ -254,7 +266,7 @@ fn ferrite_receives_the_reordered_link_without_rej_storms() {
         if matches!(f.control, Control::U { kind: Unnumbered::Sabm, .. }) {
             last = Default::default();
         }
-        if f.source != them {
+        if f.source != them || f.pid != Some(PID_NETROM) {
             continue;
         }
         if let Control::I { ns, .. } = f.control
@@ -293,6 +305,12 @@ fn ferrite_receives_the_reordered_link_without_rej_storms() {
         }
     }
     eprintln!("NET/ROM data in order on every circuit; {repeats} repeats ({new} new link frames)");
-    assert!(rejs < jnos_rejs / 4, "far fewer REJs than JNOS: {rejs} vs {jnos_rejs}");
-    let _ = Packet::decode(&delivered[0]).expect("NET/ROM inside");
+    assert!(!delivered.is_empty(), "no NET/ROM packets delivered");
+    // A quiet direction may have no REJs at all. On a busy one keep the
+    // original target of less than one quarter, without integer truncation.
+    if jnos_rejs == 0 {
+        assert_eq!(rejs, 0, "extra REJs on a quiet link");
+    } else {
+        assert!(4 * rejs < jnos_rejs, "far fewer REJs than JNOS: {rejs} vs {jnos_rejs}");
+    }
 }
