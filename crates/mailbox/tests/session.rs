@@ -861,3 +861,63 @@ async fn wrong_codes_lock_sysop_out_for_a_while() {
         session_as(&cx, radio("Q1ABC"), &[&format!("SYSOP {right}"), "USERS", "B"]).await;
     assert!(out.contains("refused for this account until") && !out.contains("Q3DEF"), "{out}");
 }
+
+/// The list commands, as JNOS's are: L the unread, LA everything, L n m a
+/// range, LB and LT by type, LS by subject, L> by To, L< by From, L@ by the
+/// BBS in To (with or without a space).
+#[tokio::test]
+async fn list_commands_select_as_jnos_does() {
+    let (cx, store) = context(vec![]);
+    let messages = [
+        ('B', "tech@ww", "q4ghi@q4ghi", "Radio news"),
+        ('T', "10001@ntsny", "q5jkl@q5jkl", "QTC 1 Albany"),
+        ('B', "tech@ww", "q3def@q1abc", "Antenna"),
+        ('T', "12345@ntsca", "q4ghi@q4ghi", "QTC 2 Fresno"),
+    ];
+    store
+        .call(move |s| {
+            s.transaction(|tx| {
+                let a = tx.ensure_area("tech", Some("Technical"), AreaKind::Public, true)?;
+                for (kind, to, from, subject) in messages {
+                    let m = tx.insert_message(&ferrite_store::NewMessage {
+                        kind: Some(kind),
+                        to_addr: Some(to.into()),
+                        from_addr: Some(from.into()),
+                        subject: Some(subject.into()),
+                        raw: format!("Subject: {subject}\r\n\r\nbody\r\n").into_bytes(),
+                        origin: "test".into(),
+                        ..Default::default()
+                    })?;
+                    tx.add_to_area(m, a, None)?;
+                }
+                Ok(())
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let all = ["Radio news", "QTC 1 Albany", "Antenna", "QTC 2 Fresno"];
+    // What `cmd` lists, after `before`: the subjects shown.
+    let lists = |before: &'static [&'static str], cmd: &'static str| {
+        let cx = &cx;
+        async move {
+            let mut lines = vec!["q3def", "secret-3", "A tech"];
+            lines.extend_from_slice(before);
+            lines.extend(["X", cmd, "B"]);
+            let (_, out) = session(cx, &lines).await;
+            let after = out.rsplit_once("Expert mode").map(|(_, a)| a.to_string()).unwrap();
+            all.iter().filter(|s| after.contains(*s)).copied().collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(lists(&["R 1"], "L").await, ["QTC 1 Albany", "Antenna", "QTC 2 Fresno"]);
+    assert_eq!(lists(&["R 1"], "LA").await, all);
+    assert_eq!(lists(&[], "L 2 3").await, ["QTC 1 Albany", "Antenna"]);
+    assert_eq!(lists(&[], "LT").await, ["QTC 1 Albany", "QTC 2 Fresno"]);
+    assert_eq!(lists(&[], "LB").await, ["Radio news", "Antenna"]);
+    assert_eq!(lists(&[], "LS antenna").await, ["Antenna"]);
+    assert_eq!(lists(&[], "L> 10001").await, ["QTC 1 Albany"]);
+    assert_eq!(lists(&[], "L< q4ghi").await, ["Radio news", "QTC 2 Fresno"]);
+    assert_eq!(lists(&[], "L@ntsca").await, ["QTC 2 Fresno"]);
+    assert_eq!(lists(&[], "L@ NTSNY").await, ["QTC 1 Albany"]);
+    assert!(lists(&[], "LS").await.is_empty());
+}

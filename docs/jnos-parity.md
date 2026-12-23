@@ -55,13 +55,13 @@ every mailbox command).
 | `?`, `H`, `HELP` | Implemented | |
 | `A`, `AF`, `A name` | Partial | `A` and `A name`; no `AF` |
 | `B`, `BYE` | Implemented | |
-| `L`, `LM`, `LB`, `LL n` | Implemented | |
-| `LA`, `LT`, `LS subject`, `L> to`, `L< from`, `L@ at` | Missing | `LT` (list traffic) is the NTS operator's list |
+| `L` (unread), `LM`, `L n [m]`, `LA`, `LB`, `LT`, `LL n` | Implemented | As JNOS: `L` and `LM` list the unread |
+| `LS subject`, `L> to`, `L< from`, `L@ bbs` | Implemented | With or without a space before the text |
 | `R n`, `RM` | Implemented | |
 | `V`, `VH`, `VM` | Partial | `V` and `RH` read with headers; no `VM` |
 | `S`, `SP`, `SB`, `ST`, `SR` | Implemented | |
 | `SC` (send a copy) | Missing | |
-| `SF` | Retired | Forwarding partners send with their own protocol |
+| `SF user` (forward a copy to a user) | Missing | |
 | `K n`, `KM` | Implemented | |
 | `KA`, `KU` (unkill) | Missing | |
 | `M`, `ML`, `MS` | Partial | `U` shows who's on now; no list of past users |
@@ -108,7 +108,7 @@ every mailbox command).
 |---|---|---|
 | Personal mail, bulletins, areas | Verified | The author's whole spool replays as JNOS filed it |
 | NTS traffic: routing and filing | Verified | Same replay |
-| NTS traffic: `LT` | Missing | Section 2 |
+| NTS traffic: `LT`, `L> zip`, `L@ ntsxx` | Implemented | Section 2 |
 | `rewrite`, `alias`, `forward.bbs` | Verified | `translate-jnos`, replayed |
 | `!ng!` (newsgroup) alias targets | Missing | Skipped by the router; local areas and NNTP still work |
 | Holds: loop, age, sysop | Implemented | |

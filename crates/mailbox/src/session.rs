@@ -595,6 +595,14 @@ impl<'a> Session<'a> {
             Some((c, r)) => (c.to_ascii_uppercase(), r.trim()),
             None => (line.to_ascii_uppercase(), ""),
         };
+        // `L>xxx`, `L<xxx`, `L@xxx`: the text may follow without a space.
+        let (cmd, rest) = match cmd.as_bytes() {
+            [b'L', b'>' | b'<' | b'@', _, ..] if rest.is_empty() => {
+                let l = line.trim();
+                (cmd[..2].to_string(), l[2..].trim())
+            }
+            _ => (cmd, rest),
+        };
         if let Some(g) =
             self.cx.config.get().gateway.iter().find(|g| g.name.eq_ignore_ascii_case(&cmd)).cloned()
         {
@@ -609,10 +617,25 @@ impl<'a> Session<'a> {
             }
             "?" | "H" | "HELP" => self.help(t).await?,
             "A" | "AREA" => self.area_cmd(t, rest).await?,
-            "L" | "LIST" => self.list(t, ListWhat::All, rest).await?,
-            "LM" => self.list(t, ListWhat::Mine, rest).await?,
-            "LB" => self.list(t, ListWhat::Bulletins, rest).await?,
+            // As JNOS lists: L (and LM) the unread, L n [m] from n (to m),
+            // LA everything.
+            "L" | "LIST" | "LM" => {
+                let what =
+                    if rest.split_whitespace().next().is_some_and(|w| w.parse::<i64>().is_ok()) {
+                        ListWhat::Range
+                    } else {
+                        ListWhat::Unread
+                    };
+                self.list(t, what, rest).await?
+            }
+            "LA" => self.list(t, ListWhat::All, rest).await?,
+            "LB" => self.list(t, ListWhat::Kind('B'), rest).await?,
+            "LT" => self.list(t, ListWhat::Kind('T'), rest).await?,
             "LL" => self.list(t, ListWhat::Last, rest).await?,
+            "LS" => self.list(t, ListWhat::Subject, rest).await?,
+            "L>" => self.list(t, ListWhat::To, rest).await?,
+            "L<" => self.list(t, ListWhat::From, rest).await?,
+            "L@" => self.list(t, ListWhat::At, rest).await?,
             "LH" if sysop => self.list(t, ListWhat::Held, rest).await?,
             "R" | "READ" => self.read_cmd(t, rest, false).await?,
             "RH" | "V" => self.read_cmd(t, rest, true).await?,
@@ -679,8 +702,9 @@ impl<'a> Session<'a> {
     async fn help<T: Terminal>(&self, t: &mut T) -> io::Result<()> {
         let mut h = String::from(
             "A [area]        list areas, or change to one\n\
-             L [n]           list messages (from number n)\n\
-             LM LB LL n      list mine / bulletins / the last n\n\
+             L  LA  L n [m]  list unread / all / from n (to m)\n\
+             LB LT LL n      list bulletins / traffic / the last n\n\
+             LS text  L> to  L< from  L@ bbs   list by subject, To, From, @BBS\n\
              R n...  RH n    read (RH: with full headers)\n\
              RM              read your unread personal mail\n\
              SP call[@bbs]   send personal mail; SB cat@dist a bulletin; ST zip@ntsXX traffic\n\
@@ -830,24 +854,40 @@ impl<'a> Session<'a> {
     // ---- listing and reading ----
 
     async fn list<T: Terminal>(&self, t: &mut T, what: ListWhat, rest: &str) -> io::Result<()> {
+        let text = rest.trim().to_ascii_lowercase();
+        if matches!(what, ListWhat::Subject | ListWhat::To | ListWhat::From | ListWhat::At)
+            && text.is_empty()
+        {
+            return t.write_text("List by what? (LS subject, L> to, L< from, L@ bbs)\n").await;
+        }
         let mut list = self.current_list().await?;
-        let n: Option<i64> = rest.split_whitespace().next().and_then(|n| n.parse().ok());
-        let me = self.user.login.to_ascii_lowercase();
+        let nums: Vec<i64> = rest.split_whitespace().map_while(|w| w.parse().ok()).collect();
+        let has = |field: &Option<String>| {
+            field.as_deref().is_some_and(|f| f.to_ascii_lowercase().contains(&text))
+        };
         match what {
-            ListWhat::All => {
-                if let Some(from) = n {
-                    list.retain(|e| e.uid >= from);
-                }
+            ListWhat::Unread => list.retain(|e| !e.read),
+            ListWhat::All => {}
+            ListWhat::Range => {
+                let (from, to) = (nums[0], nums.get(1).copied().unwrap_or(i64::MAX));
+                list.retain(|e| (from..=to).contains(&e.uid));
             }
-            ListWhat::Mine => list.retain(|e| {
-                user_part(e.to_addr.as_deref()) == me || user_part(e.from_addr.as_deref()) == me
-            }),
-            ListWhat::Bulletins => list.retain(|e| e.kind == Some('B')),
+            ListWhat::Kind(k) => list.retain(|e| e.kind == Some(k)),
             ListWhat::Last => {
-                let keep = n.unwrap_or(10).max(0) as usize;
+                let keep = nums.first().copied().unwrap_or(10).max(0) as usize;
                 let skip = list.len().saturating_sub(keep);
                 list.drain(..skip);
             }
+            ListWhat::Subject => list.retain(|e| has(&e.subject)),
+            ListWhat::To => list.retain(|e| has(&e.to_addr)),
+            ListWhat::From => list.retain(|e| has(&e.from_addr)),
+            // The BBS part of the To address: `L@ ntsny`, `L@ q2xyz`.
+            ListWhat::At => list.retain(|e| {
+                e.to_addr
+                    .as_deref()
+                    .and_then(|a| a.split_once('@'))
+                    .is_some_and(|(_, at)| at.to_ascii_lowercase().contains(&text))
+            }),
             ListWhat::Held => list.retain(|e| e.held.is_some()),
         }
         if list.is_empty() {
@@ -1861,11 +1901,27 @@ enum Flow {
 }
 
 #[derive(Debug, Clone, Copy)]
+/// What a list command lists, as JNOS's do.
 enum ListWhat {
+    /// `L`, `LM`: what this user hasn't read.
+    Unread,
+    /// `L n [m]`: from n, to m.
+    Range,
+    /// `LA`: everything.
     All,
-    Mine,
-    Bulletins,
+    /// `LB` bulletins, `LT` traffic.
+    Kind(char),
+    /// `LL n`: the last n.
     Last,
+    /// `LS text`: by subject.
+    Subject,
+    /// `L> text`: by To.
+    To,
+    /// `L< text`: by From.
+    From,
+    /// `L@ text`: by the BBS the To address names.
+    At,
+    /// `LH`: held (sysops).
     Held,
 }
 
@@ -1946,10 +2002,6 @@ fn split_numbers(s: &str) -> (Vec<i64>, String) {
         }
     }
     (out, words.collect::<Vec<_>>().join(" "))
-}
-
-fn user_part(addr: Option<&str>) -> String {
-    addr.unwrap_or_default().split('@').next().unwrap_or_default().trim().to_ascii_lowercase()
 }
 
 fn fmt_date(t: Option<i64>) -> String {
