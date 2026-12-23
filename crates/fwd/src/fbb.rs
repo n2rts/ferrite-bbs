@@ -368,6 +368,8 @@ impl Forwarder {
             .await
             .map_err(io::Error::other)?
             .map_err(io::Error::other)?;
+        // B1 acknowledges a turn's messages by carrying on normally.
+        tracing::info!(%partner, messages = n, "forwarding: partner confirmed what was sent");
         summary.sent += n;
         Ok(())
     }
@@ -394,10 +396,13 @@ impl Forwarder {
             return Ok(None);
         }
         let mut lines = String::new();
+        let mut offers = Vec::new();
         for m in &batch {
             *after = (*after).max(m.message_id);
-            lines.push_str(&self.fbb_proposal(m, partner).line());
+            let p = self.fbb_proposal(m, partner);
+            lines.push_str(&p.line());
             lines.push('\n');
+            offers.push(p);
         }
         lines.push_str("F>\n");
         t.write_text(&lines).await?;
@@ -417,7 +422,13 @@ impl Forwarder {
         };
         let mut states = Vec::new();
         let mut sent = Vec::new();
-        for (m, a) in batch.iter().zip(&answers) {
+        for ((m, a), offer) in batch.iter().zip(&answers).zip(&offers) {
+            let answer = match a {
+                Answer::Accept => "accepted",
+                Answer::Reject => "has it or refused",
+                Answer::Defer => "deferred",
+            };
+            tracing::info!(%partner, proposal = %offer.line(), %answer, "forwarding: offered");
             match a {
                 Answer::Accept => {
                     let text = self.outgoing_text(m, partner);
@@ -426,7 +437,9 @@ impl Forwarder {
                         .as_deref()
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or("(no subject)");
-                    t.write_bytes(&encode_message(subject, &text)).await?;
+                    let block = encode_message(subject, &text);
+                    t.write_bytes(&block).await?;
+                    tracing::info!(%partner, bid = %offer.bid, bytes = text.len(), compressed = block.len(), "forwarding: sent");
                     sent.push(m.message_id);
                 }
                 // They have it or won't take it: either way, done with it.
@@ -524,17 +537,29 @@ impl Forwarder {
             // is deferred when the batch offers it again: take the first, ask
             // for the other later. JNOS answers the same (`+=` for a new one
             // offered twice, `--` for one it has), as the live link showed.
-            let a = if p.mode != 'A' {
-                Answer::Reject
+            let (a, why) = if p.mode != 'A' {
+                (Answer::Reject, Some("a binary file".to_string()))
             } else if let Some(why) = self.decline(&p.as_proposal(), partner).await? {
-                tracing::debug!(%partner, bid = %p.bid, %why, "forwarding: declining");
                 summary.declined_by_us += 1;
-                Answer::Reject
+                (Answer::Reject, Some(why))
             } else if !batch_bids.insert(p.bid.to_ascii_uppercase()) {
-                Answer::Defer
+                (Answer::Defer, Some("offered twice in this batch".to_string()))
             } else {
-                Answer::Accept
+                (Answer::Accept, None)
             };
+            let answer = match a {
+                Answer::Accept => "accepted",
+                Answer::Reject => "declined",
+                Answer::Defer => "deferred",
+            };
+            match why {
+                Some(why) => {
+                    tracing::info!(%partner, proposal = %p.line(), %answer, %why, "forwarding: offered to us")
+                }
+                None => {
+                    tracing::info!(%partner, proposal = %p.line(), %answer, "forwarding: offered to us")
+                }
+            }
             answers.push(a);
         }
         let fs: String = answers.iter().map(|a| a.letter()).collect();

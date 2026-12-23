@@ -25,3 +25,4 @@ ferrite-ax25.workspace = true
 ferrite-netrom.workspace = true
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros"] }
 tempfile = "3.27.0"
+tracing-subscriber = "0.3.24"

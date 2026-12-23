@@ -359,3 +359,35 @@ async fn a_store_failure_at_the_receiver_keeps_it_queued() {
     let q = a.store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap();
     assert_eq!(q.len(), 1, "the sender keeps it");
 }
+
+/// Each message offered, the partner's answer, each one sent, and the
+/// partner's confirmation are in the log, as JNOS logs them; the answering
+/// side logs what it was offered.
+#[tokio::test]
+async fn the_log_names_each_offer_and_answer() {
+    let logs = support::capture_logs();
+    let a = station("Q4GHI", "Q5JKL");
+    let b = station("Q5JKL", "Q4GHI");
+    let bid = post(
+        &a,
+        "q3def@q3def.#nyc.ny.usa.noam",
+        MessageType::Personal,
+        "Hi",
+        b"Hello.
+",
+    )
+    .await;
+    session(&a, &b).await;
+    let has = |words: &[&str]| {
+        assert!(
+            logs.has(words),
+            "{words:?} in:
+{}",
+            logs.text()
+        )
+    };
+    has(&["forwarding: offered", "partner=Q5JKL", "FA P Q4GHI", &bid, "accepted"]);
+    has(&["forwarding: sent", "partner=Q5JKL", &bid, "compressed="]);
+    has(&["forwarding: partner confirmed", "partner=Q5JKL", "messages=1"]);
+    has(&["forwarding: offered to us", "partner=Q4GHI", "FA P Q4GHI", &bid, "accepted"]);
+}

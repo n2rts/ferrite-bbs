@@ -277,17 +277,24 @@ impl Forwarder {
                 from: m.from_addr.as_deref().map(|f| f.split('@').next().unwrap_or(f).to_string()),
                 bid: m.bid.clone(),
             };
-            t.write_text(&format!("{}\n", proposal.line())).await?;
+            let line = proposal.line();
+            t.write_text(&format!("{line}\n")).await?;
             let reply = read_reply(t).await?.ok_or_else(closed)?;
             let reply_up = reply.trim().to_ascii_uppercase();
+            let answer = |a: &str| {
+                tracing::info!(%partner, proposal = %line, reply = %reply.trim(), answer = a, "forwarding: offered");
+            };
             let state = if reply_up.starts_with("OK") {
+                answer("accepted");
                 self.send_message(t, &m, partner).await?;
                 wait_prompt(t).await?;
+                tracing::info!(%partner, bid = m.bid.as_deref().unwrap_or("(none)"), bytes = m.raw.len(), "forwarding: sent");
                 sent += 1;
                 summary.sent += 1;
                 "sent"
             } else if reply_up.starts_with("NO") || reply_up.starts_with("REJ") {
                 // They have it or don't want it: either way, done with it.
+                answer(if reply_up.starts_with("REJ") { "rejected" } else { "has it" });
                 wait_prompt(t).await?;
                 summary.declined_by_partner += 1;
                 if reply_up.starts_with("REJ") { "rejected" } else { "sent" }
@@ -370,14 +377,17 @@ impl Forwarder {
                 return Ok(Turn::Done);
             }
             let Some(p) = Proposal::parse(trimmed) else {
+                tracing::warn!(%partner, proposal = %trimmed, "forwarding: offer not understood");
                 t.write_text("NO - not understood\n>\n").await?;
                 continue;
             };
             if let Some(why) = self.decline(&p, partner).await? {
+                tracing::info!(%partner, proposal = %trimmed, answer = "declined", %why, "forwarding: offered to us");
                 summary.declined_by_us += 1;
                 t.write_text(&format!("NO - {why}\n>\n")).await?;
                 continue;
             }
+            tracing::info!(%partner, proposal = %trimmed, answer = "accepted", "forwarding: offered to us");
             t.write_text("OK\n").await?;
             let subject = read(t).await?.ok_or_else(closed)?;
             let mut body = Vec::new();
@@ -495,7 +505,7 @@ impl Forwarder {
             Some(h) => format!("{from_user}@{}", h.to_ascii_lowercase()),
             None => from_user,
         };
-        let (routes, station, p2, subject, body, partner, origin_s) = (
+        let (routes, station, p2, subject, body, received_from, origin_s) = (
             self.routes.get(),
             self.station.clone(),
             p.clone(),
@@ -519,7 +529,7 @@ impl Forwarder {
                         body: &body,
                         bid: p2.bid.as_deref(),
                         origin: &origin_s,
-                        received_from: Some(&partner),
+                        received_from: Some(&received_from),
                         raw: None,
                         received: None,
                         force_hold,
@@ -532,15 +542,15 @@ impl Forwarder {
         match result {
             Ok(posted) => {
                 summary.received += 1;
-                tracing::info!(bid = %posted.bid, to = %p.to, "forwarding: received");
+                tracing::info!(%partner, bid = %posted.bid, to = %p.to, "forwarding: received");
                 Ok(Receipt::Stored)
             }
             Err(PostError::DuplicateBid(b)) => {
-                tracing::info!(bid = %b, "forwarding: duplicate on arrival; dropped");
+                tracing::info!(%partner, bid = %b, "forwarding: duplicate on arrival; dropped");
                 Ok(Receipt::Duplicate)
             }
             Err(e) => {
-                tracing::warn!(error = %e, to = %p.to, "forwarding: received message not stored");
+                tracing::warn!(%partner, error = %e, to = %p.to, "forwarding: received message not stored");
                 Ok(Receipt::Failed(e.to_string()))
             }
         }

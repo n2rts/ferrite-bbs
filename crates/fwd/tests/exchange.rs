@@ -1,5 +1,7 @@
 //! Two stations forward to each other over the telnet transport. Fake calls.
 
+mod support;
+
 use ferrite_core::MessageType;
 use ferrite_fwd::{Forwarder, Sid, Summary};
 use ferrite_mailbox::{Post, Terminal};
@@ -364,4 +366,24 @@ async fn a_refused_login_fails_at_once() {
         .expect("fails at once, not after the read timeout");
     let err = result.expect_err("a refused login is an error");
     assert!(err.to_string().contains("Login incorrect"), "{err}");
+}
+
+/// Each message offered, the partner's answer, and each one sent are in
+/// the log, as JNOS logs them; the answering side logs what it was offered.
+#[tokio::test]
+async fn the_log_names_each_offer_and_answer() {
+    let logs = support::capture_logs();
+    let a = station("Q4GHI", "Q5JKL");
+    let b = station("Q5JKL", "Q4GHI");
+    let bid = post(&a, "q3def@q3def.#nyc.ny.usa.noam", MessageType::Personal, "Hi", "Hello.").await;
+    session(&a, &b).await;
+    let offered =
+        ["forwarding: offered", "partner=Q5JKL", "SP Q3DEF @ Q3DEF.#NYC.NY.USA.NOAM < Q4GHI"];
+    assert!(logs.has(&[&offered[..], &[bid.as_str(), "accepted"]].concat()), "{}", logs.text());
+    assert!(logs.has(&["forwarding: sent", "partner=Q5JKL", &bid]), "{}", logs.text());
+    assert!(
+        logs.has(&["forwarding: offered to us", "partner=Q4GHI", &bid, "accepted"]),
+        "{}",
+        logs.text()
+    );
 }
