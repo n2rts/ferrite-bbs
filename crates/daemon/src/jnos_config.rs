@@ -95,6 +95,8 @@ struct Seen {
     holdold: Option<u64>,
     expire_at: Option<String>,
     nr_call: Option<String>,
+    /// `ax25 bbscall` and `ax25 alias`.
+    mailbox_calls: Vec<String>,
     nr_alias: Option<String>,
     nr: Vec<(&'static str, String, String)>,
     axip: Vec<(String, String, Option<String>)>,
@@ -142,9 +144,13 @@ pub fn convert_with_secrets(autoexec: &str, secrets_file: &str) -> Conversion {
         match (at(0), at(1)) {
             ("ip", "address") => s.ip = Some(arg(2)),
             ("ax25", "mycall") => s.callsign = Some(arg(2).to_ascii_uppercase()),
-            ("ax25", "bbscall" | "ttycall") => note(
+            // Direct AX.25 connections to these are the mailbox in JNOS.
+            ("ax25", "bbscall" | "alias") => s.mailbox_calls.push(arg(2).to_ascii_uppercase()),
+            ("ax25", "ttycall") => note(
                 n,
-                "separate AX.25 calls for the BBS and ttylink aren't used; everything answers on the node and station calls",
+                "ttylink (keyboard chat with the console) isn't offered, so connections to this \
+                 call aren't answered; add it to [netrom] mailbox_calls to give its callers the \
+                 BBS instead (PAGE reaches the sysop)",
             ),
             ("ax25", "maxframe") => s.ax25.push(("maxframe", arg(2), src)),
             ("ax25", "paclen") => s.ax25.push(("paclen", arg(2), src)),
@@ -446,6 +452,11 @@ pub fn convert_with_secrets(autoexec: &str, secrets_file: &str) -> Conversion {
         if let Some(a) = &s.nr_alias {
             let _ = writeln!(c, "alias = {}   # netrom alias", q(a));
         }
+        if !s.mailbox_calls.is_empty() {
+            let calls: Vec<String> = s.mailbox_calls.iter().map(|c| q(c)).collect();
+            let _ =
+                writeln!(c, "mailbox_calls = [{}]   # ax25 bbscall, ax25 alias", calls.join(", "));
+        }
         for (k, v, from) in &s.nr {
             if !v.is_empty() {
                 let _ = writeln!(c, "{k} = {v}   # {from}");
@@ -537,6 +548,8 @@ mod tests {
 ip address       44.0.0.10
 ax25 mycall      q1abc
 ax25 bbscall     q1abc-4
+ax25 alias       bbsabc
+ax25 ttycall     q1abc-1
 ax25 maxframe    7
 ax25 irtt        2500
 attach tun tun0 1420 0
@@ -598,6 +611,7 @@ at now+0001 "MBOX KICK+"
         assert_eq!(cfg.forward.hold_older_than_days, 30);
         assert_eq!(cfg.expire.at, "02:15");
         assert_eq!(cfg.netrom.call.as_deref(), Some("Q1ABC-7"));
+        assert_eq!(cfg.netrom.mailbox_calls, ["Q1ABC-4", "BBSABC"]);
         assert_eq!(
             (cfg.netrom.port_quality, cfg.netrom.broadcast_minutes, cfg.netrom.timeout_seconds),
             (203, 15, 45)

@@ -214,6 +214,10 @@ guest_login = true
 # a SID are forwarded with.
 # call = "Q1ABC-7"
 # alias = "QABC"
+# Direct AX.25 connections to the station's call are the mailbox; so are
+# these (JNOS's `ax25 bbscall` and `ax25 alias`). On the node's call, the
+# caller's first data decides: NET/ROM, or text for the mailbox.
+# mailbox_calls = ["Q1ABC-4"]
 # port_quality = 203
 # min_quality = 160
 # broadcast_minutes = 30

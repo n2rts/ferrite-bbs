@@ -843,6 +843,11 @@ pub struct NetRom {
     /// The node's alias, up to six characters.
     #[serde(default)]
     pub alias: String,
+    /// More AX.25 calls whose direct connections are the mailbox, greeted
+    /// at once, as the station's own call is: JNOS's `ax25 bbscall` and
+    /// `ax25 alias`, e.g. `["Q1ABC-4", "BBSABC"]`.
+    #[serde(default)]
+    pub mailbox_calls: Vec<String>,
     /// Quality given to neighbors on AXIP ports (JNOS `netrom interface`).
     #[serde(default = "default_port_quality")]
     pub port_quality: u8,
@@ -1129,6 +1134,19 @@ pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
             "netrom.call {call:?} isn't an AX.25 call: up to six letters and digits, \
              then -SSID 0 to 15 (e.g. \"Q1ABC-7\")"
         )));
+    }
+    for call in &config.netrom.mailbox_calls {
+        if ferrite_ax25::Address::parse(call).is_none() {
+            return Err(invalid(&format!(
+                "netrom.mailbox_calls: {call:?} isn't an AX.25 call: up to six letters and \
+                 digits, then -SSID 0 to 15 (e.g. \"Q1ABC-4\")"
+            )));
+        }
+        if config.netrom.call.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(call)) {
+            return Err(invalid(&format!(
+                "netrom.mailbox_calls: {call:?} is the node's own call, where NET/ROM answers"
+            )));
+        }
     }
     let mut neighbors: Vec<(ferrite_ax25::Address, &str)> = Vec::new();
     // Ports on one local address share a socket, and its frames go to a port

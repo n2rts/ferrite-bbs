@@ -245,9 +245,10 @@ struct Driver {
     port_of: HashMap<Address, usize>,
     links: HashMap<LinkKey, Link>,
     link_params: HashMap<Address, LinkParams>,
-    /// The station's own call, where it isn't the node's: a direct AX.25
-    /// connection to it is the mailbox.
-    bbs_call: Option<Address>,
+    /// The calls a direct AX.25 connection to is the mailbox, greeted at
+    /// once: the station's own, and `[netrom] mailbox_calls` (JNOS's BBS
+    /// call and alias). Never the node's.
+    mailbox_calls: Vec<Address>,
     /// Each circuit with a terminal: where its data goes, and the generation
     /// of that terminal (F76).
     circuits: HashMap<u8, (mpsc::UnboundedSender<Vec<u8>>, u64)>,
@@ -317,7 +318,11 @@ pub async fn start(
     };
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
     let (frame_tx, frame_rx) = mpsc::channel::<(usize, Frame)>(256);
-    let bbs_call = Address::parse(&mailbox.station.callsign.to_string()).filter(|bbs| *bbs != call);
+    let mailbox_calls: Vec<Address> = std::iter::once(mailbox.station.callsign.to_string())
+        .chain(nr.mailbox_calls.iter().cloned())
+        .filter_map(|c| Address::parse(&c))
+        .filter(|c| *c != call)
+        .collect();
     let mut driver = Driver {
         node: Node::new(call.clone(), &nr.alias, params),
         neighbors: Vec::new(),
@@ -325,7 +330,7 @@ pub async fn start(
         port_of: HashMap::new(),
         links: HashMap::new(),
         link_params: HashMap::new(),
-        bbs_call,
+        mailbox_calls,
         circuits: HashMap::new(),
         direct: HashMap::new(),
         netrom_links: HashSet::new(),
@@ -701,7 +706,7 @@ impl Driver {
             return;
         }
         // The node's call, or the station's (the mailbox, directly).
-        if f.dest != self.node.call && Some(&f.dest) != self.bbs_call.as_ref() {
+        if f.dest != self.node.call && !self.mailbox_calls.contains(&f.dest) {
             return;
         }
         let remote = f.source.clone();
@@ -1199,7 +1204,10 @@ mod tests {
             port_of: HashMap::new(),
             links: HashMap::new(),
             link_params: HashMap::new(),
-            bbs_call: Address::parse("Q1ABC"),
+            mailbox_calls: vec![
+                Address::parse("Q1ABC").unwrap(),
+                Address::parse("Q1ABC-4").unwrap(),
+            ],
             circuits: HashMap::new(),
             direct: HashMap::new(),
             netrom_links: HashSet::new(),
@@ -1593,6 +1601,25 @@ mod tests {
             !(opened && s.contains("isn't available")),
             "opened a gateway on an unsupported transport"
         );
+    }
+
+    /// The BBS's own AX.25 calls (`[netrom] mailbox_calls`: JNOS's BBS
+    /// call and alias) are the mailbox too, greeted at once; a call that's
+    /// none of the station's isn't answered at all.
+    #[tokio::test]
+    async fn the_bbs_call_is_the_mailbox_and_others_are_ignored() {
+        let (bbs, caller) = (Address::parse("Q1ABC-4").unwrap(), Address::parse("Q3DEF").unwrap());
+        let (mut d, mut cmds, peer) = direct(&caller).await;
+        let mut nr = 0;
+        d.on_frame(0, frame(&bbs, &caller, sabm(), b"")).await;
+        let got = converse(&mut d, &mut cmds, &peer, (&bbs, &caller), &mut nr).await;
+        assert!(got.iter().any(is(Unnumbered::Ua)));
+        assert!(text(&got).0.contains("Hello Q3DEF."), "{got:?}");
+
+        let other = Address::parse("Q1ABC-9").unwrap();
+        d.on_frame(0, frame(&other, &caller, sabm(), b"")).await;
+        pump(&mut d, &mut cmds).await;
+        assert!(heard(&peer).await.is_empty(), "not one of ours");
     }
 
     /// On the node's call a link alone doesn't say what the caller wants:
