@@ -299,22 +299,9 @@ impl Forwarder {
                     unconfirmed.failed(&e);
                     return Err(e);
                 }
-                unconfirmed.sent.clear();
-                // Confirmed only once that's committed.
-                let (id, p) = (m.message_id, partner.to_string());
-                let recorded = self
-                    .store
-                    .call(move |s| s.transaction(|tx| tx.set_offer_state(id, &p, "sent")))
-                    .await
-                    .map_err(io::Error::other)
-                    .and_then(|r| r.map_err(io::Error::other));
-                if let Err(e) = recorded {
-                    not_recorded(partner, &bid, m.message_id, &e);
-                    return Err(e);
-                }
-                tracing::info!(%partner, %bid, message_id = m.message_id, "forwarding: confirmed");
-                sent += 1;
-                summary.sent += 1;
+                let n = unconfirmed.record(&self.store).await?;
+                sent += n;
+                summary.sent += n;
                 continue;
             }
             let state = if reply_up.starts_with("NO") || reply_up.starts_with("REJ") {
@@ -638,25 +625,96 @@ pub(crate) fn closed() -> io::Error {
 /// (message id, BID). Whatever is still here when it's dropped is logged as
 /// unconfirmed, it stays queued: after an error, or when the session is
 /// cancelled outright (its time limit), which no error path sees.
-pub(crate) struct Unconfirmed<'a> {
-    partner: &'a str,
+pub(crate) struct Unconfirmed {
+    partner: String,
+    /// The session's: lines logged on the store thread, or by the drop,
+    /// carry its session number.
+    span: tracing::Span,
     pub(crate) sent: Vec<(i64, String)>,
     why: Option<String>,
 }
 
-impl<'a> Unconfirmed<'a> {
-    pub(crate) fn new(partner: &'a str) -> Self {
-        Unconfirmed { partner, sent: Vec::new(), why: None }
+impl Unconfirmed {
+    pub(crate) fn new(partner: &str) -> Self {
+        Unconfirmed {
+            partner: partner.to_string(),
+            span: tracing::Span::current(),
+            sent: Vec::new(),
+            why: None,
+        }
     }
 
     /// The session failed: the reason the drop logs.
     pub(crate) fn failed(&mut self, e: &io::Error) {
         self.why = Some(e.to_string());
     }
+
+    /// The partner has confirmed these: marks them sent, and logs each one's
+    /// outcome on the store thread as the write commits. A write once queued
+    /// is always finished, even if the session is cancelled while it waits
+    /// (its time limit), so the outcome is logged where it happens, not by
+    /// the session. Returns how many were recorded as sent.
+    pub(crate) async fn record(mut self, store: &StoreHandle) -> io::Result<usize> {
+        if self.sent.is_empty() {
+            return Ok(0);
+        }
+        // If the store never runs the job, dropping it says so.
+        self.why = Some("the store didn't take the write".into());
+        let pending = self;
+        store
+            .call(move |s| {
+                let mut pending = pending;
+                let span = pending.span.clone();
+                let _in = span.enter();
+                let sent = std::mem::take(&mut pending.sent);
+                let partner = pending.partner.clone();
+                let rows = s.transaction(|tx| {
+                    sent.iter()
+                        .map(|(id, _)| tx.set_offer_state(*id, &partner, "sent"))
+                        .collect::<Result<Vec<usize>, _>>()
+                });
+                let rows = match rows {
+                    Ok(rows) => rows,
+                    Err(e) => {
+                        // It stays queued and is offered again; the
+                        // partner's BID check declines it.
+                        let e = io::Error::other(e);
+                        for (id, bid) in &sent {
+                            tracing::error!(
+                                %partner, %bid, message_id = id, error = %e,
+                                "forwarding: delivered, but not recorded as sent; it stays queued"
+                            );
+                        }
+                        return Err(e);
+                    }
+                };
+                let mut recorded = 0;
+                for ((id, bid), n) in sent.iter().zip(rows) {
+                    if n > 0 {
+                        tracing::info!(%partner, %bid, message_id = id, "forwarding: confirmed");
+                        recorded += 1;
+                    } else {
+                        // Its queue entry was held (or removed) meanwhile. If
+                        // it's released, the partner declines it by its BID.
+                        tracing::warn!(
+                            %partner, %bid, message_id = id,
+                            "forwarding: delivered, but held or removed meanwhile; not recorded as sent"
+                        );
+                    }
+                }
+                Ok(recorded)
+            })
+            .await
+            .map_err(io::Error::other)?
+    }
 }
 
-impl Drop for Unconfirmed<'_> {
+impl Drop for Unconfirmed {
     fn drop(&mut self) {
+        if self.sent.is_empty() {
+            return;
+        }
+        let _in = self.span.enter();
         let why = self.why.as_deref().unwrap_or("the session was cut off");
         for (id, bid) in &self.sent {
             tracing::warn!(
@@ -665,15 +723,6 @@ impl Drop for Unconfirmed<'_> {
             );
         }
     }
-}
-
-/// The partner confirmed a message, but marking it sent didn't commit: it
-/// stays queued and is offered again (the partner's BID check declines it).
-pub(crate) fn not_recorded(partner: &str, bid: &str, message_id: i64, e: &io::Error) {
-    tracing::error!(
-        %partner, %bid, message_id, error = %e,
-        "forwarding: delivered, but not recorded as sent; it stays queued"
-    );
 }
 
 /// The body: everything after the header block.

@@ -39,9 +39,7 @@ use ferrite_mailbox::Terminal;
 use ferrite_store::QueuedMessage;
 
 use crate::lzhuf;
-use crate::proto::{
-    Forwarder, Proposal, Receipt, Summary, Unconfirmed, closed, not_recorded, read,
-};
+use crate::proto::{Forwarder, Proposal, Receipt, Summary, Unconfirmed, closed, read};
 
 /// Proposals per batch, as FBB allows.
 const BATCH: usize = 5;
@@ -370,43 +368,18 @@ impl Forwarder {
     }
 
     /// Marks messages the partner has confirmed as sent, emptying `sent`.
-    /// They're logged as confirmed only once that's committed.
+    /// Each is logged as it commits ([`Unconfirmed::record`]).
     async fn confirm(
         &self,
         partner: &str,
         sent: &mut Vec<(i64, String)>,
         summary: &mut Summary,
     ) -> io::Result<()> {
-        if sent.is_empty() {
-            return Ok(());
-        }
-        let (p, n) = (partner.to_string(), sent.len());
-        let ids: Vec<i64> = sent.iter().map(|(id, _)| *id).collect();
-        let recorded = self
-            .store
-            .call(move |s| {
-                s.transaction(|tx| {
-                    for id in &ids {
-                        tx.set_offer_state(*id, &p, "sent")?;
-                    }
-                    Ok(())
-                })
-            })
-            .await
-            .map_err(io::Error::other)
-            .and_then(|r| r.map_err(io::Error::other));
-        // B1 acknowledges a turn's messages by carrying on normally.
-        let sent = std::mem::take(sent);
-        if let Err(e) = recorded {
-            for (id, bid) in &sent {
-                not_recorded(partner, bid, *id, &e);
-            }
-            return Err(e);
-        }
-        for (id, bid) in &sent {
-            tracing::info!(%partner, %bid, message_id = id, "forwarding: confirmed");
-        }
-        summary.sent += n;
+        // B1 acknowledges a turn's messages by carrying on normally. They
+        // move to a guard of their own, which the store's job takes over.
+        let mut confirmed = Unconfirmed::new(partner);
+        confirmed.sent = std::mem::take(sent);
+        summary.sent += confirmed.record(&self.store).await?;
         Ok(())
     }
 

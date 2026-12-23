@@ -417,3 +417,114 @@ async fn a_session_cut_off_leaves_it_unconfirmed_in_the_log() {
     assert!(logs.has(&["forwarding: transmitted", &bid]));
     assert!(logs.has(&["forwarding: unconfirmed", &bid]), "no unconfirmed event after timeout");
 }
+
+/// The partner acknowledges a transmitted message after a sysop has held
+/// it (`delay` false), or while the store is busy until after the session
+/// has been cut off (`delay` true). Either way the log's last word on it
+/// agrees with the queue. B1, or MBL ASCII.
+async fn acknowledged_in_flight(b1: bool, delay: bool, call: &str) {
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+    let logs = support::capture_logs();
+    let a = station(call, "Q2XYZ");
+    let bid = post(&a, "tech@ww", MessageType::Bulletin, "test", b"example\r\n").await;
+    let (client, mut peer) = tokio::io::duplex(65536);
+    let mut t = Pipe::new(client);
+    let start = if b1 {
+        format!("{}\r>\rFS +\r", ferrite_mailbox::SID_B1)
+    } else {
+        format!("{}\r>\r>\rOK\r", ferrite_fwd::sid::ours())
+    };
+    peer.write_all(start.as_bytes()).await.unwrap();
+    let mut session = Box::pin(a.call(&mut t, "Q2XYZ"));
+    // Wait for transmission, then pause the caller at its read of the next turn.
+    assert!(tokio::time::timeout(Duration::from_millis(300), &mut session).await.is_err());
+    assert!(logs.has(&["forwarding: transmitted", &bid]));
+    let id = a
+        .store
+        .call(move |s| {
+            let area = s.area_id("tech").unwrap().unwrap();
+            let msg = &s.list_area(area, 0).unwrap()[0];
+            if !delay {
+                assert!(
+                    s.transaction(|tx| tx.set_hold(
+                        area,
+                        msg.uid,
+                        Some(&ferrite_store::Hold::Manual)
+                    ))
+                    .unwrap()
+                );
+            }
+            msg.message_id
+        })
+        .await
+        .unwrap();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    if delay {
+        // Queue a barrier ahead of confirmation. StoreHandle::call continues
+        // after its caller is dropped, so release it after cancelling the session.
+        let store = a.store.clone();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            store
+                .call(move |_| {
+                    started.send(()).unwrap();
+                    let _ = wait.recv_timeout(Duration::from_secs(4));
+                })
+                .await
+                .unwrap();
+        });
+        ready.await.unwrap();
+    }
+    peer.write_all(if b1 { b"FQ\r" } else { b">\r" }).await.unwrap();
+    peer.shutdown().await.unwrap();
+    let result = tokio::time::timeout(Duration::from_millis(200), &mut session).await;
+    drop(session);
+    drop(release);
+    // This read also waits for all preceding writes to finish.
+    let state = a
+        .store
+        .call(move |s| s.delivery_state(&ferrite_store::QueueKey::new(id, "Q2XYZ", None)))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    if delay {
+        assert!(result.is_err());
+        assert_eq!(state, "sent");
+        assert!(
+            !logs.has(&["forwarding: unconfirmed", &bid]),
+            "logged as unconfirmed, but recorded as sent: {}",
+            logs.text()
+        );
+        assert!(logs.has(&["forwarding: confirmed", &bid]), "missing committed outcome");
+    } else {
+        assert_eq!(state, "held");
+        assert!(
+            !logs.has(&["forwarding: confirmed", &bid]),
+            "logged confirmation of a held queue entry"
+        );
+        assert!(logs.has(&["held or removed meanwhile", &bid]), "{}", logs.text());
+    }
+}
+
+#[tokio::test]
+async fn b1_a_message_held_in_flight_isnt_logged_as_confirmed() {
+    acknowledged_in_flight(true, false, "Q6ABC").await;
+}
+
+#[tokio::test]
+async fn ascii_a_message_held_in_flight_isnt_logged_as_confirmed() {
+    acknowledged_in_flight(false, false, "Q7ABC").await;
+}
+
+#[tokio::test]
+async fn b1_a_record_after_the_cutoff_is_logged_when_it_commits() {
+    acknowledged_in_flight(true, true, "Q8ABC").await;
+}
+
+#[tokio::test]
+async fn ascii_a_record_after_the_cutoff_is_logged_when_it_commits() {
+    acknowledged_in_flight(false, true, "Q9ABC").await;
+}

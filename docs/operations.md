@@ -436,6 +436,10 @@ each forwarding partner's session logs, per message:
 | `forwarding: confirmed` | The partner has it: the queue records it as sent |
 | `forwarding: unconfirmed` | The session ended first (an error, an abort, or its time limit): the message stays queued, to be offered again |
 | `forwarding: delivered, but not recorded as sent` | The partner has it, but the database didn't take the change: it stays queued, and the partner declines it as a duplicate next time |
+| `forwarding: delivered, but held or removed meanwhile` | The partner has it, but a sysop held it (or it was removed) while it was going: it stays held, and if released the partner declines it as a duplicate |
+
+The outcome is logged when the queue's change commits, so a session cut
+off by its time limit while that change waits still gets its line.
 
 So `journalctl -u ferrite-bbs | grep 1V4_Q1ABC` follows one message from
 submission to the partner's confirmation. Internet mail logs `smtp: sent`,
