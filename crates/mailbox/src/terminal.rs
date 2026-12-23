@@ -1,6 +1,6 @@
-//! The line-oriented connection a mailbox session runs over. Telnet implements it
-//! now; AX.25 and NET/ROM circuits will too, so the mailbox never knows how the
-//! user arrived.
+//! The line-oriented connection a mailbox session runs over: telnet, plain
+//! TCP, SSH, NET/ROM circuits, and direct AX.25 links all implement it, so
+//! the mailbox never knows how the user arrived.
 
 use std::future::Future;
 use std::io;
@@ -62,12 +62,13 @@ pub trait Terminal: Send {
     }
 
     /// Joins this connection to a TCP stream until either side closes, for
-    /// gateway commands. Transports that can't do this return `Unsupported`.
+    /// gateway commands: a line at a time ([`crate::gateway::line_bridge`]),
+    /// which works on any terminal. Telnet passes bytes through instead.
     fn bridge(
         &mut self,
-        _remote: tokio::net::TcpStream,
+        remote: tokio::net::TcpStream,
     ) -> impl Future<Output = io::Result<()>> + Send {
-        async { Err(io::Error::new(io::ErrorKind::Unsupported, "not on this connection")) }
+        crate::gateway::line_bridge(self, remote)
     }
 
     /// Whether bytes pass unchanged both ways, with no escaping or line-ending

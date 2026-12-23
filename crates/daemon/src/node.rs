@@ -1504,6 +1504,97 @@ mod tests {
         assert!(got.iter().any(is(Unnumbered::Disc)), "disconnected: {got:?}");
     }
 
+    /// A telnet gateway over radio relays a line at a time: the far end's
+    /// greeting reaches the caller in CR lines with its telnet option
+    /// request taken out (and refused), what the caller types reaches the
+    /// far end in CR LF, and when the far end closes the caller is back at
+    /// the BBS.
+    #[tokio::test]
+    async fn a_telnet_gateway_relays_over_radio() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (bbs, caller) = (Address::parse("Q1ABC").unwrap(), Address::parse("Q3DEF").unwrap());
+        let ends = (&bbs, &caller);
+        let (mut d, mut cmds, peer) = direct(&caller).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = ferrite_config::Mailbox::default();
+        cfg.gateway.push(ferrite_config::Gateway {
+            name: "GAMES".into(),
+            kind: ferrite_config::GatewayKind::Telnet,
+            target: listener.local_addr().unwrap().to_string(),
+            description: None,
+        });
+        d.mailbox.config.set(cfg);
+        // The far end: a greeting with DO ECHO in it, one line read, an
+        // answer, then it hangs up.
+        let far = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(&[b"Welcome\r\n".as_slice(), &[255, 253, 1], b"Your move?\r\n"].concat())
+                .await
+                .unwrap();
+            let mut got = Vec::new();
+            let mut b = [0u8; 64];
+            while !got.ends_with(b"\r\n") {
+                let n = s.read(&mut b).await.unwrap();
+                got.extend_from_slice(&b[..n]);
+            }
+            s.write_all(b"You win.\r\n").await.unwrap();
+            got
+        });
+        let mut nr = 0;
+        d.on_frame(0, frame(&bbs, &caller, sabm(), b"")).await;
+        let _ = converse(&mut d, &mut cmds, &peer, ends, &mut nr).await;
+        d.on_frame(0, frame(&bbs, &caller, Control::I { ns: 0, nr, poll: false }, b"GAMES\r"))
+            .await;
+        let got = converse(&mut d, &mut cmds, &peer, ends, &mut nr).await;
+        let (screen, _) = text(&got);
+        assert!(screen.contains("Welcome\rYour move?\r"), "{screen:?}");
+        assert!(!screen.contains('\u{fffd}') && !screen.contains('\n'), "{screen:?}");
+        d.on_frame(0, frame(&bbs, &caller, Control::I { ns: 1, nr, poll: false }, b"e4\r")).await;
+        let got = converse(&mut d, &mut cmds, &peer, ends, &mut nr).await;
+        let (screen, _) = text(&got);
+        assert!(screen.contains("You win.\r"), "{screen:?}");
+        assert!(screen.contains("Back at"), "back at the BBS: {screen:?}");
+        let sent = far.await.unwrap();
+        assert!(sent.ends_with(b"e4\r\n"), "{sent:?}");
+        assert!(sent.starts_with(&[255, 252, 1]), "DO ECHO refused: {sent:?}");
+    }
+
+    /// A gateway the help offers works over radio: it doesn't open the
+    /// connection and then say it isn't available here.
+    #[tokio::test]
+    async fn station_gateway_over_radio() {
+        let (bbs, caller) = (Address::parse("Q1ABC").unwrap(), Address::parse("Q3DEF").unwrap());
+        let (mut d, mut cmds, peer) = direct(&caller).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = ferrite_config::Mailbox::default();
+        cfg.gateway.push(ferrite_config::Gateway {
+            name: "DX".into(),
+            kind: ferrite_config::GatewayKind::Telnet,
+            target: listener.local_addr().unwrap().to_string(),
+            description: Some("Test DX".into()),
+        });
+        d.mailbox.config.set(cfg);
+        let mut nr = 0;
+        d.on_frame(0, frame(&bbs, &caller, sabm(), b"")).await;
+        let _ = converse(&mut d, &mut cmds, &peer, (&bbs, &caller), &mut nr).await;
+        d.on_frame(0, frame(&bbs, &caller, Control::I { ns: 0, nr, poll: false }, b"?\r")).await;
+        let help = converse(&mut d, &mut cmds, &peer, (&bbs, &caller), &mut nr).await;
+        assert!(text(&help).0.contains("Test DX"));
+        d.on_frame(0, frame(&bbs, &caller, Control::I { ns: 1, nr, poll: false }, b"DX\r")).await;
+        let opened = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await.is_ok();
+        let result = converse(&mut d, &mut cmds, &peer, (&bbs, &caller), &mut nr).await;
+        let s = text(&result).0;
+        println!(
+            "help lists DX=true opened socket={opened} connected notice={} unavailable notice={}",
+            s.contains("Connected."),
+            s.contains("isn't available")
+        );
+        assert!(
+            !(opened && s.contains("isn't available")),
+            "opened a gateway on an unsupported transport"
+        );
+    }
+
     /// On the node's call a link alone doesn't say what the caller wants:
     /// there's no greeting until it sends text, and then it's the mailbox.
     #[tokio::test]
