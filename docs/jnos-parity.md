@@ -1,0 +1,161 @@
+# JNOS parity
+
+What a JNOS station provides, and where each piece stands in ferrite. It's
+the list a cutover is checked against: verifying that what's implemented
+works is a different review from checking that everything a station
+depends on exists. Sources: JNOS's user documentation (the mailbox
+commands are Appendix A of the JNOS 2 manual), JNOS's configuration
+commands, its behavior on the wire, and ferrite's code and tests. Nothing
+here comes from JNOS source code.
+
+Each capability has one status:
+
+| Status | Meaning |
+|---|---|
+| **Verified** | Equivalent, and checked against JNOS (a capture, or the interop harness) |
+| **Implemented** | Equivalent in ferrite's tests, not yet checked against JNOS or a real client |
+| **Partial** | Some of it, or with a difference a user or sysop would notice |
+| **Missing** | Not there |
+| **Retired** | Replaced on purpose by something else, named |
+| **Host** | The operating system does it (routing, DNS, scheduling) |
+| **Not yet classified** | What the JNOS feature does still needs checking |
+
+Whether a station *needs* a missing piece is the station's question, not
+this page's: an operator records that with their own cutover notes, from
+what the station's users actually do (JNOS's `mbox trace` log records
+every mailbox command).
+
+## 1. Services, listeners, scheduled jobs
+
+| JNOS | Status | Notes |
+|---|---|---|
+| `start ax25`, `start netrom` | Verified | NET/ROM circuits, NODES, polls, and B1 replayed from captures |
+| `start telnet` | Verified | The BBS over telnet; also plain TCP (`listen_raw`) and SSH |
+| `start smtp` (server and client) | Implemented | No capture of JNOS SMTP yet |
+| `start pop3` | Implemented | |
+| `start finger` | Implemented | |
+| `start forward` | Verified | Scheduler; partners call in or are called |
+| `start convers` (the convers server) | Partial | Users chat with `CONV` and IRC, and `[convers] link` joins a hub; clients that connected straight to JNOS's convers port have no server to reach |
+| `start httpvnc` | Retired | ferrite's web interface |
+| `start ftp` | Missing | File transfer; see the file commands in section 2 |
+| `start ttylink` | Missing | Keyboard chat with the console; ferrite has no console. `PAGE` tells the sysop someone wants them |
+| `start trace`, `trace` | Retired | The log (`docs/logging.md`) |
+| `start rip`, `rip ...` | Host | AMPRNet routes are the host's (`docs/operations.md`, section 4) |
+| `at ... "mbox kick"` | Retired | `[forward] interval_minutes` |
+| `at ... "wp kick"`, `"wp update"` | Retired | `[wp] update_hours` |
+| `at ... "expire"` | Partial | Daily, `[expire] bulletin_days` for every area alike; JNOS can set ages per area |
+| `at ... "netrom save"`, `netrom load` | Missing | The node table isn't kept across a restart; it's relearned from NODES broadcasts |
+| `at ... "tcp clean"`, shell housekeeping | Retired | Nothing to clean |
+| `motd` | Missing | No welcome message setting |
+
+## 2. Mailbox commands
+
+| JNOS | Status | Notes |
+|---|---|---|
+| `?`, `H`, `HELP` | Implemented | |
+| `A`, `AF`, `A name` | Partial | `A` and `A name`; no `AF` |
+| `B`, `BYE` | Implemented | |
+| `L`, `LM`, `LB`, `LL n` | Implemented | |
+| `LA`, `LT`, `LS subject`, `L> to`, `L< from`, `L@ at` | Missing | `LT` (list traffic) is the NTS operator's list |
+| `R n`, `RM` | Implemented | |
+| `V`, `VH`, `VM` | Partial | `V` and `RH` read with headers; no `VM` |
+| `S`, `SP`, `SB`, `ST`, `SR` | Implemented | |
+| `SC` (send a copy) | Missing | |
+| `SF` | Retired | Forwarding partners send with their own protocol |
+| `K n`, `KM` | Implemented | |
+| `KA`, `KU` (unkill) | Missing | |
+| `M`, `ML`, `MS` | Partial | `U` shows who's on now; no list of past users |
+| `MC`, `MM` | Implemented | Sysop copy and move |
+| `N` (nodes), `NODES` | Partial | `NODES` lists them; `N` is name registration here (MBL style), which a JNOS user may not expect |
+| `NRR` | Missing | NET/ROM route record |
+| `C` (connect onward) | Missing | Out over AX.25 or NET/ROM from the BBS |
+| `T`, `TELNET host` | Partial | Named telnet gateways (`[[mailbox.gateway]]`), on every connection; no free `T host` |
+| `F`, `FINGER` | Partial | Named finger gateways; no `F user` or `F user@host` |
+| `J`, `JHEARD`, `IH` | Missing | No heard list |
+| `P`, `PORTS` | Missing | |
+| `PING` | Missing | |
+| `IP` (IP routes) | Retired | The host's routing |
+| `I`, `INFO` | Implemented | |
+| `OP`, `OPERATOR` | Implemented | `PAGE`/`OP` |
+| `Q` (callbook query) | Missing | `Q` is quit here |
+| `CONV [channel]` | Implemented | |
+| `D`, `DU`, `U`, `W`, `Z` (files) | Missing | Download, upload, list, delete files |
+| `E`, `ESCAPE` | Missing | A gateway session ends when the far end closes (or after 30 idle minutes) |
+| `X` | Implemented | Expert prompt |
+| `XA`, `XN`, `XP`, `XR`, `XG` | Missing | |
+| `XM n` | Retired | `PAGE n` |
+
+## 3. AX.25, NET/ROM, the node
+
+| JNOS | Status | Notes |
+|---|---|---|
+| NET/ROM circuits to the node, the mailbox on them | Verified | |
+| Direct AX.25 to the station's call (`ax25 mycall`) | Implemented | The mailbox, greeted at once |
+| Direct AX.25 to the BBS call and alias (`ax25 bbscall`, `ax25 alias`) | Implemented | `[netrom] mailbox_calls` |
+| Direct AX.25 to the node's call | Implemented | The caller's first data decides: NET/ROM, or text for the mailbox |
+| `ax25 ttycall` | Missing | ttylink; see section 1 |
+| NODES broadcasts, polls, quality, obsolescence | Verified | |
+| NET/ROM transit (relaying other nodes' circuits) | Missing | Circuits end here |
+| `netrom nodefilter` | Missing | |
+| `netrom g8bpq` | Missing | Not modeled; a capture would show whether it matters |
+| `mbox mailfor` ("mail for" beacons) | Missing | |
+| Outgoing direct AX.25 forwarding | Missing | Partners are called by NET/ROM, telnet, or TCP |
+| AX.25 link parameters (`maxframe`, `paclen`, `irtt`, `retries`) | Implemented | `[[axip]]` |
+
+## 4. Mail and traffic
+
+| JNOS | Status | Notes |
+|---|---|---|
+| Personal mail, bulletins, areas | Verified | The author's whole spool replays as JNOS filed it |
+| NTS traffic: routing and filing | Verified | Same replay |
+| NTS traffic: `LT` | Missing | Section 2 |
+| `rewrite`, `alias`, `forward.bbs` | Verified | `translate-jnos`, replayed |
+| `!ng!` (newsgroup) alias targets | Missing | Skipped by the router; local areas and NNTP still work |
+| Holds: loop, age, sysop | Implemented | |
+| White Pages exchange | Implemented | |
+| `mbox haddress`, `mbox register` | Implemented | |
+| `mbox newmail`, `third-party` | Not yet classified | What JNOS does with each needs checking against its documentation |
+
+## 5. Forwarding
+
+| JNOS | Status | Notes |
+|---|---|---|
+| FBB B1, both directions | Verified | Nine captured sessions replayed |
+| MBL/RLI ASCII | Verified | Against JNOS, LinBPQ, LinFBB in the harness |
+| Alternate connect lines | Implemented | |
+| A lost confirmation on a BBS partner | Partial | Logged (`forwarding.unconfirmed`), stays queued; not marked for `forward unresolved` as SMTP's are |
+| Winlink (`mbox winlinkcalls`) | Missing | |
+
+## 6. Internet mail, news, chat, APRS
+
+| JNOS | Status | Notes |
+|---|---|---|
+| SMTP relay, MX or smarthost | Implemented | |
+| SMTP XLZW compression | Retired | Declined in EHLO; plain SMTP |
+| POP3 with `ftpusers` passwords | Implemented | |
+| POP3 `popusers` (separate POP3 passwords) | Missing | Not imported |
+| NNTP | Implemented | ferrite's own reader |
+| Convers hub link | Implemented | Unverified against a real hub |
+| APRS-IS login, beacons, packet log | Implemented | |
+| `aprs listen`, APRS messaging | Missing | |
+
+## 7. Migration and rollback
+
+| What | Status | Notes |
+|---|---|---|
+| Messages, byte for byte | Verified | `import-jnos` checks every area file |
+| BID history | Implemented | |
+| Accounts (`ftpusers`, `users.dat`) | Implemented | |
+| Read state | Missing | JNOS's per-user files aren't read |
+| Mail waiting to forward, or to go out by SMTP | Missing | Messages are imported, their pending deliveries aren't: drain JNOS's queues before cutover |
+| Mail held in JNOS | Partial | Imported as held, but with no deliveries: releasing one files it and sends nothing |
+| Rollback: what ferrite sent | Partial | A delivery marked sent can be a partner's refusal or duplicate; reconcile by BID before reposting anything to JNOS |
+
+## 8. Running the station
+
+| JNOS | Status | Notes |
+|---|---|---|
+| Console commands | Retired | `ferrite-bbs` subcommands, the admin socket, the web's sysop pages |
+| `mbox kick`, `forward kick` | Implemented | `ferrite-bbs forward kick` |
+| `netrom` table and route commands | Partial | `NODES` at the BBS, `status`; no `netrom save` |
+| Logs | Implemented | `docs/logging.md` |
