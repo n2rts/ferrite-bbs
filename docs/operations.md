@@ -415,3 +415,48 @@ daemon and run `sqlite3 ferrite.db VACUUM`.
 Before leaving a station to run on its own, check on the host itself that
 `ferrite-bbs ready` reports every listener up, and that the service comes
 back by itself after a restart and a reboot.
+
+## 11. The log
+
+The daemon logs to standard error: under systemd, the journal
+(`journalctl -u ferrite-bbs`). `[log]` sets the level and the format, text
+or JSON.
+
+**A message's history.** Every message has one line when it's stored
+(`message stored`, or `message held` with the reason), whichever way it
+came in: the BBS, SMTP, NNTP, the web, or forwarding. The line has its
+BID and `message_id`, where it was filed, and the queues it's waiting in. From there,
+each forwarding partner's session logs, per message:
+
+| Line | Meaning |
+|---|---|
+| `forwarding: offered` | The proposal, exactly as sent |
+| `forwarding: answered` | The partner's answer: accepted, duplicate (it has it), rejected, or deferred |
+| `forwarding: transmitted` | The message went out |
+| `forwarding: confirmed` | The partner has it: the queue records it as sent |
+| `forwarding: unconfirmed` | The session ended first: the message stays queued, to be offered again |
+
+So `journalctl -u ferrite-bbs | grep 1V4_Q1ABC` follows one message from
+submission to the partner's confirmation. Internet mail logs `smtp: sent`,
+`not sent` (with the next retry), or `rejected`, per recipient, by the
+stored line's `message_id`.
+
+**Sessions.** Each forwarding session's lines carry a `forward{session=N
+partner=... direction=call|answer}` prefix, so one session's lines can be
+told from another's. A call out logs which `connect` line it used, its local
+and remote addresses, and whether that was an alternate.
+
+**Failed logins.** Every service logs a failed login at warn, with the
+address, the login tried, and why (no such account, account disabled, no
+password, wrong password). Repeats from one address within ten minutes are
+counted and logged together. A store that can't be read is logged as an
+error, not as failed logins.
+
+**Changes.** Kills, holds, releases (with the message's old and new number),
+moves, copies, role and password changes, and SSH keys are logged with the
+account that made them, from the BBS, the web, IMAP, and POP3. `ferrite-bbs
+user ...` and `forward requeue` change the database directly; they ask the
+running daemon to log what they changed and who ran them, and say so if the
+daemon isn't running.
+
+Passwords, message bodies, and subjects are never logged.

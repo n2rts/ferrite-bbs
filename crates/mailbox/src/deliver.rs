@@ -103,9 +103,55 @@ pub fn post(
     station: &Station,
     p: &Post<'_>,
 ) -> Result<Posted, PostError> {
-    let prepared = prepare(store, routes, station, p)?;
+    let prepared = prepare(store, routes, station, p).inspect_err(|e| log_not_posted(p, e))?;
     let now = jiff::Timestamp::now();
-    Ok(store.transaction(|tx| commit(tx, station, p, &prepared, now, &[]))?)
+    let posted = store.transaction(|tx| commit(tx, station, p, &prepared, now, &[]))?;
+    log_posted(p, &posted, &prepared);
+    Ok(posted)
+}
+
+/// One line per message stored, whichever way it came in (the BBS, SMTP,
+/// NNTP, the web, forwarding): its trail in the log starts here, and ends
+/// at "forwarding: sent" or "smtp: sent". A hold that needs the sysop is a
+/// warning; loop and age holds, which protect the network, aren't.
+fn log_posted(p: &Post<'_>, posted: &Posted, prepared: &Prepared) {
+    let filed: Vec<&str> = posted.filings.iter().map(|f| f.area.as_str()).collect();
+    // Queued ready to go, and queued waiting for the hold to be released.
+    let queued = &posted.forward;
+    let waiting: Vec<&str> =
+        prepared.deliveries.iter().filter(|d| d.held.is_some()).map(|d| d.queue.as_str()).collect();
+    let (id, kind) = (posted.message_id, p.kind.letter());
+    match prepared.filings.iter().find_map(|f| f.hold.as_deref()) {
+        Some(held)
+            if !matches!(p.force_hold, Some(Hold::Loop | Hold::Age))
+                && !held.starts_with("route leads back") =>
+        {
+            tracing::warn!(
+                message_id = id, bid = %posted.bid, %kind, from = p.from, to = p.to,
+                origin = p.origin, filed = ?filed, queued = ?queued, waiting = ?waiting, held,
+                "message held"
+            )
+        }
+        Some(held) => tracing::info!(
+            message_id = id, bid = %posted.bid, %kind, from = p.from, to = p.to,
+            origin = p.origin, filed = ?filed, queued = ?queued, waiting = ?waiting, held,
+            "message held"
+        ),
+        None => tracing::info!(
+            message_id = id, bid = %posted.bid, %kind, from = p.from, to = p.to,
+            origin = p.origin, filed = ?filed, queued = ?queued, "message stored"
+        ),
+    }
+}
+
+/// A message the rules refuse or can't route.
+fn log_not_posted(p: &Post<'_>, e: &PostError) {
+    if matches!(e, PostError::Refused(_) | PostError::Unroutable(_) | PostError::BadBid(_)) {
+        tracing::info!(
+            kind = %p.kind.letter(), from = p.from, to = p.to, origin = p.origin,
+            why = %e, "message not stored"
+        );
+    }
 }
 
 /// What became of one message in [`post_all`].
@@ -130,7 +176,10 @@ pub fn post_all(
         prepared.push(match prepare(store, routes, station, p) {
             Ok(x) => Ok(x),
             Err(PostError::DuplicateBid(b)) => Err(b),
-            Err(e) => return Err(e),
+            Err(e) => {
+                log_not_posted(p, &e);
+                return Err(e);
+            }
         });
     }
     let now = jiff::Timestamp::now();
@@ -138,7 +187,7 @@ pub fn post_all(
     // or the batch could never be stored (F29).
     let given: Vec<String> =
         prepared.iter().filter_map(|p| p.as_ref().ok()?.given_bid.clone()).collect();
-    Ok(store.transaction(|tx| {
+    let filed = store.transaction(|tx| {
         let mut out = Vec::with_capacity(posts.len());
         for (p, prep) in posts.iter().zip(&prepared) {
             out.push(match prep {
@@ -147,7 +196,14 @@ pub fn post_all(
             });
         }
         Ok(out)
-    })?)
+    })?;
+    // Logged once the whole batch is stored: before, none of it is.
+    for ((p, prep), f) in posts.iter().zip(&prepared).zip(&filed) {
+        if let (Ok(prep), Filed::Posted(posted)) = (prep, f) {
+            log_posted(p, posted, prep);
+        }
+    }
+    Ok(filed)
 }
 
 /// A message checked and routed, ready to store.

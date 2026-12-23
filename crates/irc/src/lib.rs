@@ -578,11 +578,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Conn<'_, S> {
             return Ok(()); // more to come
         }
         let data = self.sasl.take().unwrap_or_default();
+        let peer = self.peer.to_string();
         let user = match ferrite_mailbox::auth::sasl_plain(&data) {
             Some((login, password)) => {
-                ferrite_mailbox::auth::verify(&self.server.store, &login, &password).await
+                let store = &self.server.store;
+                ferrite_mailbox::auth::verify_logged(store, "irc", &peer, &login, &password).await
             }
-            None => None,
+            None => {
+                ferrite_mailbox::auth::login_failed("irc", &peer, "", "SASL PLAIN not understood");
+                None
+            }
         };
         match user {
             Some(u) => {
@@ -595,7 +600,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Conn<'_, S> {
                 self.account = Some(u);
             }
             None => {
-                tracing::info!(peer = %self.peer, "irc: SASL login failed");
                 self.numeric("904", &["SASL authentication failed"]).await?;
             }
         }
@@ -635,13 +639,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Conn<'_, S> {
                 Some((l, p)) => (l.to_string(), p.to_string()),
                 None => (nick.clone(), pass),
             };
-            match ferrite_mailbox::auth::verify(&self.server.store, &login, &password).await {
+            let (store, peer) = (&self.server.store, self.peer.to_string());
+            match ferrite_mailbox::auth::verify_logged(store, "irc", &peer, &login, &password).await
+            {
                 Some(u) => {
                     tracing::info!(user = %u.login, peer = %self.peer, "irc: logged in (PASS)");
                     self.account = Some(u);
                 }
                 None => {
-                    tracing::info!(peer = %self.peer, "irc: login failed");
                     self.numeric("464", &["Password incorrect"]).await?;
                     self.send("ERROR :Closing link: login failed").await?;
                     return Ok(Flow::Close);

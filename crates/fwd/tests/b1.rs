@@ -360,34 +360,38 @@ async fn a_store_failure_at_the_receiver_keeps_it_queued() {
     assert_eq!(q.len(), 1, "the sender keeps it");
 }
 
-/// Each message offered, the partner's answer, each one sent, and the
-/// partner's confirmation are in the log, as JNOS logs them; the answering
-/// side logs what it was offered.
+/// A message's whole trail is in the log, as JNOS logs it: offered, the
+/// partner's answer, transmitted, and confirmed by the partner's next turn.
+/// The answering side logs each offer it was given and its answer.
 #[tokio::test]
 async fn the_log_names_each_offer_and_answer() {
     let logs = support::capture_logs();
     let a = station("Q4GHI", "Q5JKL");
     let b = station("Q5JKL", "Q4GHI");
-    let bid = post(
-        &a,
-        "q3def@q3def.#nyc.ny.usa.noam",
-        MessageType::Personal,
-        "Hi",
-        b"Hello.
-",
-    )
-    .await;
+    let bid =
+        post(&a, "q3def@q3def.#nyc.ny.usa.noam", MessageType::Personal, "Hi", b"Hello.\r\n").await;
     session(&a, &b).await;
-    let has = |words: &[&str]| {
-        assert!(
-            logs.has(words),
-            "{words:?} in:
-{}",
-            logs.text()
-        )
-    };
-    has(&["forwarding: offered", "partner=Q5JKL", "FA P Q4GHI", &bid, "accepted"]);
-    has(&["forwarding: sent", "partner=Q5JKL", &bid, "compressed="]);
-    has(&["forwarding: partner confirmed", "partner=Q5JKL", "messages=1"]);
+    let has = |words: &[&str]| assert!(logs.has(words), "{words:?} in:\n{}", logs.text());
+    has(&["forwarding: offered", "partner=Q5JKL", "FA P Q4GHI", &bid]);
+    has(&["forwarding: answered", "partner=Q5JKL", &bid, "accepted"]);
+    has(&["forwarding: transmitted", "partner=Q5JKL", &bid, "compressed="]);
+    has(&["forwarding: confirmed", "partner=Q5JKL", &bid]);
     has(&["forwarding: offered to us", "partner=Q4GHI", "FA P Q4GHI", &bid, "accepted"]);
+}
+
+/// A message transmitted, then an abort before the partner's next turn:
+/// logged as unconfirmed, and never as confirmed. It stays queued.
+#[tokio::test]
+async fn an_abort_leaves_it_unconfirmed_in_the_log() {
+    let logs = support::capture_logs();
+    let a = station("Q3DEF", "Q2XYZ");
+    let bid = post(&a, "tech@ww", MessageType::Bulletin, "test", b"example\r\n").await;
+    let mut t = support::Script::new(
+        format!("{}\r>\rFS +\r*** block error\r", ferrite_mailbox::SID_B1).as_bytes(),
+    );
+    assert!(a.call(&mut t, "Q2XYZ").await.is_err());
+    let has = |words: &[&str]| logs.has(words);
+    assert!(has(&["forwarding: transmitted", &bid]), "{}", logs.text());
+    assert!(has(&["forwarding: unconfirmed", &bid]), "{}", logs.text());
+    assert!(!has(&["forwarding: confirmed", &bid]), "{}", logs.text());
 }

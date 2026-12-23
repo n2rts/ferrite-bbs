@@ -49,6 +49,16 @@ impl Drop for InSession {
     }
 }
 
+/// The span every log line of one forwarding session is in: `session` is a
+/// number that's new for each (since the daemon started), so the lines of
+/// one session can be picked out from those of another, from the connect to
+/// the end. `direction` is `call` (we called) or `answer` (it called in).
+pub fn session_span(partner: &str, direction: &'static str) -> tracing::Span {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let session = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    tracing::info_span!("forward", session, partner = %partner.to_ascii_uppercase(), direction)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

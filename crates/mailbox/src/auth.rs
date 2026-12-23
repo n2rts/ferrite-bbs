@@ -1,11 +1,161 @@
 //! Checking a login and password, for every protocol that asks for one (SMTP
 //! AUTH, IMAP, NNTP, IRC SASL). One account database and one hash format.
 //! Also the SSH public keys an account can log in with: their accepted form,
-//! for the SSH server, the web settings page, and `user key`.
+//! for the SSH server, the web settings page, and `user key`. And the log of
+//! failed logins every service shares.
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use ferrite_store::{StoreGone, StoreHandle, User};
+
+/// How often repeated failed logins from one address are logged.
+const FAILURES_EVERY: Duration = Duration::from_secs(600);
+/// Addresses remembered at most. Past this, the ones quiet longest go first.
+const FAILURES_KEPT: usize = 1024;
+
+/// Failed logins from one address to one service.
+#[derive(Debug)]
+struct Failures {
+    /// When they were last logged.
+    logged: Instant,
+    /// When the latest came.
+    last: Instant,
+    /// Failures since they were last logged, and the latest login tried.
+    unlogged: u64,
+    login: String,
+    reason: &'static str,
+}
+
+type Seen = HashMap<(String, String), Failures>;
+
+fn seen() -> std::sync::MutexGuard<'static, Option<Seen>> {
+    static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+    SEEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A failed login, for every service: logged at warn with the address, the
+/// login tried, and why (`reason`; the client is told only that it failed).
+/// The first from an address is logged at once. Repeats from it within ten
+/// minutes are counted and logged together, at the next failure after that
+/// or, if they stop, by the next sweep, so a guessing run can't flood the
+/// log and its end isn't lost.
+pub fn login_failed(service: &str, peer: &str, login: &str, reason: &'static str) {
+    let now = Instant::now();
+    let mut guard = seen();
+    let table = guard.get_or_insert_with(HashMap::new);
+    if let Some(failures) = note_failure(table, service, peer, login, reason, now) {
+        tracing::warn!(service, peer, login, reason, failures, "login failed");
+    }
+    drop_oldest(table, now);
+    drop(guard);
+    sweep_soon();
+}
+
+/// Counts a failure from `peer` (its address, without the port) at `now`:
+/// `Some(n)` when it's time to log, with the failures that makes.
+fn note_failure(
+    seen: &mut Seen,
+    service: &str,
+    peer: &str,
+    login: &str,
+    reason: &'static str,
+    now: Instant,
+) -> Option<u64> {
+    let address = match peer.parse::<std::net::SocketAddr>() {
+        Ok(a) => a.ip().to_string(),
+        Err(_) => peer.to_string(),
+    };
+    match seen.get_mut(&(service.to_string(), address.clone())) {
+        Some(f) if now.duration_since(f.logged) < FAILURES_EVERY => {
+            f.unlogged += 1;
+            f.last = now;
+            f.login = login.to_string();
+            f.reason = reason;
+            None
+        }
+        Some(f) => {
+            let n = f.unlogged + 1;
+            (f.logged, f.last, f.unlogged) = (now, now, 0);
+            Some(n)
+        }
+        None => {
+            seen.insert(
+                (service.to_string(), address),
+                Failures { logged: now, last: now, unlogged: 0, login: login.into(), reason },
+            );
+            Some(1)
+        }
+    }
+}
+
+/// Keeps the table to [`FAILURES_KEPT`]: past it, the quarter quiet
+/// longest go (their counts logged first, if any are unlogged), so the cost
+/// of trimming is paid once per many failures.
+fn drop_oldest(seen: &mut Seen, now: Instant) {
+    if seen.len() <= FAILURES_KEPT {
+        return;
+    }
+    let mut by_age: Vec<((String, String), Instant)> =
+        seen.iter().map(|(k, f)| (k.clone(), f.last)).collect();
+    by_age.sort_by_key(|(_, last)| *last);
+    for (key, _) in by_age.into_iter().take(FAILURES_KEPT / 4) {
+        if let Some(f) = seen.remove(&key) {
+            log_unlogged(&key, &f, now);
+        }
+    }
+}
+
+/// Logs the failures counted since the last time, if any.
+fn log_unlogged((service, peer): &(String, String), f: &Failures, now: Instant) {
+    if f.unlogged > 0 {
+        let over = now.duration_since(f.logged).as_secs();
+        tracing::warn!(
+            service = %service, peer = %peer, login = %f.login, reason = f.reason,
+            failures = f.unlogged, over_seconds = over, "login failed (repeats)"
+        );
+    }
+}
+
+/// Logs what's due: counts held for ten minutes, and entries an hour quiet
+/// (then forgotten). Returns whether anything is left to watch.
+fn sweep(seen: &mut Seen, now: Instant) -> bool {
+    seen.retain(|key, f| {
+        if f.unlogged > 0 && now.duration_since(f.logged) >= FAILURES_EVERY {
+            log_unlogged(key, f, now);
+            (f.logged, f.unlogged) = (now, 0);
+        }
+        now.duration_since(f.last) < Duration::from_secs(3600)
+    });
+    !seen.is_empty()
+}
+
+/// Starts the sweeper if it isn't running: once a minute while any address
+/// is remembered, then it stops. Without a Tokio runtime (a test), the next
+/// failure logs what's due instead.
+fn sweep_soon() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+    if RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    rt.spawn(async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let more = seen().as_mut().is_some_and(|s| sweep(s, Instant::now()));
+            if !more {
+                RUNNING.store(false, Ordering::Release);
+                // A failure may have come between the sweep and the flag.
+                let empty = seen().as_ref().is_none_or(|s| s.is_empty());
+                if empty || RUNNING.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+            }
+        }
+    });
+}
 
 /// Whether a service may take a password on this connection. The one rule
 /// for SMTP AUTH, POP3, IMAP, and NNTP: over TLS; or when the service has no
@@ -16,30 +166,98 @@ pub fn password_allowed(secure: bool, tls_offered: bool, plaintext_auth: bool) -
     secure || !tls_offered || plaintext_auth
 }
 
-/// The account for `login` if `password` is right and the account isn't
-/// disabled. A failure waits a second, to slow guessing.
-pub async fn verify(store: &StoreHandle, login: &str, password: &str) -> Option<User> {
-    let login = login.split('@').next().unwrap_or(login).trim().to_uppercase();
-    let user = store.read(move |s| s.user_by_login(&login)).await.ok()?.ok()?;
-    let ok = match user
-        .as_ref()
-        .filter(|u| !u.has_role("disabled"))
-        .and_then(|u| u.password_hash.clone())
-    {
-        Some(hash) => {
-            let pw = password.to_string();
-            tokio::task::spawn_blocking(move || ferrite_store::auth::verify_password(&hash, &pw))
-                .await
-                .unwrap_or(false)
+/// Why a login wasn't let in. The client is only told it failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Denied {
+    NoSuchAccount,
+    Disabled,
+    /// The account has no password (a guest, or radio-only).
+    NoPassword,
+    WrongPassword,
+    /// The account store didn't answer, or checking the hash failed: not
+    /// the client's doing, and not counted as a failed login.
+    Unavailable(String),
+}
+
+impl Denied {
+    /// For the log.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Denied::NoSuchAccount => "no such account",
+            Denied::Disabled => "account disabled",
+            Denied::NoPassword => "account has no password",
+            Denied::WrongPassword => "wrong password",
+            Denied::Unavailable(_) => "can't check logins now",
         }
-        None => false,
-    };
-    if ok {
-        user
-    } else {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        None
     }
+}
+
+/// The account for `login` if `password` is right and the account isn't
+/// disabled, or why not. A refusal waits a second, to slow guessing.
+pub async fn check(store: &StoreHandle, login: &str, password: &str) -> Result<User, Denied> {
+    let login = login.split('@').next().unwrap_or(login).trim().to_uppercase();
+    let user = match store.read(move |s| s.user_by_login(&login)).await {
+        Ok(Ok(u)) => u,
+        Ok(Err(e)) => return Err(Denied::Unavailable(e.to_string())),
+        Err(e) => return Err(Denied::Unavailable(e.to_string())),
+    };
+    let denied = match &user {
+        None => Some(Denied::NoSuchAccount),
+        Some(u) if u.has_role("disabled") => Some(Denied::Disabled),
+        Some(u) => match u.password_hash.clone() {
+            None => Some(Denied::NoPassword),
+            Some(hash) => {
+                let pw = password.to_string();
+                let checked = tokio::task::spawn_blocking(move || {
+                    ferrite_store::auth::verify_password(&hash, &pw)
+                })
+                .await;
+                match checked {
+                    Ok(true) => None,
+                    Ok(false) => Some(Denied::WrongPassword),
+                    Err(e) => return Err(Denied::Unavailable(e.to_string())),
+                }
+            }
+        },
+    };
+    match (denied, user) {
+        (None, Some(u)) => Ok(u),
+        (denied, _) => {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Err(denied.unwrap_or(Denied::NoSuchAccount))
+        }
+    }
+}
+
+/// [`check`], logged: a refusal as a failed login (see [`login_failed`]),
+/// a store that didn't answer as an error.
+pub async fn verify_logged(
+    store: &StoreHandle,
+    service: &str,
+    peer: &str,
+    login: &str,
+    password: &str,
+) -> Option<User> {
+    match check(store, login, password).await {
+        Ok(u) => Some(u),
+        Err(Denied::Unavailable(e)) => {
+            tracing::error!(
+                service, peer, login, error = %e,
+                "can't check a login: the account store didn't answer"
+            );
+            None
+        }
+        Err(d) => {
+            login_failed(service, peer, login, d.reason());
+            None
+        }
+    }
+}
+
+/// [`check`] without saying why: for a password asked again inside a
+/// session (the web settings page).
+pub async fn verify(store: &StoreHandle, login: &str, password: &str) -> Option<User> {
+    check(store, login, password).await.ok()
 }
 
 /// The account a session logged in as, as it is now (F125). `Some` with
@@ -163,6 +381,83 @@ pub fn ssh_fingerprint(stored: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// The first failure from an address is logged at once, then repeats
+    /// every ten minutes with their count; each address (whatever its port)
+    /// and service is counted apart. Repeats that stop are logged by the
+    /// sweep, and an address an hour quiet is forgotten.
+    #[test]
+    fn failed_logins_are_summarized_per_address() {
+        use super::{note_failure, sweep};
+        use std::time::Duration;
+        let mut seen = Default::default();
+        let t0 = std::time::Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let fail = |seen: &mut super::Seen, service, peer, s| {
+            note_failure(seen, service, peer, "Q3DEF", "wrong password", at(s))
+        };
+        assert_eq!(fail(&mut seen, "telnet", "192.0.2.7:1000", 0), Some(1));
+        assert_eq!(fail(&mut seen, "telnet", "192.0.2.7:1001", 5), None, "same address");
+        assert_eq!(fail(&mut seen, "telnet", "192.0.2.8:1000", 6), Some(1));
+        assert_eq!(fail(&mut seen, "pop3", "192.0.2.7:1002", 7), Some(1));
+        assert_eq!(fail(&mut seen, "telnet", "192.0.2.7:1003", 30), None);
+        assert_eq!(
+            fail(&mut seen, "telnet", "192.0.2.7:1004", 601),
+            Some(3),
+            "after ten minutes, with the ones in between"
+        );
+        assert_eq!(fail(&mut seen, "mailbox", "netrom Q2XYZ-7", 602), Some(1));
+
+        // A burst that stops: the sweep logs it once its ten minutes are up.
+        assert_eq!(fail(&mut seen, "telnet", "192.0.2.7:1005", 650), None);
+        let held = |seen: &super::Seen| seen[&("telnet".into(), "192.0.2.7".into())].unlogged;
+        assert!(sweep(&mut seen, at(700)));
+        assert_eq!(held(&seen), 1, "not yet");
+        assert!(sweep(&mut seen, at(1201)));
+        assert_eq!(held(&seen), 0, "logged by the sweep");
+        assert!(!sweep(&mut seen, at(5000)), "an hour quiet: forgotten");
+    }
+
+    /// The table never grows past its limit: the ones quiet longest go.
+    #[test]
+    fn failed_logins_are_bounded() {
+        use super::{FAILURES_KEPT, drop_oldest, note_failure};
+        let mut seen = Default::default();
+        let now = std::time::Instant::now();
+        for i in 0..(FAILURES_KEPT * 3) {
+            let peer = format!("198.51.{}.{}:23", i / 256, i % 256);
+            note_failure(&mut seen, "telnet", &peer, "Q3DEF", "no such account", now);
+            drop_oldest(&mut seen, now);
+            assert!(seen.len() <= FAILURES_KEPT);
+        }
+    }
+
+    /// Each refusal says why, for the log (the client is told only that it
+    /// failed); a store that's gone is told apart from a wrong password.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_login_says_why() {
+        use super::{Denied, check};
+        let mut store = ferrite_store::Store::open_in_memory().unwrap();
+        let hash = ferrite_store::auth::hash_password("right-pass").unwrap();
+        store
+            .transaction(|tx| {
+                let with_password = tx.ensure_user("Q2XYZ", Some("Q2XYZ"))?;
+                let disabled = tx.ensure_user("Q3DEF", Some("Q3DEF"))?;
+                tx.ensure_user("Q4GHI", Some("Q4GHI"))?;
+                tx.set_password_hash(with_password, &hash)?;
+                tx.set_password_hash(disabled, &hash)?;
+                tx.set_roles(disabled, "disabled")
+            })
+            .unwrap();
+        let store = ferrite_store::StoreHandle::spawn(store);
+        assert!(check(&store, "q2xyz", "right-pass").await.is_ok());
+        assert_eq!(check(&store, "Q2XYZ", "wrong").await.unwrap_err(), Denied::WrongPassword);
+        assert_eq!(check(&store, "Q5JKL", "x").await.unwrap_err(), Denied::NoSuchAccount);
+        assert_eq!(check(&store, "Q3DEF", "right-pass").await.unwrap_err(), Denied::Disabled);
+        assert_eq!(check(&store, "Q4GHI", "x").await.unwrap_err(), Denied::NoPassword);
+        store.shutdown();
+        assert!(matches!(check(&store, "Q2XYZ", "right-pass").await, Err(Denied::Unavailable(_))));
+    }
 
     /// Passwords in the clear: over TLS always; without it, only when there
     /// is no TLS to offer or the service says `plaintext_auth`.

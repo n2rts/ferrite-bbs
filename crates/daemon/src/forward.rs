@@ -17,6 +17,12 @@ use tokio::sync::watch;
 /// A partner logged in over telnet and sent its SID. Only BBS accounts may
 /// forward.
 pub async fn answer<T: Terminal>(t: &mut T, fwd: &Forwarder, login: &str, sid: &str) {
+    use tracing::Instrument;
+    let span = ferrite_fwd::session_span(login, "answer");
+    answer_in_session(t, fwd, login, sid).instrument(span).await
+}
+
+async fn answer_in_session<T: Terminal>(t: &mut T, fwd: &Forwarder, login: &str, sid: &str) {
     let l = login.to_string();
     let is_bbs = matches!(
         fwd.store.read(move |s| s.user_by_login(&l)).await,
@@ -311,15 +317,36 @@ async fn call_partner(
     p: &Partner,
     round: &crate::reload::ForwardSettings,
 ) -> std::io::Result<ferrite_fwd::Summary> {
+    use tracing::Instrument;
+    // One session's lines, from the first connect attempt on, share a span.
+    let span = ferrite_fwd::session_span(&p.call, "call");
+    call_partner_in_session(fwd, node, p, round).instrument(span).await
+}
+
+async fn call_partner_in_session(
+    fwd: &Forwarder,
+    node: Option<&crate::node::NodeHandle>,
+    p: &Partner,
+    round: &crate::reload::ForwardSettings,
+) -> std::io::Result<ferrite_fwd::Summary> {
     let connects: Vec<&str> = p.connects().collect();
     let mut failed: Vec<String> = Vec::new();
     let mut kind = std::io::ErrorKind::Other;
     for (i, c) in connects.iter().enumerate() {
         match open_link(fwd, node, p, c, round).await {
             Ok(link) => {
-                if i > 0 {
-                    tracing::info!(partner = %p.call, connect = %c, "forwarding: by an alternate");
-                }
+                let (local, remote) = match &link {
+                    Link::Netrom(_) => (fwd.station.callsign.base().to_string(), c.to_string()),
+                    Link::Tcp { stream, .. } => (
+                        stream.local_addr().map(|a| a.to_string()).unwrap_or_default(),
+                        stream.peer_addr().map(|a| a.to_string()).unwrap_or_default(),
+                    ),
+                };
+                // Line 1 is the main connect line; higher ones are alternates.
+                tracing::info!(
+                    partner = %p.call, connect = %c, line = i + 1, of = connects.len(),
+                    %local, %remote, "forwarding: connected"
+                );
                 return run_link(fwd, p, link).await;
             }
             Err(e) => {

@@ -124,16 +124,14 @@ impl russh::server::Handler for Conn {
     type Error = russh::Error;
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
-        match ferrite_mailbox::auth::verify(&self.server.mailbox.store, user, password).await {
+        let (store, peer) = (&self.server.mailbox.store, self.peer.to_string());
+        match ferrite_mailbox::auth::verify_logged(store, "ssh", &peer, user, password).await {
             Some(u) => {
                 tracing::info!(peer = %self.peer, login = %u.login, "ssh: password login");
                 self.user = Some(u);
                 Ok(Auth::Accept)
             }
-            None => {
-                tracing::info!(peer = %self.peer, login = user, "ssh: login failed");
-                Ok(Auth::reject())
-            }
+            None => Ok(Auth::reject()),
         }
     }
 
@@ -156,11 +154,18 @@ impl russh::server::Handler for Conn {
     ) -> Result<Auth, Self::Error> {
         match self.user(user).await {
             Some(u) if self.has_key(&u, key.public_key).await => {
-                tracing::info!(peer = %self.peer, login = %u.login, "ssh: key login");
+                tracing::info!(
+                    peer = %self.peer, login = %u.login,
+                    key = %key.public_key.fingerprint(HashAlg::Sha256), "ssh: key login"
+                );
                 self.user = Some(u);
                 Ok(Auth::Accept)
             }
-            _ => Ok(Auth::reject()),
+            _ => {
+                let fingerprint = key.public_key.fingerprint(HashAlg::Sha256);
+                tracing::info!(peer = %self.peer, login = user, key = %fingerprint, "ssh: key login refused");
+                Ok(Auth::reject())
+            }
         }
     }
 

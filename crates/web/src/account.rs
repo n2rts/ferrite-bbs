@@ -341,8 +341,12 @@ pub(crate) async fn key_remove(
 ) -> Response {
     let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
     let (id, key) = (me.user_id, f.key.trim().to_string());
+    let fingerprint = ferrite_mailbox::auth::ssh_fingerprint(&key);
     match web.store(move |s| s.transaction(|tx| tx.remove_ssh_key(id, &key))).await {
-        Ok(_) => Redirect::to("/settings?done=key-removed").into_response(),
+        Ok(removed) => {
+            tracing::info!(user = %me.login, key = %fingerprint, removed, "web: SSH key removed");
+            Redirect::to("/settings?done=key-removed").into_response()
+        }
         Err(r) => r,
     }
 }

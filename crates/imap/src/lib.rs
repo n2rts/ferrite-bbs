@@ -731,9 +731,11 @@ impl Session {
         login: &str,
         password: &str,
     ) -> io::Result<()> {
-        let Some(user) = ferrite_mailbox::auth::verify(&self.server.store, login, password).await
+        let peer = self.peer.to_string();
+        let store = &self.server.store;
+        let Some(user) =
+            ferrite_mailbox::auth::verify_logged(store, "imap", &peer, login, password).await
         else {
-            tracing::info!(peer = %self.peer, login, "imap: login failed");
             send(
                 io,
                 format!("{tag} NO [AUTHENTICATIONFAILED] wrong login or password\r\n").as_bytes(),
@@ -1158,6 +1160,7 @@ impl Session {
             return Ok(Vec::new());
         }
         let (kind, area, user_id) = (sel.folder.kind, sel.folder.area_id, user.id);
+        let folder = sel.folder.name.clone();
         let uids: Vec<i64> = idx.iter().map(|&i| sel.msgs[i].entry.uid).collect();
         let u = uids.clone();
         self.store(move |s| {
@@ -1178,7 +1181,12 @@ impl Session {
             })
         })
         .await?;
-        tracing::debug!(removed = %compact(uids.iter().map(|&u| u as u32).collect()), "imap: expunged");
+        // An area's messages are killed in the BBS; Sent and Drafts are the
+        // user's own views.
+        tracing::info!(
+            peer = %self.peer, user = %user.login, %folder,
+            uids = %compact(uids.iter().map(|&u| u as u32).collect()), "imap: expunged"
+        );
         Ok(self.forget(idx))
     }
 

@@ -312,23 +312,42 @@ impl Forwarder {
         caller: bool,
         summary: &mut Summary,
     ) -> io::Result<()> {
+        // Transmitted, but not yet confirmed: the partner's next normal turn
+        // says it got them. An abort or a dropped connection leaves them
+        // queued, to be offered again (its BID check stops a duplicate), and
+        // the log says so for each.
+        let mut unconfirmed: Vec<(i64, String)> = Vec::new();
+        let result = self.fbb_turns(t, partner, caller, summary, &mut unconfirmed).await;
+        if let Err(e) = &result {
+            for (_, bid) in &unconfirmed {
+                tracing::warn!(%partner, %bid, error = %e, "forwarding: unconfirmed; it stays queued");
+            }
+        }
+        result
+    }
+
+    async fn fbb_turns<T: Terminal>(
+        &self,
+        t: &mut T,
+        partner: &str,
+        caller: bool,
+        summary: &mut Summary,
+        unconfirmed: &mut Vec<(i64, String)>,
+    ) -> io::Result<()> {
         // The last message id offered: the session pages through the queue.
         let mut after = 0;
-        // Sent, but not yet confirmed: the partner's next normal turn says it
-        // got them. An abort or a dropped connection leaves them queued, to be
-        // offered again (its BID check stops a duplicate).
-        let mut unconfirmed: Vec<i64> = Vec::new();
         let mut their_ff = false;
         let mut our_turn = caller;
         loop {
             if our_turn {
-                match self.fbb_propose(t, partner, &mut after, summary).await? {
-                    Some(sent) => unconfirmed = sent,
-                    None if their_ff => {
+                let offered =
+                    self.fbb_propose(t, partner, &mut after, summary, unconfirmed).await?;
+                if !offered {
+                    if their_ff {
                         t.write_text("FQ\n").await?;
                         return Ok(());
                     }
-                    None => t.write_text("FF\n").await?,
+                    t.write_text("FF\n").await?;
                 }
                 our_turn = false;
             } else {
@@ -339,7 +358,7 @@ impl Forwarder {
                         unconfirmed.len()
                     )));
                 }
-                self.confirm(partner, std::mem::take(&mut unconfirmed), summary).await?;
+                self.confirm(partner, std::mem::take(unconfirmed), summary).await?;
                 match heard {
                     Heard::Proposals => their_ff = false,
                     Heard::Nothing => their_ff = true,
@@ -351,11 +370,17 @@ impl Forwarder {
     }
 
     /// Marks messages the partner has confirmed as sent.
-    async fn confirm(&self, partner: &str, ids: Vec<i64>, summary: &mut Summary) -> io::Result<()> {
-        if ids.is_empty() {
+    async fn confirm(
+        &self,
+        partner: &str,
+        sent: Vec<(i64, String)>,
+        summary: &mut Summary,
+    ) -> io::Result<()> {
+        if sent.is_empty() {
             return Ok(());
         }
-        let (p, n) = (partner.to_string(), ids.len());
+        let (p, n) = (partner.to_string(), sent.len());
+        let ids: Vec<i64> = sent.iter().map(|(id, _)| *id).collect();
         self.store
             .call(move |s| {
                 s.transaction(|tx| {
@@ -369,22 +394,25 @@ impl Forwarder {
             .map_err(io::Error::other)?
             .map_err(io::Error::other)?;
         // B1 acknowledges a turn's messages by carrying on normally.
-        tracing::info!(%partner, messages = n, "forwarding: partner confirmed what was sent");
+        for (id, bid) in &sent {
+            tracing::info!(%partner, %bid, message_id = id, "forwarding: confirmed");
+        }
         summary.sent += n;
         Ok(())
     }
 
     /// Offers the next batch (after message id `after`) and sends what's
-    /// accepted. Returns the ids sent, to be confirmed by the partner's next
-    /// turn; `None` if there was nothing to offer. Rejections and deferrals
-    /// are recorded at once.
+    /// accepted, adding each to `unconfirmed` as it goes, to be confirmed by
+    /// the partner's next turn. False if there was nothing to offer.
+    /// Rejections and deferrals are recorded at once.
     async fn fbb_propose<T: Terminal>(
         &self,
         t: &mut T,
         partner: &str,
         after: &mut i64,
         summary: &mut Summary,
-    ) -> io::Result<Option<Vec<i64>>> {
+        unconfirmed: &mut Vec<(i64, String)>,
+    ) -> io::Result<bool> {
         let (p, from) = (partner.to_string(), *after);
         let batch = self
             .store
@@ -393,7 +421,7 @@ impl Forwarder {
             .map_err(io::Error::other)?
             .map_err(io::Error::other)?;
         if batch.is_empty() {
-            return Ok(None);
+            return Ok(false);
         }
         let mut lines = String::new();
         let mut offers = Vec::new();
@@ -405,6 +433,9 @@ impl Forwarder {
             offers.push(p);
         }
         lines.push_str("F>\n");
+        for (m, offer) in batch.iter().zip(&offers) {
+            tracing::info!(%partner, proposal = %offer.line(), message_id = m.message_id, "forwarding: offered");
+        }
         t.write_text(&lines).await?;
         let answers = loop {
             let line = read(t).await?.ok_or_else(closed)?;
@@ -421,14 +452,14 @@ impl Forwarder {
             }
         };
         let mut states = Vec::new();
-        let mut sent = Vec::new();
         for ((m, a), offer) in batch.iter().zip(&answers).zip(&offers) {
+            // B1's `-` doesn't say which: a duplicate (they have it) or refused.
             let answer = match a {
                 Answer::Accept => "accepted",
-                Answer::Reject => "has it or refused",
+                Answer::Reject => "rejected or duplicate",
                 Answer::Defer => "deferred",
             };
-            tracing::info!(%partner, proposal = %offer.line(), %answer, "forwarding: offered");
+            tracing::info!(%partner, bid = %offer.bid, %answer, "forwarding: answered");
             match a {
                 Answer::Accept => {
                     let text = self.outgoing_text(m, partner);
@@ -439,8 +470,9 @@ impl Forwarder {
                         .unwrap_or("(no subject)");
                     let block = encode_message(subject, &text);
                     t.write_bytes(&block).await?;
-                    tracing::info!(%partner, bid = %offer.bid, bytes = text.len(), compressed = block.len(), "forwarding: sent");
-                    sent.push(m.message_id);
+                    // Not yet received: the partner's next turn confirms it.
+                    tracing::info!(%partner, bid = %offer.bid, bytes = text.len(), compressed = block.len(), "forwarding: transmitted");
+                    unconfirmed.push((m.message_id, offer.bid.clone()));
                 }
                 // They have it or won't take it: either way, done with it.
                 Answer::Reject => {
@@ -463,7 +495,7 @@ impl Forwarder {
             .await
             .map_err(io::Error::other)?
             .map_err(io::Error::other)?;
-        Ok(Some(sent))
+        Ok(true)
     }
 
     fn fbb_proposal(&self, m: &QueuedMessage, partner: &str) -> FbbProposal {

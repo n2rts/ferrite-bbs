@@ -278,23 +278,31 @@ impl Forwarder {
                 bid: m.bid.clone(),
             };
             let line = proposal.line();
+            let bid = m.bid.clone().unwrap_or_default();
+            tracing::info!(%partner, proposal = %line, message_id = m.message_id, "forwarding: offered");
             t.write_text(&format!("{line}\n")).await?;
             let reply = read_reply(t).await?.ok_or_else(closed)?;
             let reply_up = reply.trim().to_ascii_uppercase();
             let answer = |a: &str| {
-                tracing::info!(%partner, proposal = %line, reply = %reply.trim(), answer = a, "forwarding: offered");
+                tracing::info!(%partner, %bid, reply = %reply.trim(), answer = a, "forwarding: answered");
             };
             let state = if reply_up.starts_with("OK") {
                 answer("accepted");
                 self.send_message(t, &m, partner).await?;
-                wait_prompt(t).await?;
-                tracing::info!(%partner, bid = m.bid.as_deref().unwrap_or("(none)"), bytes = m.raw.len(), "forwarding: sent");
+                tracing::info!(%partner, %bid, bytes = m.raw.len(), "forwarding: transmitted");
+                // The prompt after /EX is the partner saying it has it; one
+                // that never comes leaves the message queued.
+                if let Err(e) = wait_prompt(t).await {
+                    tracing::warn!(%partner, %bid, error = %e, "forwarding: unconfirmed; it stays queued");
+                    return Err(e);
+                }
+                tracing::info!(%partner, %bid, message_id = m.message_id, "forwarding: confirmed");
                 sent += 1;
                 summary.sent += 1;
                 "sent"
             } else if reply_up.starts_with("NO") || reply_up.starts_with("REJ") {
                 // They have it or don't want it: either way, done with it.
-                answer(if reply_up.starts_with("REJ") { "rejected" } else { "has it" });
+                answer(if reply_up.starts_with("REJ") { "rejected" } else { "duplicate" });
                 wait_prompt(t).await?;
                 summary.declined_by_partner += 1;
                 if reply_up.starts_with("REJ") { "rejected" } else { "sent" }

@@ -738,6 +738,9 @@ fn requeue(
     queue: &str,
     which: ferrite_store::Requeue<'_>,
 ) -> anyhow::Result<ExitCode> {
+    // The station's own database is the daemon's: its log gets the change.
+    // Another (--db) is someone's scratch copy.
+    let audited = db.is_none();
     let db = match db {
         Some(d) => d,
         None => ferrite_config::load(config_path)?.config.paths.database(),
@@ -780,7 +783,30 @@ fn requeue(
     for l in &lines {
         println!("{l}");
     }
+    if audited {
+        let changes =
+            lines.iter().map(|l| format!("message {message_id} {queue} {}", l.trim())).collect();
+        audit(config_path, &format!("forward requeue {message_id}"), changes);
+    }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Puts a change a command made to the database directly in the running
+/// daemon's log (the journal under systemd), which otherwise never sees it:
+/// what changed, and the local account that ran the command. Says so if
+/// the daemon couldn't be told. Never a password or other secret.
+fn audit(config_path: &std::path::Path, command: &str, changes: Vec<String>) {
+    let by = ["SUDO_USER", "USER", "USERNAME"]
+        .iter()
+        .find_map(|v| std::env::var(v).ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "unknown".into());
+    let told = ferrite_config::load(config_path).ok().and_then(|loaded| {
+        let req = Request::Audit { what: command.into(), by, changes };
+        runtime().ok()?.block_on(admin::request(&loaded.admin_socket(), &req)).ok()
+    });
+    if !matches!(told, Some(Response::Ok { .. })) {
+        eprintln!("note: the daemon isn't running, so this change isn't in its log");
+    }
 }
 
 fn user(
@@ -788,6 +814,7 @@ fn user(
     db: Option<PathBuf>,
     command: UserCommand,
 ) -> anyhow::Result<ExitCode> {
+    let audited = db.is_none();
     let db = match db {
         Some(d) => d,
         None => {
@@ -796,19 +823,56 @@ fn user(
             loaded.config.paths.database()
         }
     };
-    match command {
-        UserCommand::Add { call, roles } => user_cmd::add(&db, &call, &roles)?,
-        UserCommand::Passwd { call } => user_cmd::passwd(&db, &call)?,
-        UserCommand::Roles { call, roles } => user_cmd::set_roles(&db, &call, &roles)?,
-        UserCommand::List => user_cmd::list(&db)?,
+    // What changed, for the daemon's log (no passwords; a key by its
+    // fingerprint).
+    // A key given whole, or (to remove one) by its fingerprint already.
+    let fingerprint = |key: &str| {
+        ferrite_mailbox::auth::parse_ssh_key(key)
+            .map(|(_, fingerprint)| fingerprint)
+            .unwrap_or_else(|_| key.trim().to_string())
+    };
+    let change = match command {
+        UserCommand::Add { call, roles } => {
+            user_cmd::add(&db, &call, &roles)?;
+            Some(format!("user add {call} (roles {roles})"))
+        }
+        UserCommand::Passwd { call } => {
+            user_cmd::passwd(&db, &call)?;
+            Some(format!("user passwd {call}"))
+        }
+        UserCommand::Roles { call, roles } => {
+            user_cmd::set_roles(&db, &call, &roles)?;
+            Some(format!("user roles {call} {roles}"))
+        }
+        UserCommand::List => {
+            user_cmd::list(&db)?;
+            None
+        }
         UserCommand::Key { command } => match command {
-            KeyCommand::Add { call, key } => user_cmd::key_add(&db, &call, &key)?,
-            KeyCommand::List { call } => user_cmd::key_list(&db, &call)?,
-            KeyCommand::Remove { call, key } => user_cmd::key_remove(&db, &call, &key)?,
+            KeyCommand::Add { call, key } => {
+                user_cmd::key_add(&db, &call, &key)?;
+                Some(format!("user key add {call} {}", fingerprint(&key)))
+            }
+            KeyCommand::List { call } => {
+                user_cmd::key_list(&db, &call)?;
+                None
+            }
+            KeyCommand::Remove { call, key } => {
+                user_cmd::key_remove(&db, &call, &key)?;
+                Some(format!("user key remove {call} {}", fingerprint(&key)))
+            }
         },
         UserCommand::Totp { command: TotpCommand::Remove { call } } => {
-            user_cmd::totp_remove(&db, &call)?
+            user_cmd::totp_remove(&db, &call)?;
+            Some(format!("user totp remove {call}"))
         }
+    };
+    if let (true, Some(change)) = (audited, change) {
+        audit(
+            config_path,
+            change.split(' ').take(2).collect::<Vec<_>>().join(" ").as_str(),
+            vec![change],
+        );
     }
     Ok(ExitCode::SUCCESS)
 }

@@ -31,6 +31,16 @@ pub enum Request {
     NodesBroadcast,
     /// Reload the configuration.
     Reload,
+    /// A change a command made to the database directly (`user`, `forward
+    /// requeue`): logged here, so it's in the daemon's log with the rest.
+    Audit {
+        /// The command that made it (`forward requeue 12`).
+        what: String,
+        /// The local account that ran it.
+        by: String,
+        /// What changed, one line each.
+        changes: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,22 +57,40 @@ fn handle(request: &str, registry: &Registry) -> Response {
         Ok(Request::ForwardKick { partner }) => {
             let who = partner.clone().unwrap_or_else(|| "all partners".into());
             match registry.kick(partner) {
-                Ok(()) => Response::Ok {
-                    message: format!(
-                        "asked the scheduler to forward to {who} now; `status` shows the result"
-                    ),
-                },
-                Err(e) => Response::Error { message: e },
+                Ok(()) => {
+                    // The session's own lines say how it went.
+                    tracing::info!(partner = %who, "admin: forwarding kick requested");
+                    Response::Ok {
+                        message: format!(
+                            "asked the scheduler to forward to {who} now; `status` shows the result"
+                        ),
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(partner = %who, error = %e, "admin: forwarding kick refused");
+                    Response::Error { message: e }
+                }
             }
         }
         Ok(Request::Reload) => match registry.reload() {
             Ok(message) => Response::Ok { message },
             Err(message) => Response::Error { message: format!("not reloaded: {message}") },
         },
+        // Queued for the node, which logs the sending itself.
         Ok(Request::NodesBroadcast) => match registry.broadcast() {
-            Ok(()) => Response::Ok { message: "NODES broadcast sent".into() },
-            Err(e) => Response::Error { message: e.into() },
+            Ok(()) => {
+                tracing::info!("admin: NODES broadcast requested");
+                Response::Ok { message: "NODES broadcast requested".into() }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "admin: NODES broadcast refused");
+                Response::Error { message: e.into() }
+            }
         },
+        Ok(Request::Audit { what, by, changes }) => {
+            tracing::info!(command = %what, %by, changes = ?changes, "admin: changed from the command line");
+            Response::Ok { message: "logged".into() }
+        }
         Err(e) => Response::Error { message: format!("bad request: {e}") },
     }
 }

@@ -363,7 +363,8 @@ impl Session {
                         };
                         // The password is everything after "PASS ", spaces and all.
                         let pw = line.splitn(3, ' ').nth(2).unwrap_or(value);
-                        match ferrite_mailbox::auth::verify(&self.server.mailbox.store, &login, pw)
+                        let (store, peer) = (&self.server.mailbox.store, self.peer.to_string());
+                        match ferrite_mailbox::auth::verify_logged(store, "nntp", &peer, &login, pw)
                             .await
                         {
                             Some(u) => {
@@ -372,7 +373,6 @@ impl Session {
                                 reply(io, "281 logged in".into()).await?;
                             }
                             None => {
-                                tracing::info!(peer = %self.peer, login, "nntp: login failed");
                                 reply(io, "481 wrong login or password".into()).await?;
                             }
                         }

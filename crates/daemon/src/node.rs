@@ -497,7 +497,7 @@ impl Driver {
                     self.on_node(outs).await;
                 }
                 _ = broadcast.tick() => self.broadcast().await,
-                Some(()) = broadcasts.recv() => self.broadcast().await,
+                Some(()) = broadcasts.recv() => self.requested_broadcast().await,
                 () = stopped(&mut stop) => return,
             }
         }
@@ -564,6 +564,17 @@ impl Driver {
         }
         self.publish();
         self.send_nodes().await;
+    }
+
+    /// A broadcast asked for (`nodes broadcast`): sent now, without aging
+    /// the table. Only the scheduled broadcast ages it, or each request
+    /// would bring routes nearer to expiring.
+    async fn requested_broadcast(&mut self) {
+        self.send_nodes().await;
+        tracing::info!(
+            neighbors = self.neighbors.len(),
+            "netrom: NODES broadcast sent (requested)"
+        );
     }
 
     /// Sends the NODES broadcast to every neighbor, without aging the table.
@@ -925,6 +936,32 @@ mod tests {
             busy: false,
         };
         (d, cmd_rx)
+    }
+
+    /// A NODES broadcast asked for (`nodes broadcast`) doesn't age the
+    /// table, however often it's asked for: only the scheduled one does.
+    #[tokio::test]
+    async fn a_requested_broadcast_doesnt_age_routes() {
+        use ferrite_netrom::{Nodes, NodesEntry};
+        let (mut d, _cmds) = driver();
+        let (neighbor, far) =
+            (Address::parse("Q2XYZ-7").unwrap(), Address::parse("Q3DEF-7").unwrap());
+        let entry = NodesEntry {
+            dest: far.clone(),
+            alias: "QDEF".into(),
+            neighbor: Address::parse("Q4GHI-7").unwrap(),
+            quality: 255,
+        };
+        d.node.receive_nodes(&neighbor, &Nodes { alias: "QXYZ".into(), entries: vec![entry] });
+        assert!(d.node.table().contains_key(&far));
+        for _ in 0..20 {
+            d.requested_broadcast().await;
+        }
+        assert!(d.node.table().contains_key(&far), "requests don't age the route");
+        for _ in 0..20 {
+            d.broadcast().await;
+        }
+        assert!(!d.node.table().contains_key(&far), "the schedule does");
     }
 
     /// F76: a session that outlives its circuit (closed by the peer) can't

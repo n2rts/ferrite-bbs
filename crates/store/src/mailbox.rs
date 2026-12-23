@@ -145,6 +145,15 @@ fn user_row(r: &Row<'_>) -> rusqlite::Result<User> {
 
 const USER_COLUMNS: &str = "id, login, callsign, name, home_bbs, email, password_hash, roles, expert, last_login_at, page_lines";
 
+/// A held message released: the number it had in its area, and the new
+/// one a release gives it (F99).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Released {
+    pub message_id: i64,
+    pub was_uid: i64,
+    pub uid: i64,
+}
+
 /// What [`Tx::copy_or_move`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refiled {
@@ -1090,9 +1099,34 @@ impl Tx<'_> {
         Ok(true)
     }
 
+    /// Releases `uid` if it's held, as [`set_hold`](Self::set_hold) with no
+    /// hold does, and says what it became. `None` if it isn't there or isn't
+    /// held.
+    pub fn release(&self, area_id: i64, uid: i64) -> Result<Option<Released>> {
+        let Some((message_id, Some(_))) = self.filing(area_id, uid)? else { return Ok(None) };
+        self.set_hold(area_id, uid, None)?;
+        let now: i64 = self.tx.query_row(
+            "SELECT uid FROM message_areas
+             WHERE area_id = ?1 AND message_id = ?2 AND killed_at IS NULL
+             ORDER BY uid DESC LIMIT 1",
+            params![area_id, message_id],
+            |r| r.get(0),
+        )?;
+        Ok(Some(Released { message_id, was_uid: uid, uid: now }))
+    }
+
     /// Releases every held message in an area whose hold reason is `reason`, or
     /// every held message if `reason` is `None`. Returns how many.
     pub fn release_all(&self, area_id: i64, reason: Option<&str>) -> Result<usize> {
+        Ok(self.release_all_numbered(area_id, reason)?.len())
+    }
+
+    /// [`release_all`](Self::release_all), saying what each became.
+    pub fn release_all_numbered(
+        &self,
+        area_id: i64,
+        reason: Option<&str>,
+    ) -> Result<Vec<Released>> {
         let held: Vec<(i64, i64)> = {
             let mut stmt = self.tx.prepare(
                 "SELECT message_id, uid FROM message_areas
@@ -1103,17 +1137,19 @@ impl Tx<'_> {
             let rows = stmt.query_map(params![area_id, reason], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
-        let n = self.tx.execute(
+        self.tx.execute(
             "UPDATE message_areas SET hold_reason = NULL, hold_detail = NULL
              WHERE area_id = ?1 AND killed_at IS NULL AND hold_reason IS NOT NULL
                AND (?2 IS NULL OR hold_reason = ?2)",
             params![area_id, reason],
         )?;
+        let mut out = Vec::with_capacity(held.len());
         for (id, uid) in held {
             self.settle_held(id, false)?;
-            self.renumber(area_id, uid)?;
+            let now = self.renumber(area_id, uid)?;
+            out.push(Released { message_id: id, was_uid: uid, uid: now });
         }
-        Ok(n)
+        Ok(out)
     }
 
     /// Whether moving `uid` from `from_area` to `to_area` would meet a live
@@ -1637,6 +1673,32 @@ mod tests {
         let (entry, raw) = s.read_message(a, 3, u).unwrap().unwrap();
         assert_eq!(entry.subject.as_deref(), Some("message 3"));
         assert!(raw.raw.starts_with(b"Subject: message 3"));
+    }
+
+    /// A release says what it did, for the log: the message keeps its id
+    /// and gets a new number (F99). One that isn't held isn't released.
+    #[test]
+    fn a_release_says_what_it_became() {
+        let (mut s, u, a) = setup();
+        let id_of = |s: &Store, uid| {
+            s.list_area(a, u).unwrap().into_iter().find(|e| e.uid == uid).unwrap().message_id
+        };
+        let (id5, id2, id3) = (id_of(&s, 5), id_of(&s, 2), id_of(&s, 3));
+        s.transaction(|tx| {
+            assert_eq!(tx.release(a, 1)?, None, "not held");
+            let r = tx.release(a, 5)?.expect("held for age");
+            assert_eq!((r.message_id, r.was_uid), (id5, 5));
+            assert!(r.uid > 5, "renumbered: {r:?}");
+            assert_eq!(tx.release(a, 5)?, None, "no longer under its old number");
+            tx.set_hold(a, 2, Some(&Hold::Manual))?;
+            tx.set_hold(a, 3, Some(&Hold::Manual))?;
+            let all = tx.release_all_numbered(a, None)?;
+            let was: Vec<(i64, i64)> = all.iter().map(|r| (r.message_id, r.was_uid)).collect();
+            assert_eq!(was, [(id2, 2), (id3, 3)]);
+            assert!(all.iter().all(|r| r.uid > r.was_uid), "{all:?}");
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

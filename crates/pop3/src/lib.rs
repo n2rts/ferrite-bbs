@@ -79,7 +79,8 @@ struct Mailbox {
 
 /// Why a login didn't open the mailbox.
 enum Refused {
-    BadPassword,
+    /// Why, for the log.
+    BadPassword(&'static str),
     InUse,
 }
 
@@ -117,10 +118,12 @@ impl Server {
     async fn serve(
         self: Arc<Self>,
         stream: BoxIo,
-        _peer: SocketAddr,
+        peer: SocketAddr,
         mut secure: bool,
     ) -> io::Result<()> {
         let mut io: Io = BufReader::new(stream);
+        // The account logged in, for the log.
+        let mut who = String::new();
         send(io.get_mut(), &format!("+OK {} POP3 server (ferrite-bbs) ready", self.hostname))
             .await?;
         let mut user: Option<String> = None;
@@ -176,6 +179,8 @@ impl Server {
                         Some(u) => match self.login(&u, &arg).await? {
                             Ok(m) => {
                                 let (count, size) = totals(&m);
+                                who = u.to_uppercase();
+                                tracing::info!(%peer, user = %who, messages = count, "pop3: logged in");
                                 mbox = Some(m);
                                 send(
                                     io.get_mut(),
@@ -184,15 +189,21 @@ impl Server {
                                 .await?;
                             }
                             Err(Refused::InUse) => {
+                                tracing::info!(%peer, user = %u, "pop3: mailbox in use by another session");
                                 send(
                                     io.get_mut(),
                                     "-ERR [IN-USE] mailbox in use by another session",
                                 )
                                 .await?;
                             }
-                            Err(Refused::BadPassword) => {
-                                // Slow down guessing.
-                                tokio::time::sleep(Duration::from_secs(1)).await;
+                            Err(Refused::BadPassword(reason)) => {
+                                // The check has already waited, to slow guessing.
+                                ferrite_mailbox::auth::login_failed(
+                                    "pop3",
+                                    &peer.to_string(),
+                                    &u,
+                                    reason,
+                                );
                                 send(io.get_mut(), "-ERR [AUTH] authentication failed").await?;
                             }
                         },
@@ -343,9 +354,12 @@ impl Server {
                             })
                             .await;
                         if !matches!(result, Ok(Ok(()))) {
+                            tracing::warn!(%peer, user = %who, messages = n, "pop3: deletions not made");
                             send(io.get_mut(), "-ERR some messages weren't deleted").await?;
                             return Ok(());
                         }
+                        // DELE kills in the BBS.
+                        tracing::info!(%peer, user = %who, messages = n, "pop3: deleted (killed)");
                     }
                     send(io.get_mut(), &format!("+OK bye ({n} deleted)")).await?;
                     return Ok(());
@@ -358,25 +372,13 @@ impl Server {
     /// Checks the password, takes the mailbox's lease, and loads it.
     async fn login(&self, user: &str, password: &str) -> io::Result<Result<Mailbox, Refused>> {
         let login = user.split('@').next().unwrap_or(user).trim().to_uppercase();
-        let l = login.clone();
-        let found = self
-            .store
-            .read(move |s| s.user_by_login(&l))
-            .await
-            .map_err(io::Error::other)?
-            .map_err(io::Error::other)?;
-        let Some(u) = found.filter(|u| !u.has_role("disabled")) else {
-            return Ok(Err(Refused::BadPassword));
+        // A store that doesn't answer ends the session as an error, not a
+        // failed login.
+        let u = match ferrite_mailbox::auth::check(&self.store, &login, password).await {
+            Ok(u) => u,
+            Err(ferrite_mailbox::auth::Denied::Unavailable(e)) => return Err(io::Error::other(e)),
+            Err(d) => return Ok(Err(Refused::BadPassword(d.reason()))),
         };
-        let Some(hash) = u.password_hash.clone() else { return Ok(Err(Refused::BadPassword)) };
-        let pw = password.to_string();
-        let ok =
-            tokio::task::spawn_blocking(move || ferrite_store::auth::verify_password(&hash, &pw))
-                .await
-                .unwrap_or(false);
-        if !ok {
-            return Ok(Err(Refused::BadPassword));
-        }
         // Before the snapshot, so two sessions never work on the same one.
         let Some(lease) = Lease::take(&self.leases, u.id) else { return Ok(Err(Refused::InUse)) };
         let (area_name, user_id) = (login.to_ascii_lowercase(), u.id);

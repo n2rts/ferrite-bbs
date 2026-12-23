@@ -25,7 +25,7 @@ use axum::routing::{get, post};
 use ferrite_config::Cidr;
 use ferrite_core::MessageType;
 use ferrite_mailbox::{Context, Post};
-use ferrite_store::{AreaKind, Hold, ListEntry};
+use ferrite_store::{AreaKind, ListEntry};
 use serde::Deserialize;
 
 mod account;
@@ -593,29 +593,24 @@ struct LoginForm {
     password: String,
 }
 
-async fn login(State(web): State<Web>, Form(f): Form<LoginForm>) -> Response {
+async fn login(
+    State(web): State<Web>,
+    ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
+    Form(f): Form<LoginForm>,
+) -> Response {
     let login = f.login.trim().to_uppercase();
-    let l = login.clone();
-    let user = match web.read_store(move |s| s.user_by_login(&l)).await {
+    // The check waits a second after a refusal, to slow guessing.
+    let u = match ferrite_mailbox::auth::check(&web.mailbox.store, &login, &f.password).await {
         Ok(u) => u,
-        Err(r) => return r,
-    };
-    let ok = match user
-        .as_ref()
-        .filter(|u| !u.has_role("disabled"))
-        .and_then(|u| u.password_hash.clone())
-    {
-        Some(hash) => {
-            let pw = f.password;
-            tokio::task::spawn_blocking(move || ferrite_store::auth::verify_password(&hash, &pw))
-                .await
-                .unwrap_or(false)
+        Err(ferrite_mailbox::auth::Denied::Unavailable(e)) => {
+            tracing::error!(%peer, login, error = %e, "can't check a login: the account store didn't answer");
+            return (StatusCode::SERVICE_UNAVAILABLE, "can't check logins just now")
+                .into_response();
         }
-        None => false,
-    };
-    let Some(u) = user.filter(|_| ok) else {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        return login_page(&web, "Login incorrect.");
+        Err(d) => {
+            ferrite_mailbox::auth::login_failed("web", &peer.to_string(), &login, d.reason());
+            return login_page(&web, "Login incorrect.");
+        }
     };
     let mut raw = [0u8; 32];
     if getrandom::fill(&mut raw).is_err() {
@@ -631,7 +626,7 @@ async fn login(State(web): State<Web>, Form(f): Form<LoginForm>) -> Response {
         expires: Instant::now() + SESSION_LIFETIME,
     };
     web.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(token.clone(), session);
-    tracing::info!(user = %u.login, "web login");
+    tracing::info!(%peer, user = %u.login, "web login");
     let cookie = format!(
         "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
         SESSION_LIFETIME.as_secs()
@@ -1289,7 +1284,7 @@ async fn held(State(web): State<Web>, headers: HeaderMap) -> Response {
 }
 
 async fn held_action(State(web): State<Web>, headers: HeaderMap, body: String) -> Response {
-    let Some(_me) = web.session(&headers).await.filter(|m| m.sysop) else {
+    let Some(me) = web.session(&headers).await.filter(|m| m.sysop) else {
         return Redirect::to("/").into_response();
     };
     // A repeated `pick` field doesn't fit a struct; parse the form by hand.
@@ -1315,22 +1310,40 @@ async fn held_action(State(web): State<Web>, headers: HeaderMap, body: String) -
         "release" => false,
         _ => return (StatusCode::BAD_REQUEST, "unknown action").into_response(),
     };
+    // What each pick became: (area id, uid, the release, or None if killed).
     let result = web
         .store(move |s| {
             s.transaction(|tx| {
+                let mut done = Vec::new();
                 for (a, u) in &picks {
                     if kill {
-                        tx.kill(*a, *u)?;
-                    } else {
-                        tx.set_hold(*a, *u, None::<&Hold>)?;
+                        if tx.kill(*a, *u)? {
+                            done.push((*a, *u, None));
+                        }
+                    } else if let Some(r) = tx.release(*a, *u)? {
+                        done.push((*a, *u, Some(r)));
                     }
                 }
-                Ok(())
+                Ok(done)
             })
         })
         .await;
     match result {
-        Ok(()) => Redirect::to("/sysop/held").into_response(),
+        Ok(done) => {
+            // Logged once the transaction has committed: all, or none.
+            for (area_id, uid, released) in done {
+                match released {
+                    None => {
+                        tracing::info!(user = %me.login, area_id, uid, "web: held message killed")
+                    }
+                    Some(r) => tracing::info!(
+                        user = %me.login, area_id, message_id = r.message_id,
+                        was_uid = r.was_uid, uid = r.uid, "web: held message released"
+                    ),
+                }
+            }
+            Redirect::to("/sysop/held").into_response()
+        }
         Err(r) => r,
     }
 }

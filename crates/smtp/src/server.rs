@@ -228,7 +228,7 @@ impl Server {
                         reply(w, "503 5.5.1 already authenticated".into()).await?;
                         continue;
                     }
-                    match self.authenticate(&mut io, &arg).await? {
+                    match self.authenticate(&mut io, &arg, peer).await? {
                         Some(user) => {
                             tracing::info!(%peer, user = %user.login, "smtp: authenticated");
                             authed = Some(user);
@@ -306,7 +306,10 @@ impl Server {
                             rcpts.push(rc);
                             reply(io.get_mut(), "250 2.1.5 OK".into()).await?;
                         }
-                        Err(why) => reply(io.get_mut(), why).await?,
+                        Err(why) => {
+                            tracing::info!(%peer, %from, to = %addr, reply = %why, "smtp: recipient refused");
+                            reply(io.get_mut(), why).await?
+                        }
                     }
                 }
                 "DATA" => {
@@ -388,6 +391,7 @@ impl Server {
         &self,
         io: &mut BufReader<ferrite_tls::BoxIo>,
         arg: &str,
+        peer: SocketAddr,
     ) -> std::io::Result<Option<ferrite_store::User>> {
         let mut words = arg.split_whitespace();
         let mech = words.next().unwrap_or_default().to_ascii_uppercase();
@@ -435,7 +439,14 @@ impl Server {
             }
             _ => return Ok(None),
         };
-        Ok(ferrite_mailbox::auth::verify(&self.mailbox.store, &login, &password).await)
+        Ok(ferrite_mailbox::auth::verify_logged(
+            &self.mailbox.store,
+            "smtp",
+            &peer.to_string(),
+            &login,
+            &password,
+        )
+        .await)
     }
 
     async fn deliver(

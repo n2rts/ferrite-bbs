@@ -219,6 +219,12 @@ async fn login<T: Terminal>(
         return Ok(match find_or_guest(cx, &login, &call.to_string()).await? {
             Some(u) => Ok(u),
             None => {
+                crate::auth::login_failed(
+                    "mailbox",
+                    &t.peer(),
+                    &login,
+                    "no account for this call, and guests aren't allowed",
+                );
                 t.write_text("Not permitted.\n").await?;
                 Err(Ended::LoginFailed)
             }
@@ -237,6 +243,7 @@ async fn login<T: Terminal>(
             cx.store.read(move |s| s.user_by_login(&l)).await.map_err(gone)?.map_err(store_err)?
         };
         let guests = cx.config.get().guest_login && name.parse::<Callsign>().is_ok();
+        let mut reason = crate::auth::Denied::NoSuchAccount.reason();
         // A returning guest is let in as on the first visit, and greeted the
         // same, so the two can't be told apart.
         if let Some(u) = user.as_ref().filter(|u| guests && crate::auth::passwordless_guest(u)) {
@@ -267,6 +274,13 @@ async fn login<T: Terminal>(
                 .as_ref()
                 .filter(|u| !u.has_role("disabled"))
                 .and_then(|u| u.password_hash.clone());
+            reason = match &user {
+                None => crate::auth::Denied::NoSuchAccount,
+                Some(u) if u.has_role("disabled") => crate::auth::Denied::Disabled,
+                Some(u) if u.password_hash.is_none() => crate::auth::Denied::NoPassword,
+                Some(_) => crate::auth::Denied::WrongPassword,
+            }
+            .reason();
             let ok = match hash {
                 Some(hash) => tokio::task::spawn_blocking(move || {
                     ferrite_store::auth::verify_password(&hash, &pw)
@@ -280,6 +294,7 @@ async fn login<T: Terminal>(
                 return Ok(Ok(u));
             }
         }
+        crate::auth::login_failed("mailbox", &t.peer(), &login, reason);
         t.write_text("Login incorrect.\n").await?;
     }
     Ok(Err(Ended::LoginFailed))
@@ -979,6 +994,12 @@ impl<'a> Session<'a> {
             .map_err(gone)?;
         match result {
             Ok(p) => {
+                // How it came in (the stored origin names only the account):
+                // the peer says telnet, plain TCP, SSH, or the radio call.
+                tracing::info!(
+                    user = %self.user.login, via = ?self.via, peer = %t.peer(),
+                    message_id = p.message_id, bid = %p.bid, "mailbox: message entered"
+                );
                 let mut msg = format!("Message queued, BID {}.", p.bid);
                 if let Some(h) = p.filings.iter().find_map(|f| f.hold.as_ref()) {
                     let _ = write!(msg, " It's held for the sysop: {h}.");
@@ -1054,6 +1075,14 @@ impl<'a> Session<'a> {
                 continue;
             }
             let killed = self.store(move |s| s.transaction(|tx| tx.kill(area, n))).await?;
+            // Each as it's done: a later one failing doesn't hide it.
+            if killed {
+                tracing::info!(
+                    user = %self.user.login, area = %self.area, uid = n,
+                    message_id = e.message_id, bid = e.bid.as_deref().unwrap_or(""),
+                    "mailbox: killed"
+                );
+            }
             let _ = writeln!(
                 out,
                 "{}",
@@ -1072,6 +1101,8 @@ impl<'a> Session<'a> {
         let read: Vec<i64> =
             self.current_list().await?.iter().filter(|e| e.read).map(|e| e.uid).collect();
         let n = read.len();
+        let uids = read.clone();
+        // One transaction: all of them are killed, or none.
         self.store(move |s| {
             s.transaction(|tx| {
                 for uid in &read {
@@ -1081,6 +1112,9 @@ impl<'a> Session<'a> {
             })
         })
         .await?;
+        if n > 0 {
+            tracing::info!(user = %self.user.login, area = %self.area, uids = ?uids, "mailbox: killed the read ones (KM)");
+        }
         t.write_text(&format!("{n} read message{} killed.\n", if n == 1 { "" } else { "s" })).await
     }
 
@@ -1156,6 +1190,9 @@ impl<'a> Session<'a> {
                 Ok(true)
             })
             .await?;
+        if done {
+            tracing::info!(user = %self.user.login, account = %login, "mailbox: password changed");
+        }
         t.write_text(if done { "Password changed.\n" } else { "No such user.\n" }).await
     }
 
@@ -1241,6 +1278,26 @@ impl<'a> Session<'a> {
                 })
             })
             .await?;
+        let refiled: Vec<i64> = results
+            .iter()
+            .filter(|(_, r)| {
+                matches!(
+                    r,
+                    ferrite_store::Refiled::Copied(_) | ferrite_store::Refiled::AlreadyThere(_)
+                )
+            })
+            .map(|(n, _)| *n)
+            .collect();
+        if !refiled.is_empty() {
+            tracing::info!(
+                user = %self.user.login,
+                area = %self.area,
+                to = %target,
+                messages = ?refiled,
+                "{}",
+                if copy { "mailbox: copied" } else { "mailbox: moved" }
+            );
+        }
         let mut out = String::new();
         for (n, r) in results {
             let verb = if copy { "copied to" } else { "moved to" };
@@ -1273,6 +1330,7 @@ impl<'a> Session<'a> {
         let reason = if reason.is_empty() { format!("by {}", self.user.login) } else { reason };
         let hold = Hold::Other(format!("manual: {reason}"));
         let n = nums.len();
+        let picked = nums.clone();
         let done = self
             .store(move |s| {
                 s.transaction(|tx| {
@@ -1286,6 +1344,9 @@ impl<'a> Session<'a> {
                 })
             })
             .await?;
+        if done > 0 {
+            tracing::info!(user = %self.user.login, area = %self.area, messages = ?picked, held = done, %reason, "mailbox: held");
+        }
         t.write_text(&format!("{done} of {n} held.\n")).await
     }
 
@@ -1297,27 +1358,40 @@ impl<'a> Session<'a> {
         if words.clone().next().is_some_and(|w| w.eq_ignore_ascii_case("all")) {
             words.next();
             let reason = words.next().map(str::to_ascii_lowercase);
-            let n = self
-                .store(move |s| s.transaction(|tx| tx.release_all(area, reason.as_deref())))
+            let released = self
+                .store(move |s| {
+                    s.transaction(|tx| tx.release_all_numbered(area, reason.as_deref()))
+                })
                 .await?;
-            return t.write_text(&format!("{n} released.\n")).await;
+            self.log_released(&released);
+            return t.write_text(&format!("{} released.\n", released.len())).await;
         }
         let nums = numbers(rest);
         let n = nums.len();
-        let done = self
+        let released = self
             .store(move |s| {
                 s.transaction(|tx| {
-                    let mut done = 0;
+                    let mut out = Vec::new();
                     for uid in &nums {
-                        if tx.set_hold(area, *uid, None)? {
-                            done += 1;
-                        }
+                        out.extend(tx.release(area, *uid)?);
                     }
-                    Ok(done)
+                    Ok(out)
                 })
             })
             .await?;
-        t.write_text(&format!("{done} of {n} released.\n")).await
+        self.log_released(&released);
+        t.write_text(&format!("{} of {n} released.\n", released.len())).await
+    }
+
+    /// A release renumbers the message (F99): the log has both numbers, and
+    /// the message's own id, which doesn't change.
+    fn log_released(&self, released: &[ferrite_store::Released]) {
+        for r in released {
+            tracing::info!(
+                user = %self.user.login, area = %self.area, message_id = r.message_id,
+                was_uid = r.was_uid, uid = r.uid, "mailbox: released"
+            );
+        }
     }
 
     /// `LF [partner]`: what's waiting to be forwarded, by partner. Numbers
@@ -1609,6 +1683,7 @@ impl<'a> Session<'a> {
             })
             .await?;
         if done {
+            tracing::info!(user = %self.user.login, account = %login, %roles, "mailbox: roles changed");
             t.write_text(&format!("Roles of {login}: {roles}.\n")).await
         } else {
             t.write_text("No such user.\n").await
@@ -1632,10 +1707,14 @@ impl<'a> Session<'a> {
             GatewayKind::Finger => {
                 let (user, host) = g.target.split_once('@').unwrap_or(("", g.target.as_str()));
                 let addr = if host.contains(':') { host.to_string() } else { format!("{host}:79") };
+                tracing::info!(user = %self.user.login, gateway = %g.name, %addr, "mailbox: gateway (finger)");
                 t.write_text(&format!("Trying {addr}...\n")).await?;
                 match finger(&addr, user).await {
                     Ok(text) => t.write_raw(&text).await?,
-                    Err(e) => t.write_text(&format!("{}: {e}\n", g.name)).await?,
+                    Err(e) => {
+                        tracing::info!(user = %self.user.login, gateway = %g.name, %addr, error = %e, "mailbox: gateway failed");
+                        t.write_text(&format!("{}: {e}\n", g.name)).await?
+                    }
                 }
                 t.write_text("\n").await
             }
@@ -1645,6 +1724,7 @@ impl<'a> Session<'a> {
                 } else {
                     format!("{}:23", g.target)
                 };
+                tracing::info!(user = %self.user.login, gateway = %g.name, %addr, "mailbox: gateway (telnet)");
                 t.write_text(&format!("Trying {addr}...\n")).await?;
                 let connect = tokio::time::timeout(
                     Duration::from_secs(30),
@@ -1666,8 +1746,14 @@ impl<'a> Session<'a> {
                             Err(e) => Err(e),
                         }
                     }
-                    Ok(Err(e)) => t.write_text(&format!("{}: {e}\n", g.name)).await,
-                    Err(_) => t.write_text(&format!("{}: timed out\n", g.name)).await,
+                    Ok(Err(e)) => {
+                        tracing::info!(user = %self.user.login, gateway = %g.name, %addr, error = %e, "mailbox: gateway failed");
+                        t.write_text(&format!("{}: {e}\n", g.name)).await
+                    }
+                    Err(_) => {
+                        tracing::info!(user = %self.user.login, gateway = %g.name, %addr, error = "timed out", "mailbox: gateway failed");
+                        t.write_text(&format!("{}: timed out\n", g.name)).await
+                    }
                 }
             }
         }

@@ -368,8 +368,9 @@ async fn a_refused_login_fails_at_once() {
     assert!(err.to_string().contains("Login incorrect"), "{err}");
 }
 
-/// Each message offered, the partner's answer, and each one sent are in
-/// the log, as JNOS logs them; the answering side logs what it was offered.
+/// A message's whole trail is in the log, as JNOS logs it: offered, the
+/// partner's answer, transmitted, and confirmed by the partner's prompt.
+/// The answering side logs each offer it was given and its answer.
 #[tokio::test]
 async fn the_log_names_each_offer_and_answer() {
     let logs = support::capture_logs();
@@ -377,13 +378,15 @@ async fn the_log_names_each_offer_and_answer() {
     let b = station("Q5JKL", "Q4GHI");
     let bid = post(&a, "q3def@q3def.#nyc.ny.usa.noam", MessageType::Personal, "Hi", "Hello.").await;
     session(&a, &b).await;
-    let offered =
-        ["forwarding: offered", "partner=Q5JKL", "SP Q3DEF @ Q3DEF.#NYC.NY.USA.NOAM < Q4GHI"];
-    assert!(logs.has(&[&offered[..], &[bid.as_str(), "accepted"]].concat()), "{}", logs.text());
-    assert!(logs.has(&["forwarding: sent", "partner=Q5JKL", &bid]), "{}", logs.text());
-    assert!(
-        logs.has(&["forwarding: offered to us", "partner=Q4GHI", &bid, "accepted"]),
-        "{}",
-        logs.text()
-    );
+    let has = |words: &[&str]| assert!(logs.has(words), "{words:?} in:\n{}", logs.text());
+    has(&[
+        "forwarding: offered",
+        "partner=Q5JKL",
+        "SP Q3DEF @ Q3DEF.#NYC.NY.USA.NOAM < Q4GHI",
+        &bid,
+    ]);
+    has(&["forwarding: answered", "partner=Q5JKL", &bid, "accepted"]);
+    has(&["forwarding: transmitted", "partner=Q5JKL", &bid]);
+    has(&["forwarding: confirmed", "partner=Q5JKL", &bid]);
+    has(&["forwarding: offered to us", "partner=Q4GHI", &bid, "accepted"]);
 }
