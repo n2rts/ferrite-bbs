@@ -313,13 +313,16 @@ the rules and replay again until there are no differences you can't explain.
 Keep the original JNOS spool until well after the station has moved.
 
 Before the cutover, `outstanding-jnos` reports what JNOS still owes. It only
-reads, and creates no deliveries anywhere:
+reads, and creates no deliveries anywhere. Run it three times, each to a new
+file: before the first drain attempt (JNOS can lose a recipient during it,
+below), after the drain just before the stop, and on the stopped snapshot:
 
 ```sh
-# Before stopping JNOS, and again on the stopped snapshot:
-ferrite-bbs outstanding-jnos ~/jnos --config /etc/ferrite-bbs/ferrite.toml --save before.json
+ferrite-bbs outstanding-jnos ~/jnos --config /etc/ferrite-bbs/ferrite.toml --save pre-drain.json
+ferrite-bbs outstanding-jnos ~/jnos --config /etc/ferrite-bbs/ferrite.toml \
+    --compare pre-drain.json --save pre-stop.json
 ferrite-bbs outstanding-jnos ~/jnos-final --config /etc/ferrite-bbs/ferrite.toml \
-    --cutoff 2026-12-23T18:00:00Z --compare before.json --save final.json
+    --cutoff 2026-12-23T18:00:00Z --compare pre-stop.json --save final.json
 ```
 
 It lists three things apart:
@@ -327,19 +330,39 @@ It lists three things apart:
   jobs (a work file without its message, or the reverse);
 - each message that JNOS's `forward.bbs` sends a partner and that has no
   `X-Forwarded-To` mark for it, as outstanding, held, a loop, or already in
-  its path;
+  its path. A missing mark is a reason to look, not proof it wasn't sent;
 - candidates: what ferrite's routes would send that JNOS's wouldn't. These
   aren't obligations: a partner added since matches the whole archive.
 
-It exits 2 when its coverage is incomplete: a missing queue directory, a
-file it can't read or doesn't recognize (a lock file means JNOS was
-running), or an input changed after `--cutoff`. Even then, an empty list
-proves nothing. A complete report doesn't certify delivery either. JNOS
-deletes an SMTP job once any recipient is accepted. A recipient deferred
-in that same session is left in neither the queue nor JNOS's log. The
-report and the saved files hold addresses and Message-IDs: keep them
-access-restricted. `--save` writes a new file readable only by its owner,
-and never replaces one.
+Messages are identified as `import-jnos` identifies them: the same BIDs,
+cross-posts, and conflicts. `--compare` matches each finding on everything
+that identifies it (an SMTP recipient by job, host, envelope sender,
+recipient, and the message's digest), counts duplicates, and warns when the
+inputs changed but no finding did.
+
+It exits 2 when its coverage is incomplete:
+- a missing queue directory (an empty one is fine);
+- a source both at the top level and under `spool/` (which one JNOS uses
+  isn't known: run it on a copy with only that one; `import-jnos` refuses
+  the same);
+- a file it can't read or doesn't recognize, in the queue or among the
+  area files (a lock file means JNOS was running; a subdirectory of areas
+  isn't read);
+- with `--cutoff`, any input or source directory modified after it (a job
+  removed changes its directory), or whose time can't be read.
+
+The routes it checks candidates against are the config's, or `--routes`.
+A config that's there must load, and without a config or `--routes` it
+stops; `--no-routes` is the deliberate way to check only what JNOS owes,
+and the report says candidates weren't checked.
+
+Even a complete report doesn't certify delivery. JNOS deletes an SMTP job
+once any recipient is accepted, so a recipient deferred in that same
+session is left in neither the queue nor JNOS's log: only a copy taken
+before the drain still has it. The report and the saved files hold
+addresses and Message-IDs: keep them access-restricted. `--save` never
+replaces a file; on Unix it's readable only by its owner, and on Windows
+it takes its directory's permissions.
 
 ## 7. Upgrades
 

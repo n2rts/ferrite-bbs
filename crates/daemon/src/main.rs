@@ -685,8 +685,9 @@ fn bytes(n: i64) -> String {
     }
 }
 
-/// `outstanding-jnos`: the routes are --routes, else the config's (when
-/// there's a config), else none.
+/// `outstanding-jnos`: the routes are --routes, else the config's. A config
+/// that's there must load, and with neither a config nor --routes it stops:
+/// skipping candidates takes --no-routes, never an accident.
 #[allow(clippy::too_many_arguments)]
 fn outstanding_jnos(
     config_path: &std::path::Path,
@@ -699,19 +700,27 @@ fn outstanding_jnos(
     compare: Option<&std::path::Path>,
     show: usize,
 ) -> anyhow::Result<ExitCode> {
-    let routes = match (routes, no_routes) {
-        (_, true) => None,
-        (Some(r), false) => Some(r),
-        (None, false) => match ferrite_config::load(config_path) {
-            Ok(l) => Some(l.config.paths.routes_file),
-            Err(_) => {
-                println!(
-                    "(no config at {}: no candidates; give --routes for them)",
-                    config_path.display()
-                );
-                None
-            }
-        },
+    let routes = if no_routes {
+        None
+    } else {
+        let loaded = if config_path.exists() {
+            Some(
+                ferrite_config::load(config_path)
+                    .map_err(|e| anyhow::anyhow!("{e}"))
+                    .map_err(|e| e.context(format!("the config {}", config_path.display())))?,
+            )
+        } else {
+            None
+        };
+        match (routes, loaded) {
+            (Some(r), _) => Some(r),
+            (None, Some(l)) => Some(l.config.paths.routes_file),
+            (None, None) => anyhow::bail!(
+                "no config at {}: give --routes (and --callsign), or --no-routes for only what \
+                 JNOS owes",
+                config_path.display()
+            ),
+        }
     };
     let complete = route_cmd::outstanding_jnos(
         config_path,

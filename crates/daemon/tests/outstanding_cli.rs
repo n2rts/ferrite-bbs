@@ -70,3 +70,59 @@ fn coverage_sets_the_exit_code_and_runs_compare() {
     assert!(text.contains("added   SMTP job 7 to late@example.org"), "{text}");
     assert!(text.contains("gone    Q2XYZ outstanding (1_Q3DEF)"), "{text}");
 }
+
+#[test]
+fn an_explicit_broken_config_does_not_silently_skip_candidates() {
+    let d = tempfile::tempdir().unwrap();
+    write(d.path(), "jnos/spool/forward.bbs", "---\nq2xyz\ntech\n---\n");
+    write(d.path(), "jnos/spool/mail/tech.txt", "");
+    std::fs::create_dir_all(d.path().join("jnos/spool/mqueue")).unwrap();
+    write(d.path(), "bad.toml", "[broken");
+    let out = Command::new(env!("CARGO_BIN_EXE_ferrite-bbs"))
+        .current_dir(d.path())
+        .args(["outstanding-jnos", "jnos", "--config", "bad.toml"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+}
+
+#[test]
+fn routing_directory_inputs_are_part_of_the_cutoff() {
+    let d = tempfile::tempdir().unwrap();
+    write(d.path(), "jnos/spool/forward.bbs", "---\nq2xyz\ntech\n---\n");
+    write(d.path(), "jnos/spool/mail/tech.txt", "");
+    std::fs::create_dir_all(d.path().join("jnos/spool/mqueue")).unwrap();
+    write(d.path(), "routes.toml", "");
+    write(d.path(), "jnos/spool/areas", "-----\ntech        Technical\n");
+    let cutoff = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1);
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(7200);
+    std::fs::File::options()
+        .write(true)
+        .open(d.path().join("jnos/spool/areas"))
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ferrite-bbs"))
+        .current_dir(d.path())
+        .args([
+            "outstanding-jnos",
+            "jnos",
+            "--config",
+            "none.toml",
+            "--routes",
+            "routes.toml",
+            "--callsign",
+            "Q1ABC",
+            "--cutoff",
+            &cutoff.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

@@ -13,6 +13,7 @@
 
 mod files;
 mod headers;
+mod identity;
 mod mbox;
 pub mod outstanding;
 
@@ -20,7 +21,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use ferrite_core::{Bid, Callsign};
+use ferrite_core::Callsign;
 use ferrite_store::{AreaCount, AreaKind, Hold, NewMessage, Store, StoreError, Table, UserRecord};
 
 pub use headers::{Headers, parse_date};
@@ -36,6 +37,14 @@ pub enum ImportError {
     Store(#[from] StoreError),
     #[error("{}: no mail directory found (looked for mail/ and spool/mail/)", .0.display())]
     NoMailDir(PathBuf),
+    /// The same file or directory at the top level and under `spool/`:
+    /// which one JNOS uses isn't known, and merging could hide mail.
+    #[error(
+        "{}: both at the top level and under spool/: {}; import a copy with only the ones JNOS uses",
+        dir.display(),
+        names.join(", ")
+    )]
+    Ambiguous { dir: PathBuf, names: Vec<String> },
     /// The importer fills a new store; merging into one in use isn't
     /// supported (F44, F45).
     #[error("the database already has data; import into a new one")]
@@ -119,6 +128,10 @@ pub fn import_jnos(dir: &Path, store: &mut Store, opts: &Options) -> Result<Repo
     {
         return Err(ImportError::NotEmpty);
     }
+    let names = ambiguous(dir);
+    if !names.is_empty() {
+        return Err(ImportError::Ambiguous { dir: dir.into(), names });
+    }
     let mut report = Report { source: dir.to_path_buf(), ..Default::default() };
     let mail_dir = find(dir, "mail").ok_or_else(|| ImportError::NoMailDir(dir.into()))?;
 
@@ -167,19 +180,41 @@ pub fn import_jnos(dir: &Path, store: &mut Store, opts: &Options) -> Result<Repo
     let wp_bbs = text("wp/wpagebbs")?;
     report.newest_file = newest(dir, &read_files);
 
+    // Which records are one message, and the BID each keeps (identity.rs,
+    // shared with the drain report).
+    let splits: Vec<mbox::Splits<'_>> = file_bytes.iter().map(|(_, b)| mbox::split(b)).collect();
+    let headers: Vec<Vec<Headers>> =
+        splits.iter().map(|s| s.messages.iter().map(|m| Headers::parse(m.raw)).collect()).collect();
+    let records: Vec<identity::Record<'_>> = splits
+        .iter()
+        .enumerate()
+        .flat_map(|(file, s)| {
+            let headers = &headers[file];
+            s.messages.iter().zip(headers).map(move |(m, h)| identity::Record {
+                file,
+                envelope: m.envelope,
+                raw: m.raw,
+                message_id: h.get("Message-Id"),
+            })
+        })
+        .collect();
+    let plan = identity::plan(&records);
+
     store.transaction(|tx| {
         for a in &listed {
             tx.ensure_area(&a.name, a.description.as_deref(), AreaKind::Public, true)?;
         }
 
-        for (area, bytes) in &file_bytes {
+        let mut ids: Vec<i64> = Vec::with_capacity(plan.len());
+        let mut next = 0;
+        for (file, (area, _)) in file_bytes.iter().enumerate() {
             let kind = if !listed_names.contains(area.as_str()) && Callsign::looks_like(area) {
                 AreaKind::Private
             } else {
                 AreaKind::Public
             };
             let area_id = tx.ensure_area(area, None, kind, false)?;
-            let splits = mbox::split(bytes);
+            let splits = &splits[file];
             if !splits.preamble.is_empty() {
                 report.warnings.push(format!(
                     "mail/{area}.txt: {} bytes before the first message were not imported",
@@ -192,10 +227,12 @@ pub fn import_jnos(dir: &Path, store: &mut Store, opts: &Options) -> Result<Repo
                      header follows; kept inside the message before it (check it)"
                 ));
             }
-            let mut bids_in_this_area = HashSet::new();
             for (n, m) in splits.messages.iter().enumerate() {
                 let at = Record { area, number: n + 1 };
-                import_message(tx, &mut report, at, area_id, m, &mut bids_in_this_area)?;
+                let h = &headers[file][n];
+                let id = import_message(tx, &mut report, at, area_id, m, h, &plan[next], &ids)?;
+                ids.push(id);
+                next += 1;
             }
         }
 
@@ -357,16 +394,20 @@ impl fmt::Display for Record<'_> {
     }
 }
 
+/// Imports one record as `planned` says (a new message, or a cross-post of
+/// an earlier record, whose message is in `ids`); returns its message.
+#[allow(clippy::too_many_arguments)]
 fn import_message(
     tx: &ferrite_store::Tx<'_>,
     report: &mut Report,
     at: Record<'_>,
     area_id: i64,
     m: &mbox::Split<'_>,
-    bids_in_this_area: &mut HashSet<String>,
-) -> Result<(), StoreError> {
+    h: &Headers,
+    planned: &identity::Planned,
+    ids: &[i64],
+) -> Result<i64, StoreError> {
     let area = at.area;
-    let h = Headers::parse(m.raw);
     let mut kind =
         h.get("X-BBS-Msg-Type").and_then(|t| t.chars().next()).map(|c| c.to_ascii_uppercase());
     *report.by_type.entry(kind.map_or("none".into(), String::from)).or_default() += 1;
@@ -398,16 +439,10 @@ fn import_message(
         .map(String::from)
         .collect();
 
-    let mut bid = match h.get("Message-Id").and_then(headers::bid_from_message_id) {
-        Some(b) => match b.parse::<Bid>() {
-            Ok(b) => Some(b.to_string()),
-            Err(e) => {
-                report.warnings.push(format!("mail/{area}.txt: BID {b:?} ignored: {e}"));
-                None
-            }
-        },
-        None => None,
-    };
+    if let Some(identity::Note::InvalidBid { bid, error }) = &planned.note {
+        report.warnings.push(format!("mail/{area}.txt: BID {bid:?} ignored: {error}"));
+    }
+    let bid = planned.bid.clone();
 
     let date_sent_raw = h.get("Date").map(String::from);
     let date_sent = date_sent_raw.as_deref().and_then(parse_date).map(|t| t.as_second());
@@ -425,25 +460,21 @@ fn import_message(
 
     // The same message in two area files is one message in two areas. Anything
     // else that reuses a BID is kept, without the BID, and reported.
-    if let Some(b) = &bid
-        && let Some((existing, raw)) = tx.message_by_bid(b)?
-    {
-        let same_area = bids_in_this_area.contains(b);
-        if raw == m.raw && !same_area && same_envelope(tx, existing, m.envelope)? {
-            tx.add_to_area(existing, area_id, hold.as_ref())?;
-            if route_on_release {
-                tx.mark_import_release(existing, &forwarded)?;
-            }
-            bids_in_this_area.insert(b.clone());
-            report.cross_posted += 1;
-            report.with_bid += 1;
-            return Ok(());
+    if let Some(j) = planned.copy_of {
+        let existing = ids[j];
+        tx.add_to_area(existing, area_id, hold.as_ref())?;
+        if route_on_release {
+            tx.mark_import_release(existing, &forwarded)?;
         }
+        report.cross_posted += 1;
+        report.with_bid += 1;
+        return Ok(existing);
+    }
+    if let Some(identity::Note::Conflict { bid: b, .. }) = &planned.note {
         report.bid_conflicts += 1;
         report.warnings.push(format!(
             "mail/{area}.txt: BID {b} already used by a different message; imported without a BID"
         ));
-        bid = None;
     }
     if bid.is_some() {
         report.with_bid += 1;
@@ -472,13 +503,8 @@ fn import_message(
     if let Some(b) = bid {
         let seen = received_at.or(date_sent).unwrap_or_else(|| jiff::Timestamp::now().as_second());
         tx.record_bid(&b, seen, ORIGIN)?;
-        bids_in_this_area.insert(b);
     }
-    Ok(())
-}
-
-fn same_envelope(tx: &ferrite_store::Tx<'_>, id: i64, envelope: &[u8]) -> Result<bool, StoreError> {
-    Ok(tx.message_envelope(id)?.as_deref() == Some(envelope))
+    Ok(id)
 }
 
 /// Records the JNOS files this milestone doesn't import, so the report accounts
@@ -514,6 +540,10 @@ pub struct RoutingFiles {
 /// Reads `rewrite`, `alias`, `forward.bbs`, and the area names from a JNOS
 /// directory. Missing files are `None`.
 pub fn read_routing_files(dir: &Path) -> Result<RoutingFiles, ImportError> {
+    let names = ambiguous(dir);
+    if !names.is_empty() {
+        return Err(ImportError::Ambiguous { dir: dir.into(), names });
+    }
     let text = |name: &str| find(dir, name).map(|p| read_text(&p)).transpose();
     let mut areas: HashSet<String> = match find(dir, "areas") {
         Some(p) => files::parse_areas(&read_text(&p)?).into_iter().map(|a| a.name).collect(),
@@ -545,31 +575,58 @@ pub struct JnosDirectory {
     pub wp_bbs: std::collections::HashMap<String, String>,
 }
 
-/// Reads [`JnosDirectory`] from `dir`; a missing file contributes nothing.
-pub fn read_directory(dir: &Path) -> Result<JnosDirectory, ImportError> {
-    let mut d = JnosDirectory { areas: read_routing_files(dir)?.areas, ..Default::default() };
-    let text = |name: &str| find(dir, name).map(|p| read_text(&p)).transpose();
-    for line in text("users.dat")?.iter().flat_map(|t| t.lines()) {
-        if let Some(u) = files::parse_user_line(line) {
-            d.users.insert(u.login.to_ascii_lowercase());
-        }
+/// A file in the JNOS directory: at the top level, or under `spool/`. Where
+/// both exist, the top level's (callers refuse that first: see
+/// [`ambiguous`]).
+fn find(dir: &Path, name: &str) -> Option<PathBuf> {
+    match locate(dir, name) {
+        Located::At(p) | Located::Both(p, _) => Some(p),
+        Located::Missing => None,
     }
-    for line in text("wp/wpages")?.iter().flat_map(|t| t.lines()) {
-        if let Some((call, bbs, _)) = files::parse_wp_user(line) {
-            d.wp_users.insert(call.to_ascii_lowercase(), bbs.to_ascii_lowercase());
-        }
-    }
-    for line in text("wp/wpagebbs")?.iter().flat_map(|t| t.lines()) {
-        if let Some((call, hierarchy, _)) = files::parse_wp_bbs(line) {
-            d.wp_bbs.insert(call.to_ascii_lowercase(), hierarchy.to_ascii_lowercase());
-        }
-    }
-    Ok(d)
 }
 
-/// A file in the JNOS directory: at the top level, or under `spool/`.
-fn find(dir: &Path, name: &str) -> Option<PathBuf> {
-    [dir.join(name), dir.join("spool").join(name)].into_iter().find(|p| p.exists())
+/// Where a JNOS file or directory is.
+pub(crate) enum Located {
+    Missing,
+    At(PathBuf),
+    /// At the top level and under `spool/`: which one JNOS uses isn't known.
+    Both(PathBuf, PathBuf),
+}
+
+pub(crate) fn locate(dir: &Path, name: &str) -> Located {
+    let (top, spool) = (dir.join(name), dir.join("spool").join(name));
+    match (top.exists(), spool.exists()) {
+        (true, true) => Located::Both(top, spool),
+        (true, false) => Located::At(top),
+        (false, true) => Located::At(spool),
+        (false, false) => Located::Missing,
+    }
+}
+
+/// The JNOS files and directories read from either place.
+const JNOS_FILES: &[&str] = &[
+    "mail",
+    "areas",
+    "history",
+    "users.dat",
+    "ftpusers",
+    "wp",
+    "rewrite",
+    "alias",
+    "forward.bbs",
+    "mqueue",
+    "rqueue",
+    "popusers",
+    "autoexec.nos",
+];
+
+/// Those found both at the top level and under `spool/`.
+fn ambiguous(dir: &Path) -> Vec<String> {
+    JNOS_FILES
+        .iter()
+        .filter(|n| matches!(locate(dir, n), Located::Both(..)))
+        .map(|n| n.to_string())
+        .collect()
 }
 
 /// A text file, each line decoded on its own: UTF-8, or Latin-1 for a line

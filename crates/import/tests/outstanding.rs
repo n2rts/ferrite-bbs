@@ -175,7 +175,11 @@ fn owed_by_jnos_rules_listed_by_state() {
         ]
     );
     assert_eq!(inv.packet[0].records, ["mail/q2xyz.txt#1", "mail/tech.txt#2"]);
-    assert!(inv.packet[0].flags[0].contains("also on 1 other"), "{:?}", inv.packet[0].flags);
+    assert!(
+        inv.packet[0].flags[0].contains("also on mail/wx.txt#1, which the import keeps without it"),
+        "{:?}",
+        inv.packet[0].flags
+    );
     assert!(inv.packet[4].flags[0].starts_with("no BID"));
     assert!(inv.packet[5].flags[0].starts_with("its Message-Id isn't a BID"));
     assert!(inv.packet[6].flags[0].contains("isn't a callsign"));
@@ -297,4 +301,193 @@ fn the_cutoff_the_identity_and_reading_only() {
     // Received mail JNOS hadn't delivered: listed as a gap, not guessed at.
     write(d.path(), "spool/rqueue/12.txt", "x");
     assert!(run(d.path()).gaps.iter().any(|g| g.starts_with("rqueue/12.txt")));
+}
+
+#[test]
+fn every_matching_smtp_job_counts_in_the_comparison() {
+    let d = tempfile::tempdir().unwrap();
+    station(d.path());
+    let job = |id| {
+        write(
+            d.path(),
+            &format!("spool/mqueue/{id}.wrk"),
+            "example.org\nsender\none@example.org\n",
+        );
+        write(d.path(), &format!("spool/mqueue/{id}.txt"), "To: one@example.org\n\nprobe\n");
+    };
+    job(211);
+    let before = run(d.path());
+    job(212);
+    let after = run(d.path());
+    assert_eq!(after.smtp.len(), 2);
+    let c = outstanding::compare(&before, &after);
+    assert_eq!((c.added.len(), c.kept), (1, 1), "{c}");
+    assert!(c.added[0].contains("212"));
+    assert_eq!(outstanding::compare(&after, &after).kept, 2);
+}
+
+#[test]
+fn changing_the_envelope_is_not_an_unchanged_job() {
+    let d = tempfile::tempdir().unwrap();
+    station(d.path());
+    write(d.path(), "spool/mqueue/211.txt", "To: one@example.org\n\nprobe\n");
+    write(d.path(), "spool/mqueue/211.wrk", "example.org\nsender\none@example.org\n");
+    let before = run(d.path());
+    write(d.path(), "spool/mqueue/211.wrk", "other.example.org\nanother\none@example.org\n");
+    let after = run(d.path());
+    let c = outstanding::compare(&before, &after);
+    assert_eq!(c.kept, 0, "{c}");
+    assert!(!c.added.is_empty() && !c.removed.is_empty(), "{c}");
+}
+
+#[test]
+fn an_empty_top_level_mqueue_cannot_hide_a_spool_job() {
+    let d = tempfile::tempdir().unwrap();
+    station(d.path());
+    write(d.path(), "spool/mqueue/211.txt", "To: one@example.org\n\nprobe\n");
+    write(d.path(), "spool/mqueue/211.wrk", "example.org\nsender\none@example.org\n");
+    assert_eq!(run(d.path()).smtp.len(), 1);
+    std::fs::create_dir(d.path().join("mqueue")).unwrap();
+    let inv = run(d.path());
+    assert!(!inv.complete() || inv.smtp.len() == 1, "{inv}");
+}
+
+#[test]
+fn a_bid_rejected_by_the_importer_is_not_a_reliable_identifier() {
+    let d = tempfile::tempdir().unwrap();
+    station(d.path());
+    write(d.path(), "spool/mail/tech.txt", &bulletin("123456789_Q3DEF", "X-BBS-Hold: age\r\n"));
+    let inv = run(d.path());
+    assert_eq!(inv.packet.len(), 1);
+    let p = &inv.packet[0];
+    assert!(p.bid.is_none() && !p.flags.is_empty(), "{p:?}");
+}
+
+#[test]
+fn identical_records_in_one_area_do_not_hide_a_bid_conflict() {
+    let d = tempfile::tempdir().unwrap();
+    station(d.path());
+    let b = bulletin("2_Q3DEF", "X-BBS-Hold: age\r\n");
+    write(d.path(), "spool/mail/tech.txt", &b.repeat(2));
+    let inv = run(d.path());
+    assert!(inv.packet.iter().any(|p| !p.flags.is_empty()), "{inv}");
+}
+
+/// What JNOS keeps beside its area files is skipped; anything else in the
+/// mail directory, which could be mail, is a gap.
+#[test]
+fn unknown_things_in_the_mail_directory_are_gaps() {
+    let d = tempfile::tempdir().unwrap();
+    station(d.path());
+    write(d.path(), "spool/mail/tech.ind", "index");
+    write(d.path(), "spool/mail/q5jkl.usr", "read");
+    write(d.path(), "spool/mail/tech.inf", "");
+    assert!(run(d.path()).complete());
+    write(d.path(), "spool/mail/ham/radio.txt", &bulletin("9_Q3DEF", ""));
+    write(d.path(), "spool/mail/tech.lck", "");
+    write(d.path(), "spool/mail/tech.bak", "x");
+    let gaps = run(d.path()).gaps.join("\n");
+    assert!(gaps.contains("mail/ham: a directory"), "{gaps}");
+    assert!(gaps.contains("mail/tech.lck: a lock file"), "{gaps}");
+    assert!(gaps.contains("mail/tech.bak: not an area file"), "{gaps}");
+}
+
+/// The report's messages are the import's: cross-posts, repeats in one
+/// file, another envelope, a reused BID, a bad BID, and identical messages
+/// without one, all counted alike.
+#[test]
+fn the_report_identifies_messages_as_the_import_does() {
+    let m = |bid: Option<&str>, body: &str, sender: &str| {
+        let id = bid.map(|b| format!("Message-Id: <{b}@q3def.bbs>\r\n")).unwrap_or_default();
+        format!(
+            "From {sender} Sat Dec 19 14:51:19 2026\r\n{id}To: tech@ww\r\nX-BBS-Msg-Type: B\r\n\r\n\
+             {body}\r\n\r\n"
+        )
+    };
+    let d = tempfile::tempdir().unwrap();
+    station(d.path());
+    // The connect line first: a second line of more than one word is it.
+    write(d.path(), "spool/forward.bbs", "---\r\nq2xyz\r\nnetrom Q2XYZ-7\r\ntech wx hf\r\n---\r\n");
+    let tech = [
+        m(Some("1_Q3DEF"), "a", "q3def"),
+        m(Some("1_Q3DEF"), "a", "q3def"),
+        m(Some("2_Q3DEF"), "b", "q3def"),
+        m(Some("123456789_Q3DEF"), "bad", "q3def"),
+        m(None, "same", "q3def"),
+        m(None, "same", "q3def"),
+    ];
+    let wx = [
+        m(Some("1_Q3DEF"), "a", "q3def"),
+        m(Some("2_Q3DEF"), "b", "q4ghi"),
+        m(Some("3_Q3DEF"), "c", "q3def"),
+    ];
+    let hf = [m(Some("3_Q3DEF"), "other", "q3def"), m(Some("1_Q3DEF"), "a", "q3def")];
+    write(d.path(), "spool/mail/tech.txt", &tech.concat());
+    write(d.path(), "spool/mail/wx.txt", &wx.concat());
+    write(d.path(), "spool/mail/hf.txt", &hf.concat());
+
+    let mut store = ferrite_store::Store::open_in_memory().unwrap();
+    let imported = ferrite_import::import_jnos(d.path(), &mut store, &Default::default()).unwrap();
+    assert!(imported.passed());
+    let inv = run(d.path());
+    assert!(inv.complete(), "{:?}", inv.gaps);
+    assert_eq!(inv.packet.len(), store.count(ferrite_store::Table::Messages).unwrap() as usize);
+    let mut bids: Vec<&str> = inv.packet.iter().filter_map(|p| p.bid.as_deref()).collect();
+    bids.sort();
+    assert_eq!(bids, ["1_Q3DEF", "2_Q3DEF", "3_Q3DEF"]);
+    let flagged = inv.packet.iter().filter(|p| !p.flags.is_empty()).count();
+    assert_eq!(flagged, inv.packet.len(), "every one is a conflict, a bad BID, or has none");
+}
+
+/// An input that changes while no finding does is called out; a file the
+/// router reads, found in both places, is a gap like any other.
+#[test]
+fn quiet_changes_and_ambiguous_routing_inputs() {
+    let d = tempfile::tempdir().unwrap();
+    station(d.path());
+    write(d.path(), "spool/users.dat", "q5jkl 1797774515 M20 -n Pat\n");
+    let before = run(d.path());
+    write(d.path(), "spool/users.dat", "q5jkl 1797774515 M20 -n Pat\nq4ghi 1797774515 M20\n");
+    let c = outstanding::compare(&before, &run(d.path()));
+    assert!(c.inputs_changed_only, "{c}");
+    assert!(c.to_string().contains("WARNING"), "{c}");
+
+    write(d.path(), "users.dat", "q5jkl 1797774515 M20\n");
+    let gaps = run(d.path()).gaps.join("\n");
+    assert!(gaps.contains("both users.dat and spool/users.dat"), "{gaps}");
+}
+
+/// A job removed after the cutoff leaves nothing to read, but its directory
+/// changed: a gap. (Setting a directory's time back needs Unix.)
+#[cfg(unix)]
+#[test]
+fn a_job_removed_after_the_cutoff_is_a_gap() {
+    use std::time::{Duration, SystemTime};
+    let d = tempfile::tempdir().unwrap();
+    station(d.path());
+    write(
+        d.path(),
+        "spool/mqueue/211.wrk",
+        "example.org\nq5jkl@q1abc.example.org\none@example.org\n",
+    );
+    write(d.path(), "spool/mqueue/211.txt", "To: one@example.org\n\nprobe\n");
+    let old = SystemTime::now() - Duration::from_secs(7200);
+    let mut all =
+        vec![d.path().join("spool"), d.path().join("spool/mail"), d.path().join("spool/mqueue")];
+    for dir in all.clone() {
+        for e in std::fs::read_dir(dir).unwrap() {
+            all.push(e.unwrap().path());
+        }
+    }
+    for p in &all {
+        std::fs::File::open(p).unwrap().set_modified(old).unwrap();
+    }
+    let cutoff = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1);
+    let opts = Options { cutoff: Some(cutoff), route: None };
+    let inv = outstanding::outstanding(d.path(), &opts);
+    assert!(inv.complete(), "{:?}", inv.gaps);
+    std::fs::remove_file(d.path().join("spool/mqueue/211.wrk")).unwrap();
+    std::fs::remove_file(d.path().join("spool/mqueue/211.txt")).unwrap();
+    let inv = outstanding::outstanding(d.path(), &opts);
+    assert!(inv.gaps.iter().any(|g| g.starts_with("spool/mqueue/ was modified")), "{:?}", inv.gaps);
 }

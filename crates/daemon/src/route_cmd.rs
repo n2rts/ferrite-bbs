@@ -103,6 +103,9 @@ pub fn outstanding_jnos(config_path: &Path, a: &OutstandingArgs<'_>) -> anyhow::
         }
         None => None,
     };
+    // Read the snapshot first: the router's areas, users, and White Pages
+    // come from the same bytes the report identifies and checks.
+    let snapshot = outstanding::read(a.dir, a.cutoff);
     let routing = match a.routes {
         Some(path) => {
             let station = station(config_path, a.callsign)?;
@@ -118,7 +121,7 @@ pub fn outstanding_jnos(config_path: &Path, a: &OutstandingArgs<'_>) -> anyhow::
                 config_path.display(),
                 station.callsign
             );
-            let d = ferrite_import::read_directory(a.dir)?;
+            let d = snapshot.directory().clone();
             let dir = Directory {
                 areas: d.areas,
                 users: d.users,
@@ -145,11 +148,8 @@ pub fn outstanding_jnos(config_path: &Path, a: &OutstandingArgs<'_>) -> anyhow::
             Outcome::Failed { reason } => Err(reason),
         }
     };
-    let opts = outstanding::Options {
-        cutoff: a.cutoff,
-        route: routing.as_ref().map(|(_, what)| (&route as outstanding::Route<'_>, what.clone())),
-    };
-    let inv = outstanding::outstanding(a.dir, &opts);
+    let inv = snapshot
+        .report(routing.as_ref().map(|(_, what)| (&route as outstanding::Route<'_>, what.clone())));
     let mut text = String::new();
     inv.render(&mut text, a.show)?;
     print!("{text}");
@@ -172,7 +172,15 @@ pub fn outstanding_jnos(config_path: &Path, a: &OutstandingArgs<'_>) -> anyhow::
         let json = serde_json::to_string_pretty(&inv)? + "\n";
         write_private(s, json.as_bytes())?;
         println!();
-        println!("saved to {} (evidence: keep it access-restricted)", s.display());
+        if cfg!(unix) {
+            println!("saved to {} (owner-only; it's evidence)", s.display());
+        } else {
+            println!(
+                "saved to {} (it takes its directory's permissions: keep it somewhere \
+                 access-restricted)",
+                s.display()
+            );
+        }
     }
     Ok(inv.complete())
 }

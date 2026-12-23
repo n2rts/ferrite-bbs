@@ -11,6 +11,7 @@ source code.
 | JNOS headers `X-BBS-Msg-Type`, `X-BBS-Hold`, `X-Forwarded-To`, `X-JNOS-User-Port` | Observed files | Only `Age` was seen as a hold reason. Other values are kept as `other` with the original text. |
 | BID in `Message-Id: <BID@host.bbs>` | Observed files | 1,126 of 1,127 messages. An internet Message-Id (non-`.bbs` host) carries no BID. |
 | `.inf` files | Observed files | All empty in the snapshot. Non-empty ones are reported, not interpreted. |
+| `.ind`, `.usr` files in `mail/` | The station's JNOS binary in the test network (2026-12-23) | An area's index and a user's read state, beside the `.txt` files; not in the station's snapshot. Not mail: the drain report skips them, and treats any other file or a subdirectory there as a gap. |
 | `areas` | Observed file | `name description` lines, plus `-` separator and `#` comment lines. |
 | `history` | Observed file | `BID epoch-seconds` per line. |
 | `users.dat` | Observed file | Login, last login (epoch seconds), flags, then `-n` name, `-h` home BBS, `-e` email, and a trailing token. Only those named fields are interpreted. The full line is kept verbatim. No read pointers were found in it. |
