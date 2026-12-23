@@ -152,6 +152,22 @@ pub struct Released {
     pub message_id: i64,
     pub was_uid: i64,
     pub uid: i64,
+    /// It was held as a loop: released, it's only filed (forwarding is what
+    /// loops).
+    pub was_loop: bool,
+}
+
+/// The `origin` of messages `import-jnos` brought over. They come without
+/// their deliveries: JNOS's queues aren't carried over.
+pub const IMPORT_ORIGIN: &str = "import:jnos";
+
+/// What routing a stored message needs (see [`Tx::unrouted_import`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unrouted {
+    pub kind: Option<char>,
+    pub to_addr: Option<String>,
+    pub from_addr: Option<String>,
+    pub raw: Vec<u8>,
 }
 
 /// What [`Tx::copy_or_move`] did.
@@ -1103,7 +1119,8 @@ impl Tx<'_> {
     /// hold does, and says what it became. `None` if it isn't there or isn't
     /// held.
     pub fn release(&self, area_id: i64, uid: i64) -> Result<Option<Released>> {
-        let Some((message_id, Some(_))) = self.filing(area_id, uid)? else { return Ok(None) };
+        let Some((message_id, Some(reason))) = self.filing(area_id, uid)? else { return Ok(None) };
+        let was_loop = reason == "loop";
         self.set_hold(area_id, uid, None)?;
         let now: i64 = self.tx.query_row(
             "SELECT uid FROM message_areas
@@ -1112,7 +1129,32 @@ impl Tx<'_> {
             params![area_id, message_id],
             |r| r.get(0),
         )?;
-        Ok(Some(Released { message_id, was_uid: uid, uid: now }))
+        Ok(Some(Released { message_id, was_uid: uid, uid: now, was_loop }))
+    }
+
+    /// An imported message with no deliveries at all, and what routing it
+    /// needs; `None` for any other. A message ferrite stored has its
+    /// deliveries from the start (held ones wait for a release), and once
+    /// an imported one has been routed it has them too, so this is true of
+    /// a message once.
+    pub fn unrouted_import(&self, message_id: i64) -> Result<Option<Unrouted>> {
+        Ok(self
+            .tx
+            .query_row(
+                "SELECT kind, to_addr, from_addr, raw FROM messages m
+                 WHERE id = ?1 AND origin = ?2
+                   AND NOT EXISTS (SELECT 1 FROM forward_queue q WHERE q.message_id = m.id)",
+                params![message_id, IMPORT_ORIGIN],
+                |r| {
+                    Ok(Unrouted {
+                        kind: r.get::<_, Option<String>>(0)?.and_then(|k| k.chars().next()),
+                        to_addr: r.get(1)?,
+                        from_addr: r.get(2)?,
+                        raw: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     /// Releases every held message in an area whose hold reason is `reason`, or
@@ -1127,14 +1169,15 @@ impl Tx<'_> {
         area_id: i64,
         reason: Option<&str>,
     ) -> Result<Vec<Released>> {
-        let held: Vec<(i64, i64)> = {
+        let held: Vec<(i64, i64, String)> = {
             let mut stmt = self.tx.prepare(
-                "SELECT message_id, uid FROM message_areas
+                "SELECT message_id, uid, hold_reason FROM message_areas
                  WHERE area_id = ?1 AND killed_at IS NULL AND hold_reason IS NOT NULL
                    AND (?2 IS NULL OR hold_reason = ?2)
                  ORDER BY uid",
             )?;
-            let rows = stmt.query_map(params![area_id, reason], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let rows = stmt
+                .query_map(params![area_id, reason], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
         self.tx.execute(
@@ -1144,10 +1187,15 @@ impl Tx<'_> {
             params![area_id, reason],
         )?;
         let mut out = Vec::with_capacity(held.len());
-        for (id, uid) in held {
+        for (id, uid, reason) in held {
             self.settle_held(id, false)?;
             let now = self.renumber(area_id, uid)?;
-            out.push(Released { message_id: id, was_uid: uid, uid: now });
+            out.push(Released {
+                message_id: id,
+                was_uid: uid,
+                uid: now,
+                was_loop: reason == "loop",
+            });
         }
         Ok(out)
     }

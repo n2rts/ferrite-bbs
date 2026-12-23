@@ -25,7 +25,7 @@ use ferrite_store::{AreaCount, AreaKind, Hold, NewMessage, Store, StoreError, Ta
 pub use headers::{Headers, parse_date};
 
 /// The `origin` recorded on imported messages.
-pub const ORIGIN: &str = "import:jnos";
+pub const ORIGIN: &str = ferrite_store::IMPORT_ORIGIN;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ImportError {

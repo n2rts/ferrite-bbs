@@ -17,8 +17,8 @@ mod totp;
 
 pub use handle::{DEFAULT_CAPACITY, StoreBusy, StoreGone, StoreHandle, StoreStats};
 pub use mailbox::{
-    AreaPage, AreaSummary, DeliveryRow, ListEntry, Purge, QueueKey, QueueListing, QueuedMessage,
-    Refiled, Released, Requeue, Requeued, StorageReport, Unresolved, User,
+    AreaPage, AreaSummary, DeliveryRow, IMPORT_ORIGIN, ListEntry, Purge, QueueKey, QueueListing,
+    QueuedMessage, Refiled, Released, Requeue, Requeued, StorageReport, Unresolved, Unrouted, User,
 };
 pub use totp::{LOCKOUT_SECONDS, MAX_FAILURES, Totp};
 

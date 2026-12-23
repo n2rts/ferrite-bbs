@@ -143,6 +143,7 @@ mailbox.sysop_unlocked
 mailbox.sysop_wrong_code
 message.held
 message.not_stored
+message.routed_on_release
 message.stored
 netrom.circuit_closed
 netrom.data_after_end

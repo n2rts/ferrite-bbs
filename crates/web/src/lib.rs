@@ -1335,26 +1335,41 @@ async fn held_action(State(web): State<Web>, headers: HeaderMap, body: String) -
         "release" => false,
         _ => return (StatusCode::BAD_REQUEST, "unknown action").into_response(),
     };
-    // What each pick became: (area id, uid, the release, or None if killed).
+    // What each pick became: (area id, uid, the release, or None if killed),
+    // and the imported messages a release routed (as at the BBS).
+    let rules = web.mailbox.post_rules();
     let result = web
         .store(move |s| {
-            s.transaction(|tx| {
-                let mut done = Vec::new();
-                for (a, u) in &picks {
-                    if kill {
-                        if tx.kill(*a, *u)? {
-                            done.push((*a, *u, None));
+            if kill {
+                return s
+                    .transaction(|tx| {
+                        let mut done = Vec::new();
+                        for (a, u) in &picks {
+                            if tx.kill(*a, *u)? {
+                                done.push((*a, *u, None));
+                            }
                         }
-                    } else if let Some(r) = tx.release(*a, *u)? {
+                        Ok(done)
+                    })
+                    .map(|done| (done, Vec::new()));
+            }
+            let mut done = Vec::new();
+            let (_, routed) = ferrite_mailbox::deliver::release_and_route(s, &rules, |tx| {
+                let mut released = Vec::new();
+                for (a, u) in &picks {
+                    if let Some(r) = tx.release(*a, *u)? {
                         done.push((*a, *u, Some(r)));
+                        released.push(r);
                     }
                 }
-                Ok(done)
-            })
+                Ok(released)
+            })?;
+            Ok((done, routed))
         })
         .await;
     match result {
-        Ok(done) => {
+        Ok((done, routed)) => {
+            ferrite_mailbox::deliver::log_routed(&routed);
             // Logged once the transaction has committed: all, or none.
             for (area_id, uid, released) in done {
                 match released {

@@ -1408,19 +1408,24 @@ impl<'a> Session<'a> {
         if words.clone().next().is_some_and(|w| w.eq_ignore_ascii_case("all")) {
             words.next();
             let reason = words.next().map(str::to_ascii_lowercase);
-            let released = self
+            let rules = self.cx.post_rules();
+            let (released, routed) = self
                 .store(move |s| {
-                    s.transaction(|tx| tx.release_all_numbered(area, reason.as_deref()))
+                    crate::deliver::release_and_route(s, &rules, |tx| {
+                        tx.release_all_numbered(area, reason.as_deref())
+                    })
                 })
                 .await?;
             self.log_released(&released);
+            crate::deliver::log_routed(&routed);
             return t.write_text(&format!("{} released.\n", released.len())).await;
         }
         let nums = numbers(rest);
         let n = nums.len();
-        let released = self
+        let rules = self.cx.post_rules();
+        let (released, routed) = self
             .store(move |s| {
-                s.transaction(|tx| {
+                crate::deliver::release_and_route(s, &rules, |tx| {
                     let mut out = Vec::new();
                     for uid in &nums {
                         out.extend(tx.release(area, *uid)?);
@@ -1430,6 +1435,7 @@ impl<'a> Session<'a> {
             })
             .await?;
         self.log_released(&released);
+        crate::deliver::log_routed(&routed);
         t.write_text(&format!("{} of {n} released.\n", released.len())).await
     }
 

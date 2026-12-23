@@ -74,6 +74,90 @@ pub fn directory(store: &Store) -> Result<Directory, StoreError> {
     })
 }
 
+/// What a release routed: each imported message, with the queues it went to.
+pub type Routed = Vec<(i64, Vec<String>)>;
+
+/// Releases held messages with `release` and, in the same transaction,
+/// routes the imported ones among them that have no deliveries yet.
+///
+/// `import-jnos` brings messages over without their deliveries (JNOS's
+/// queues aren't carried over), so a message JNOS held, imported held,
+/// would otherwise release to nothing. Only those are routed: a message
+/// ferrite stored has its deliveries already (held ones, which the release
+/// sends), a loop's release only files it, and once routed a message has
+/// deliveries, so another held copy's release (in this call or a later
+/// one) routes nothing more. A delivery to a station already in the
+/// message's R: lines is left out: it has been there. Returns the releases,
+/// and each routed message with the queues it went to. Every release path
+/// (one message, all, the web) comes through here.
+pub fn release_and_route<F>(
+    store: &mut Store,
+    rules: &PostRules,
+    release: F,
+) -> Result<(Vec<ferrite_store::Released>, Routed), StoreError>
+where
+    F: FnOnce(&Tx<'_>) -> Result<Vec<ferrite_store::Released>, StoreError>,
+{
+    let router = Router::new((*rules.routes).clone(), rules.station.clone(), directory(store)?);
+    store.transaction(|tx| {
+        let released = release(tx)?;
+        let mut routed = Vec::new();
+        for r in released.iter().filter(|r| !r.was_loop) {
+            let Some(m) = tx.unrouted_import(r.message_id)? else { continue };
+            let (Some(to), Some(kind)) = (m.to_addr.as_deref(), m.kind) else { continue };
+            let routed_to = router.route(&Input {
+                to,
+                from: m.from_addr.as_deref(),
+                kind: MessageType::from_letter(kind),
+                received_from: None,
+            });
+            let Outcome::Delivered { deliveries, .. } = routed_to.outcome else { continue };
+            let been = rline_calls(&m.raw);
+            let mut queues = Vec::new();
+            for d in deliveries {
+                if been.iter().any(|c| c.eq_ignore_ascii_case(&d.queue)) {
+                    continue;
+                }
+                tx.queue_delivery(r.message_id, &d.queue, d.to.as_deref(), false)?;
+                queues.push(d.queue);
+            }
+            routed.push((r.message_id, queues));
+        }
+        Ok((released, routed))
+    })
+}
+
+/// Logs what [`release_and_route`] routed, once its transaction has
+/// committed.
+pub fn log_routed(routed: &[(i64, Vec<String>)]) {
+    for (message_id, queued) in routed {
+        tracing::info!(
+            event = "message.routed_on_release", message_id, queued = %LogList(queued),
+            "message: routed on release (imported without its deliveries)"
+        );
+    }
+}
+
+/// The stations a message's R: lines say it has passed through, by base
+/// call: `R:261223/0608Z @:Q2XYZ.#NYC.NY.USA.NOAM ...` gives `Q2XYZ`.
+fn rline_calls(raw: &[u8]) -> Vec<String> {
+    let body = ferrite_core::message::body_of(raw);
+    let text = String::from_utf8_lossy(body);
+    let mut calls = Vec::new();
+    for line in text.lines().map(str::trim_start).take_while(|l| l.starts_with("R:")) {
+        for word in line.split_whitespace() {
+            let Some(at) = word.strip_prefix("@:").or_else(|| word.strip_prefix('@')) else {
+                continue;
+            };
+            let call = at.split(['.', '-']).next().unwrap_or("");
+            if !call.is_empty() {
+                calls.push(call.to_ascii_uppercase());
+            }
+        }
+    }
+    calls
+}
+
 /// Routes and stores `p`. Runs on the store thread.
 /// What a post is routed by: the rules and the station as they stood when
 /// it was submitted (A32.1). A front end takes these before it queues its
