@@ -175,6 +175,7 @@ struct CallOne {
 
 impl CallOne {
     async fn run(self) {
+        use tracing::Instrument;
         let call = self.partner.call.to_uppercase();
         let slot = self.slots.take(|| self.settings.get().max_sessions).await;
         // It may have called in while this call waited.
@@ -185,9 +186,19 @@ impl CallOne {
             }
             Some(in_session) => {
                 let limit = self.settings.get().session_limit;
-                let session =
-                    call_partner(&self.fwd, self.node.as_ref(), &self.partner, &self.logins);
-                let result = match tokio::time::timeout(limit, session).await {
+                // The session's span covers the time limit and the summary
+                // too, so they're logged with its session number.
+                let session_span = ferrite_fwd::session_span(&call, "call");
+                let session = call_partner_in_session(
+                    &self.fwd,
+                    self.node.as_ref(),
+                    &self.partner,
+                    &self.logins,
+                );
+                let result = match tokio::time::timeout(limit, session)
+                    .instrument(session_span.clone())
+                    .await
+                {
                     Ok(r) => r,
                     Err(_) => Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
@@ -195,16 +206,16 @@ impl CallOne {
                     )),
                 };
                 drop(in_session);
-                Some(result)
+                Some((result, session_span))
             }
         };
         drop(slot);
         lock(&self.calling).remove(&call);
-        let Some(result) = result else { return };
-        match &result {
+        let Some((result, session_span)) = result else { return };
+        session_span.in_scope(|| match &result {
             Ok(s) => tracing::info!(partner = %call, summary = ?s, "forwarding session done"),
             Err(e) => tracing::warn!(partner = %call, error = %e, "forwarding call failed"),
-        }
+        });
         self.registry.update_partner(&call, |info| {
             info.last_session = Some(jiff::Timestamp::now());
             info.last_result = Some(match &result {
@@ -311,6 +322,9 @@ pub fn connect_summary(p: &Partner) -> String {
 /// One forwarding session with `p`: its `connect` lines are tried in order,
 /// and the first that connects carries the session. Once one has connected,
 /// no other is tried, whatever happens in the session.
+/// One call in its own session span (the scheduler makes its own, to cover
+/// the time limit and summary).
+#[cfg(test)]
 async fn call_partner(
     fwd: &Forwarder,
     node: Option<&crate::node::NodeHandle>,

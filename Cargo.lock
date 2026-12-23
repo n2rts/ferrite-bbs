@@ -936,8 +936,10 @@ dependencies = [
  "ferrite-tls",
  "hickory-resolver",
  "jiff",
+ "serde_json",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

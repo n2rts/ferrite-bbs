@@ -39,7 +39,9 @@ use ferrite_mailbox::Terminal;
 use ferrite_store::QueuedMessage;
 
 use crate::lzhuf;
-use crate::proto::{Forwarder, Proposal, Receipt, Summary, closed, read};
+use crate::proto::{
+    Forwarder, Proposal, Receipt, Summary, Unconfirmed, closed, not_recorded, read,
+};
 
 /// Proposals per batch, as FBB allows.
 const BATCH: usize = 5;
@@ -313,15 +315,13 @@ impl Forwarder {
         summary: &mut Summary,
     ) -> io::Result<()> {
         // Transmitted, but not yet confirmed: the partner's next normal turn
-        // says it got them. An abort or a dropped connection leaves them
-        // queued, to be offered again (its BID check stops a duplicate), and
-        // the log says so for each.
-        let mut unconfirmed: Vec<(i64, String)> = Vec::new();
-        let result = self.fbb_turns(t, partner, caller, summary, &mut unconfirmed).await;
+        // says it got them. An abort, a dropped connection, or the session's
+        // time limit leaves them queued, to be offered again (its BID check
+        // stops a duplicate), and the log says so for each.
+        let mut unconfirmed = Unconfirmed::new(partner);
+        let result = self.fbb_turns(t, partner, caller, summary, &mut unconfirmed.sent).await;
         if let Err(e) = &result {
-            for (_, bid) in &unconfirmed {
-                tracing::warn!(%partner, %bid, error = %e, "forwarding: unconfirmed; it stays queued");
-            }
+            unconfirmed.failed(e);
         }
         result
     }
@@ -358,7 +358,7 @@ impl Forwarder {
                         unconfirmed.len()
                     )));
                 }
-                self.confirm(partner, std::mem::take(unconfirmed), summary).await?;
+                self.confirm(partner, unconfirmed, summary).await?;
                 match heard {
                     Heard::Proposals => their_ff = false,
                     Heard::Nothing => their_ff = true,
@@ -369,11 +369,12 @@ impl Forwarder {
         }
     }
 
-    /// Marks messages the partner has confirmed as sent.
+    /// Marks messages the partner has confirmed as sent, emptying `sent`.
+    /// They're logged as confirmed only once that's committed.
     async fn confirm(
         &self,
         partner: &str,
-        sent: Vec<(i64, String)>,
+        sent: &mut Vec<(i64, String)>,
         summary: &mut Summary,
     ) -> io::Result<()> {
         if sent.is_empty() {
@@ -381,7 +382,8 @@ impl Forwarder {
         }
         let (p, n) = (partner.to_string(), sent.len());
         let ids: Vec<i64> = sent.iter().map(|(id, _)| *id).collect();
-        self.store
+        let recorded = self
+            .store
             .call(move |s| {
                 s.transaction(|tx| {
                     for id in &ids {
@@ -391,9 +393,16 @@ impl Forwarder {
                 })
             })
             .await
-            .map_err(io::Error::other)?
-            .map_err(io::Error::other)?;
+            .map_err(io::Error::other)
+            .and_then(|r| r.map_err(io::Error::other));
         // B1 acknowledges a turn's messages by carrying on normally.
+        let sent = std::mem::take(sent);
+        if let Err(e) = recorded {
+            for (id, bid) in &sent {
+                not_recorded(partner, bid, *id, &e);
+            }
+            return Err(e);
+        }
         for (id, bid) in &sent {
             tracing::info!(%partner, %bid, message_id = id, "forwarding: confirmed");
         }

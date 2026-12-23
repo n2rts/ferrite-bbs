@@ -390,3 +390,32 @@ async fn the_log_names_each_offer_and_answer() {
     has(&["forwarding: confirmed", "partner=Q5JKL", &bid]);
     has(&["forwarding: offered to us", "partner=Q4GHI", &bid, "accepted"]);
 }
+
+/// The partner has the message, but marking it sent fails: the log
+/// mustn't call it confirmed, and it stays queued.
+#[tokio::test]
+async fn an_unrecorded_send_isnt_logged_as_confirmed() {
+    let logs = support::capture_logs();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.db");
+    let a = station_with("Q8DEF", "Q2XYZ", Store::open(&path).unwrap());
+    let bid = post(&a, "tech@ww", MessageType::Bulletin, "test", "example\r\n").await;
+    ferrite_store::rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER no_update BEFORE UPDATE ON forward_queue \
+             WHEN NEW.state = 'sent' BEGIN SELECT RAISE(FAIL, 'injected'); END;",
+        )
+        .unwrap();
+    let mut t =
+        support::Script::new(format!("{}\r>\r>\rOK\r>\r", ferrite_fwd::sid::ours()).as_bytes());
+    let err = a.call(&mut t, "Q2XYZ").await.unwrap_err();
+    let q = a.store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap();
+    assert_eq!(q.len(), 1);
+    assert!(err.to_string().contains("injected"));
+    assert!(
+        !logs.has(&["forwarding: confirmed", &bid]),
+        "confirmed logged even though queue state failed to commit"
+    );
+    assert!(logs.has(&["not recorded as sent", &bid]), "{}", logs.text());
+}

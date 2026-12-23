@@ -434,16 +434,17 @@ each forwarding partner's session logs, per message:
 | `forwarding: answered` | The partner's answer: accepted, duplicate (it has it), rejected, or deferred |
 | `forwarding: transmitted` | The message went out |
 | `forwarding: confirmed` | The partner has it: the queue records it as sent |
-| `forwarding: unconfirmed` | The session ended first: the message stays queued, to be offered again |
+| `forwarding: unconfirmed` | The session ended first (an error, an abort, or its time limit): the message stays queued, to be offered again |
+| `forwarding: delivered, but not recorded as sent` | The partner has it, but the database didn't take the change: it stays queued, and the partner declines it as a duplicate next time |
 
 So `journalctl -u ferrite-bbs | grep 1V4_Q1ABC` follows one message from
 submission to the partner's confirmation. Internet mail logs `smtp: sent`,
 `not sent` (with the next retry), or `rejected`, per recipient, by the
 stored line's `message_id`.
 
-**Sessions.** Each forwarding session's lines carry a `forward{session=N
-partner=... direction=call|answer}` prefix, so one session's lines can be
-told from another's. A call out logs which `connect` line it used, its local
+**Sessions.** Each forwarding session's lines, its summary at the end
+included, carry a `forward{session=N partner=... direction=call|answer}`
+prefix, so one session's lines can be told from another's. A call out logs which `connect` line it used, its local
 and remote addresses, and whether that was an alternate.
 
 **Failed logins.** Every service logs a failed login at warn, with the
@@ -457,6 +458,7 @@ moves, copies, role and password changes, and SSH keys are logged with the
 account that made them, from the BBS, the web, IMAP, and POP3. `ferrite-bbs
 user ...` and `forward requeue` change the database directly; they ask the
 running daemon to log what they changed and who ran them, and say so if the
-daemon isn't running.
+daemon isn't running. With `--db` naming some other file (a copy, or a
+rehearsal), nothing is logged: it isn't the daemon's database.
 
 Passwords, message bodies, and subjects are never logged.

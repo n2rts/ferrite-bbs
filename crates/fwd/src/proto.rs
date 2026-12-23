@@ -286,21 +286,38 @@ impl Forwarder {
             let answer = |a: &str| {
                 tracing::info!(%partner, %bid, reply = %reply.trim(), answer = a, "forwarding: answered");
             };
-            let state = if reply_up.starts_with("OK") {
+            if reply_up.starts_with("OK") {
                 answer("accepted");
                 self.send_message(t, &m, partner).await?;
                 tracing::info!(%partner, %bid, bytes = m.raw.len(), "forwarding: transmitted");
                 // The prompt after /EX is the partner saying it has it; one
-                // that never comes leaves the message queued.
+                // that never comes (or a session cut off by its time limit
+                // while waiting) leaves the message queued.
+                let mut unconfirmed = Unconfirmed::new(partner);
+                unconfirmed.sent.push((m.message_id, bid.clone()));
                 if let Err(e) = wait_prompt(t).await {
-                    tracing::warn!(%partner, %bid, error = %e, "forwarding: unconfirmed; it stays queued");
+                    unconfirmed.failed(&e);
+                    return Err(e);
+                }
+                unconfirmed.sent.clear();
+                // Confirmed only once that's committed.
+                let (id, p) = (m.message_id, partner.to_string());
+                let recorded = self
+                    .store
+                    .call(move |s| s.transaction(|tx| tx.set_offer_state(id, &p, "sent")))
+                    .await
+                    .map_err(io::Error::other)
+                    .and_then(|r| r.map_err(io::Error::other));
+                if let Err(e) = recorded {
+                    not_recorded(partner, &bid, m.message_id, &e);
                     return Err(e);
                 }
                 tracing::info!(%partner, %bid, message_id = m.message_id, "forwarding: confirmed");
                 sent += 1;
                 summary.sent += 1;
-                "sent"
-            } else if reply_up.starts_with("NO") || reply_up.starts_with("REJ") {
+                continue;
+            }
+            let state = if reply_up.starts_with("NO") || reply_up.starts_with("REJ") {
                 // They have it or don't want it: either way, done with it.
                 answer(if reply_up.starts_with("REJ") { "rejected" } else { "duplicate" });
                 wait_prompt(t).await?;
@@ -615,6 +632,48 @@ fn login_refused(line: &str) -> bool {
 
 pub(crate) fn closed() -> io::Error {
     io::Error::new(io::ErrorKind::UnexpectedEof, "forwarding partner disconnected")
+}
+
+/// Messages transmitted that the partner hasn't confirmed yet, as
+/// (message id, BID). Whatever is still here when it's dropped is logged as
+/// unconfirmed, it stays queued: after an error, or when the session is
+/// cancelled outright (its time limit), which no error path sees.
+pub(crate) struct Unconfirmed<'a> {
+    partner: &'a str,
+    pub(crate) sent: Vec<(i64, String)>,
+    why: Option<String>,
+}
+
+impl<'a> Unconfirmed<'a> {
+    pub(crate) fn new(partner: &'a str) -> Self {
+        Unconfirmed { partner, sent: Vec::new(), why: None }
+    }
+
+    /// The session failed: the reason the drop logs.
+    pub(crate) fn failed(&mut self, e: &io::Error) {
+        self.why = Some(e.to_string());
+    }
+}
+
+impl Drop for Unconfirmed<'_> {
+    fn drop(&mut self) {
+        let why = self.why.as_deref().unwrap_or("the session was cut off");
+        for (id, bid) in &self.sent {
+            tracing::warn!(
+                partner = %self.partner, %bid, message_id = id, error = why,
+                "forwarding: unconfirmed; it stays queued"
+            );
+        }
+    }
+}
+
+/// The partner confirmed a message, but marking it sent didn't commit: it
+/// stays queued and is offered again (the partner's BID check declines it).
+pub(crate) fn not_recorded(partner: &str, bid: &str, message_id: i64, e: &io::Error) {
+    tracing::error!(
+        %partner, %bid, message_id, error = %e,
+        "forwarding: delivered, but not recorded as sent; it stays queued"
+    );
 }
 
 /// The body: everything after the header block.

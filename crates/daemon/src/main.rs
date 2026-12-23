@@ -738,9 +738,7 @@ fn requeue(
     queue: &str,
     which: ferrite_store::Requeue<'_>,
 ) -> anyhow::Result<ExitCode> {
-    // The station's own database is the daemon's: its log gets the change.
-    // Another (--db) is someone's scratch copy.
-    let audited = db.is_none();
+    let audited = is_station_db(config_path, db.as_deref());
     let db = match db {
         Some(d) => d,
         None => ferrite_config::load(config_path)?.config.paths.database(),
@@ -791,6 +789,18 @@ fn requeue(
     Ok(ExitCode::SUCCESS)
 }
 
+/// Whether `--db` (if given) is the station's own database, the daemon's:
+/// then its log gets the change. Another file is someone's scratch copy.
+fn is_station_db(config_path: &std::path::Path, db: Option<&std::path::Path>) -> bool {
+    let Some(db) = db else { return true };
+    let Ok(loaded) = ferrite_config::load(config_path) else { return false };
+    let station = loaded.config.paths.database();
+    match (std::fs::canonicalize(db), std::fs::canonicalize(&station)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// Puts a change a command made to the database directly in the running
 /// daemon's log (the journal under systemd), which otherwise never sees it:
 /// what changed, and the local account that ran the command. Says so if
@@ -814,7 +824,7 @@ fn user(
     db: Option<PathBuf>,
     command: UserCommand,
 ) -> anyhow::Result<ExitCode> {
-    let audited = db.is_none();
+    let audited = is_station_db(config_path, db.as_deref());
     let db = match db {
         Some(d) => d,
         None => {

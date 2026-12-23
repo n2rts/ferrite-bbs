@@ -395,3 +395,25 @@ async fn an_abort_leaves_it_unconfirmed_in_the_log() {
     assert!(has(&["forwarding: unconfirmed", &bid]), "{}", logs.text());
     assert!(!has(&["forwarding: confirmed", &bid]), "{}", logs.text());
 }
+
+/// The session cut off by its time limit after a message went: no error
+/// path runs, but the log still says it's unconfirmed, and it stays queued.
+#[tokio::test]
+async fn a_session_cut_off_leaves_it_unconfirmed_in_the_log() {
+    use tokio::io::AsyncWriteExt;
+    let logs = support::capture_logs();
+    let a = station("Q9DEF", "Q2XYZ");
+    let bid = post(&a, "tech@ww", MessageType::Bulletin, "test", b"example\r\n").await;
+    let (client, mut peer) = tokio::io::duplex(65536);
+    let mut t = support::Pipe::new(client);
+    peer.write_all(format!("{}\r>\rFS +\r", ferrite_mailbox::SID_B1).as_bytes()).await.unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), a.call(&mut t, "Q2XYZ"))
+            .await
+            .is_err()
+    );
+    let q = a.store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap();
+    assert_eq!(q.len(), 1);
+    assert!(logs.has(&["forwarding: transmitted", &bid]));
+    assert!(logs.has(&["forwarding: unconfirmed", &bid]), "no unconfirmed event after timeout");
+}
