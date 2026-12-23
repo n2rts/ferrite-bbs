@@ -203,6 +203,7 @@ pub async fn run_until(
         node::start(
             &config.netrom,
             &config.axip,
+            Some(config.paths.data_dir.join(node::ROUTES_FILE)),
             mailbox.clone(),
             forwarder.clone(),
             registry.clone(),

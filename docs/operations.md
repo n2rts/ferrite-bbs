@@ -80,6 +80,11 @@ commands wait for a one-time code; and a partner that sends its SID
 forwards. Each session takes a place under `[limits]` (`netrom` and `ax25`)
 and shows in `status`.
 
+The node's table of NET/ROM routes is saved every 20 minutes and at
+shutdown, in `netrom-routes.txt` in the data directory, and read back at the
+next start, aged by the NODES broadcasts it missed while it was down, so a
+long outage doesn't bring back routes that have gone.
+
 Then install them:
 
 ```sh

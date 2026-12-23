@@ -44,9 +44,9 @@ every mailbox command).
 | `at ... "mbox kick"` | Retired | `[forward] interval_minutes` |
 | `at ... "wp kick"`, `"wp update"` | Retired | `[wp] update_hours` |
 | `at ... "expire"` | Partial | Daily, `[expire] bulletin_days` for every area alike; JNOS can set ages per area |
-| `at ... "netrom save"`, `netrom load` | Missing | The node table isn't kept across a restart; it's relearned from NODES broadcasts |
+| `at ... "netrom save"`, `netrom load` | Implemented | Saved every 20 minutes and at shutdown (`netrom-routes.txt` in the data directory), restored at start aged by the broadcasts missed while down |
 | `at ... "tcp clean"`, shell housekeeping | Retired | Nothing to clean |
-| `motd` | Missing | No welcome message setting |
+| `motd` | Implemented | `[mailbox] motd`, after the greeting |
 
 ## 2. Mailbox commands
 
@@ -159,5 +159,5 @@ every mailbox command).
 |---|---|---|
 | Console commands | Retired | `ferrite-bbs` subcommands, the admin socket, the web's sysop pages |
 | `mbox kick`, `forward kick` | Implemented | `ferrite-bbs forward kick` |
-| `netrom` table and route commands | Partial | `NODES` at the BBS, `status`; no `netrom save` |
+| `netrom` table and route commands | Partial | `N`, `NR` at the BBS, `status`; the table is saved across restarts |
 | Logs | Implemented | `docs/logging.md` |

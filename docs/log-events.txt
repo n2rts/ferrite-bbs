@@ -153,6 +153,9 @@ netrom.no_ports
 netrom.nodes_broadcast_sent
 netrom.nodes_poll
 netrom.nodes_received
+netrom.routes_not_saved
+netrom.routes_restored
+netrom.routes_unreadable
 netrom.session_ended
 nntp.logged_in
 nntp.posted

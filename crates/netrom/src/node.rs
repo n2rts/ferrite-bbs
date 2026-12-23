@@ -238,6 +238,39 @@ impl Node {
         self.table.retain(|_, d| !d.routes.is_empty());
     }
 
+    /// The table as it would be saved across a restart: each destination,
+    /// its alias, and each of its routes.
+    pub fn saved_routes(&self) -> Vec<(Address, String, Route)> {
+        self.table
+            .iter()
+            .flat_map(|(dest, d)| {
+                d.routes.iter().map(|r| (dest.clone(), d.alias.clone(), r.clone()))
+            })
+            .collect()
+    }
+
+    /// Puts routes saved before a restart back, each `missed` broadcasts
+    /// older: the scheduled broadcasts the node was down for, each of which
+    /// would have aged it once. A route whose count runs out is gone, as it
+    /// would have been had the node stayed up and heard nothing, so a long
+    /// outage can't bring back a route that's no longer there. A route the
+    /// node already has (learned since) is kept as it is.
+    pub fn restore(&mut self, saved: &[(Address, String, Route)], missed: u8) {
+        for (dest, alias, r) in saved {
+            let obsolescence = r.obsolescence.saturating_sub(missed);
+            if obsolescence == 0 || *dest == self.call || r.neighbor == self.call {
+                continue;
+            }
+            let known = self
+                .table
+                .get(dest)
+                .is_some_and(|d| d.routes.iter().any(|k| k.neighbor == r.neighbor));
+            if !known {
+                self.update(dest.clone(), alias, r.neighbor.clone(), r.quality, obsolescence);
+            }
+        }
+    }
+
     /// Our NODES broadcast(s): every destination's best route, at most 11
     /// entries per frame.
     pub fn nodes_broadcast(&self) -> Vec<Vec<u8>> {
@@ -913,6 +946,32 @@ mod tests {
         all.extend(rest);
         assert_eq!(all, b"0123456789abcdef");
         assert_eq!(x.backlog(c), 0);
+    }
+
+    /// Routes saved before a restart come back aged by the broadcasts the
+    /// node missed: one whose count runs out doesn't come back at all, and
+    /// one learned since is kept as it is.
+    #[test]
+    fn restored_routes_age_by_the_downtime() {
+        let a = |s: &str| Address::parse(s).unwrap();
+        let mut n = Node::new(a("Q1ABC-7"), "QABC", Params::default());
+        let route =
+            |via: &str, quality, obsolescence| Route { neighbor: a(via), quality, obsolescence };
+        let saved = vec![
+            (a("Q3DEF-7"), "QDEF".to_string(), route("Q2XYZ-7", 200, 6)),
+            (a("Q4GHI-7"), "QGHI".to_string(), route("Q2XYZ-7", 180, 2)),
+            (a("Q5JKL-7"), "QJKL".to_string(), route("Q2XYZ-7", 190, 6)),
+        ];
+        // Q5JKL heard of since the start: newer than what was saved.
+        n.update(a("Q5JKL-7"), "QJKL", a("Q2XYZ-7"), 150, 6);
+        n.restore(&saved, 2);
+        let t = n.table();
+        assert_eq!(t[&a("Q3DEF-7")].routes[0].obsolescence, 4, "aged by two broadcasts");
+        assert!(!t.contains_key(&a("Q4GHI-7")), "ran out while down");
+        assert_eq!(t[&a("Q5JKL-7")].routes[0].quality, 150, "what was learned since stands");
+        let mut long = Node::new(a("Q1ABC-7"), "QABC", Params::default());
+        long.restore(&saved, 6);
+        assert!(long.table().is_empty(), "a long outage brings nothing back");
     }
 
     #[test]

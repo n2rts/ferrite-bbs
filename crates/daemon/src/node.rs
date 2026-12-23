@@ -27,7 +27,7 @@ use ferrite_axip::{Received, Transport};
 use ferrite_config::{Axip, AxipKind, NetRom};
 use ferrite_fwd::Forwarder;
 use ferrite_mailbox::{Context, Ended, Identity, Terminal};
-use ferrite_netrom::{Node, Nodes, Out, Params as NodeParams};
+use ferrite_netrom::{Node, Nodes, Out, Params as NodeParams, Route};
 use tokio::sync::{mpsc, oneshot, watch};
 
 /// An AX.25 link, by its two ends: (ours, theirs). Ours is the node's call
@@ -276,6 +276,11 @@ struct Driver {
     queued: Arc<AtomicUsize>,
     /// The links are set busy (RNR) because `queued` passed [`BUSY_HIGH`].
     busy: bool,
+    /// Where the node table is kept across restarts ([`ROUTES_FILE`]).
+    routes_file: Option<std::path::PathBuf>,
+    /// Between scheduled NODES broadcasts: what a restart's downtime is
+    /// counted in, to age the routes it restores.
+    every: Duration,
 }
 
 /// A backstop, not routine flow control (NET/ROM chokes per circuit): when
@@ -283,6 +288,54 @@ struct Driver {
 /// [`BUSY_LOW`]. RNR stops every circuit on a link at once.
 const BUSY_HIGH: usize = 256 * 1024;
 const BUSY_LOW: usize = 64 * 1024;
+
+/// The node table across restarts, in the data directory: `saved <unix
+/// seconds>`, then a route a line, `dest alias neighbor quality
+/// obsolescence` (alias `-` when there's none).
+pub const ROUTES_FILE: &str = "netrom-routes.txt";
+
+/// How often the table is saved (JNOS's `at ... "netrom save"` ran every 20
+/// minutes); it's saved at shutdown too.
+const SAVE_EVERY: Duration = Duration::from_secs(20 * 60);
+
+/// A saved route: its destination, the destination's alias, and the route.
+type SavedRoute = (Address, String, Route);
+
+/// The routes file's text.
+fn routes_text(routes: &[SavedRoute], saved_at: i64) -> String {
+    let mut out = format!(
+        "# ferrite-bbs NET/ROM routes, read at the next start (aged by the time it was down)\n\
+         saved {saved_at}\n"
+    );
+    for (dest, alias, r) in routes {
+        let alias = if alias.is_empty() { "-" } else { alias };
+        out.push_str(&format!("{dest} {alias} {} {} {}\n", r.neighbor, r.quality, r.obsolescence));
+    }
+    out
+}
+
+/// A routes file read back: when it was saved, and its routes. `None` if
+/// it isn't one.
+fn parse_routes(text: &str) -> Option<(i64, Vec<SavedRoute>)> {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'));
+    let saved_at = lines.next()?.strip_prefix("saved ")?.trim().parse().ok()?;
+    let mut routes = Vec::new();
+    for line in lines {
+        let w: Vec<&str> = line.split_whitespace().collect();
+        let [dest, alias, neighbor, quality, obsolescence] = w[..] else { return None };
+        let alias = if alias == "-" { String::new() } else { alias.to_string() };
+        routes.push((
+            Address::parse(dest)?,
+            alias,
+            Route {
+                neighbor: Address::parse(neighbor)?,
+                quality: quality.parse().ok()?,
+                obsolescence: obsolescence.parse().ok()?,
+            },
+        ));
+    }
+    Some((saved_at, routes))
+}
 
 /// How long a terminal that has gone is given for its last writes and its
 /// own close, already queued, to be handled before the driver closes for it.
@@ -292,6 +345,7 @@ const ABANDON_GRACE: Duration = Duration::from_secs(5);
 pub async fn start(
     nr: &NetRom,
     ports: &[Axip],
+    routes_file: Option<std::path::PathBuf>,
     mailbox: Arc<Context>,
     fwd: Arc<Forwarder>,
     registry: Arc<crate::registry::Registry>,
@@ -346,7 +400,10 @@ pub async fn start(
         poll_answered: None,
         queued: Arc::new(AtomicUsize::new(0)),
         busy: false,
+        routes_file,
+        every: Duration::from_secs(nr.broadcast_minutes.max(1) * 60),
     };
+    driver.restore_routes(jiff::Timestamp::now().as_second());
     // Each port's neighbor, peer, and the local address its socket is on.
     let mut wanted: Vec<(&Axip, Address, Shared, SocketAddr)> = Vec::new();
     for p in ports {
@@ -541,6 +598,8 @@ impl Driver {
         mut stop: watch::Receiver<bool>,
     ) {
         let mut broadcast = tokio::time::interval(every);
+        let mut save =
+            tokio::time::interval_at(tokio::time::Instant::now() + SAVE_EVERY, SAVE_EVERY);
         loop {
             self.close_abandoned().await;
             self.close_drained().await;
@@ -573,8 +632,12 @@ impl Driver {
                     self.on_node(outs).await;
                 }
                 _ = broadcast.tick() => self.broadcast().await,
+                _ = save.tick() => self.save_routes(jiff::Timestamp::now().as_second()),
                 Some(()) = broadcasts.recv() => self.requested_broadcast().await,
-                () = stopped(&mut stop) => return,
+                () = stopped(&mut stop) => {
+                    self.save_routes(jiff::Timestamp::now().as_second());
+                    return;
+                }
             }
         }
     }
@@ -611,6 +674,52 @@ impl Driver {
             })
             .collect();
         self.registry.set_links(links);
+    }
+
+    /// Saves the node table ([`ROUTES_FILE`]), all of it or none: written
+    /// beside, then renamed over the last.
+    fn save_routes(&self, now: i64) {
+        let Some(path) = &self.routes_file else { return };
+        let tmp = path.with_extension("txt.tmp");
+        let text = routes_text(&self.node.saved_routes(), now);
+        if let Err(e) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path)) {
+            tracing::warn!(
+                event = "netrom.routes_not_saved", path = %path.display(), error = %e,
+                "netrom: routes not saved",
+            );
+        }
+    }
+
+    /// Puts the last run's table back, aged by the broadcasts missed while
+    /// it was down (see [`Node::restore`]). None on a first start.
+    fn restore_routes(&mut self, now: i64) {
+        let Some(path) = self.routes_file.clone() else { return };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            Err(e) => {
+                tracing::warn!(
+                    event = "netrom.routes_unreadable", path = %path.display(), error = %e,
+                    "netrom: saved routes can't be read; starting without them",
+                );
+                return;
+            }
+        };
+        let Some((saved_at, routes)) = parse_routes(&text) else {
+            tracing::warn!(
+                event = "netrom.routes_unreadable", path = %path.display(),
+                error = "not a routes file", "netrom: saved routes can't be read; starting without them",
+            );
+            return;
+        };
+        let down = u64::try_from(now - saved_at).unwrap_or(0);
+        let missed = u8::try_from(down / self.every.as_secs().max(1)).unwrap_or(u8::MAX);
+        self.node.restore(&routes, missed);
+        tracing::info!(
+            event = "netrom.routes_restored", path = %path.display(), entries = routes.len(),
+            missed, known = self.node.table().len(), "netrom: routes restored from the last run",
+        );
+        self.publish();
     }
 
     /// Shows the current table to mailbox users (`NODES`).
@@ -1223,6 +1332,8 @@ mod tests {
             poll_answered: None,
             queued: Arc::new(AtomicUsize::new(0)),
             busy: false,
+            routes_file: None,
+            every: Duration::from_secs(30 * 60),
         };
         (d, cmd_rx)
     }
@@ -1354,6 +1465,48 @@ mod tests {
             }
         }
         assert_eq!(sent, [2, 3], "the waiting frame, then the Connect Ack");
+    }
+
+    /// The node table is saved and read back across a restart, aged by how
+    /// long the node was down; a file that isn't one is ignored.
+    #[tokio::test]
+    async fn the_node_table_survives_a_restart_aged() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(ROUTES_FILE);
+        let (mut d, _cmds) = driver();
+        d.routes_file = Some(file.clone());
+        let (neighbor, far) =
+            (Address::parse("Q2XYZ-7").unwrap(), Address::parse("Q3DEF-7").unwrap());
+        d.node.add_neighbor(&neighbor, "QXYZ");
+        let entry = ferrite_netrom::NodesEntry {
+            dest: far.clone(),
+            alias: "QDEF".into(),
+            neighbor: Address::parse("Q4GHI-7").unwrap(),
+            quality: 255,
+        };
+        d.node.receive_nodes(&neighbor, &Nodes { alias: "QXYZ".into(), entries: vec![entry] });
+        let before = d.node.table()[&far].routes[0].obsolescence;
+        d.save_routes(1_000_000);
+        assert_eq!(parse_routes(&std::fs::read_to_string(&file).unwrap()).unwrap().1.len(), 2);
+
+        // Back after two broadcast intervals: two older.
+        let (mut again, _c) = driver();
+        again.routes_file = Some(file.clone());
+        let two = 2 * again.every.as_secs() as i64;
+        again.restore_routes(1_000_000 + two);
+        assert_eq!(again.node.table()[&far].routes[0].obsolescence, before - 2);
+        assert!(again.node.table().contains_key(&neighbor));
+        // Back after far longer: nothing.
+        let (mut late, _c) = driver();
+        late.routes_file = Some(file.clone());
+        late.restore_routes(1_000_000 + 100 * two);
+        assert!(late.node.table().is_empty());
+
+        std::fs::write(&file, "not a routes file\n").unwrap();
+        let (mut bad, _c) = driver();
+        bad.routes_file = Some(file);
+        bad.restore_routes(1_000_000);
+        assert!(bad.node.table().is_empty());
     }
 
     /// F73: a circuit whose terminal went away is closed by the driver, once,

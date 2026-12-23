@@ -168,6 +168,7 @@ of value gets a row here first.
 | `workers` | number | How many background workers |
 | `sessions` | number | How many sessions |
 | `known` | number | How many nodes are known |
+| `missed` | number | Scheduled NODES broadcasts missed while the node was down |
 | `recent` | boolean | Whether an answer was sent recently |
 | `packets` | number | How many packets |
 | `updates` | number | How many White Pages updates |
