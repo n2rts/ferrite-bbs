@@ -141,6 +141,7 @@ mailbox.roles_changed_in_session
 mailbox.sysop_locked
 mailbox.sysop_unlocked
 mailbox.sysop_wrong_code
+mailbox.unkilled
 message.held
 message.not_stored
 message.routed_on_release

@@ -1039,6 +1039,24 @@ impl Tx<'_> {
         Ok(true)
     }
 
+    /// Undoes a kill: the filing is live again, under the area's next
+    /// number (as a release gives one), so a reader that saw it go (an IMAP
+    /// client's EXPUNGE) sees a new message rather than an old number
+    /// coming back. Returns the new number, or `None` if it wasn't killed.
+    /// For a filing that wasn't held: a held one's kill settled its
+    /// deliveries, which this doesn't restore.
+    pub fn unkill(&self, area_id: i64, uid: i64) -> Result<Option<i64>> {
+        let revived = self.tx.execute(
+            "UPDATE message_areas SET killed_at = NULL
+             WHERE area_id = ?1 AND uid = ?2 AND killed_at IS NOT NULL AND hold_reason IS NULL",
+            params![area_id, uid],
+        )?;
+        if revived == 0 {
+            return Ok(None);
+        }
+        Ok(Some(self.renumber(area_id, uid)?))
+    }
+
     /// Gives a released filing the area's next number, so it's new to every
     /// reader that couldn't see it: IMAP sessions learn of it as a new UID (a
     /// lower one would break their ordering), and one that could sees the old

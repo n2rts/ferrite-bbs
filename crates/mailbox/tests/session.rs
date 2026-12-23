@@ -618,7 +618,8 @@ async fn rm_stops_at_q_and_km_spares_the_rest() {
 
 /// F33: SR without a number replies to the message last read only in the
 /// area it was read in. After KM or A moves elsewhere, it asks; after RM it
-/// replies to what RM showed.
+/// replies to what RM showed (RM reads the unread in the current area, as
+/// JNOS's does, so the personal mailbox is chosen first).
 #[tokio::test]
 async fn reply_needs_a_number_after_changing_area() {
     let (cx, _) = context(vec![]);
@@ -634,7 +635,9 @@ async fn reply_needs_a_number_after_changing_area() {
             "{change}: {out}"
         );
     }
-    let out = with_bulletins(&cx, &["PAGE 0", "A tech", "R 1", "RM", "SR", "/ABORT", "B"]).await;
+    let out =
+        with_bulletins(&cx, &["PAGE 0", "A tech", "R 1", "A q3def", "RM", "SR", "/ABORT", "B"])
+            .await;
     assert!(out.contains("Re: Private subject") && !out.contains("Re: one"), "{out}");
     // In the same area it still works.
     let out = with_bulletins(&cx, &["PAGE 0", "A tech", "R 1", "SR", "/ABORT", "B"]).await;
@@ -947,4 +950,48 @@ async fn jnos_meanings_where_they_differ() {
     let name =
         store.call(|s| s.user_by_login("Q3DEF")).await.unwrap().unwrap().and_then(|u| u.name);
     assert_eq!(name.as_deref(), Some("Robin"));
+}
+
+/// JNOS's reading habits: a bare number reads that message, and Enter the
+/// next once one has been read here (not before: a bare CR is common over
+/// the air). VM reads the unread with every header.
+#[tokio::test]
+async fn a_number_reads_and_enter_reads_the_next() {
+    let (cx, _) = context(vec![]);
+    let out = with_bulletins(&cx, &["PAGE 0", "A tech", "", "1", "", "", "B"]).await;
+    let first = out.find("Message #1").expect("1 read");
+    assert!(out[first..].contains("Message #2"), "Enter read the next: {out}");
+    assert!(out.contains("No more messages here."), "{out}");
+    assert_eq!(out.matches("Message #1").count(), 1, "Enter before any read reads nothing: {out}");
+    let (cx, _) = context(vec![]);
+    let out = with_bulletins(&cx, &["PAGE 0", "A tech", "VM", "B"]).await;
+    assert!(out.contains("Message #1") && out.contains("Message #2"), "{out}");
+    assert!(out.contains("Message-ID:") || out.contains("Message-Id:"), "with headers: {out}");
+}
+
+/// KA kills everything in your own mailbox (only there); KU brings back what
+/// this session killed, under a new number. SC sends copies to the Cc list;
+/// SF sends a copy of a message on.
+#[tokio::test]
+async fn kill_all_unkill_copies_and_forward() {
+    let (cx, _) = context(vec![]);
+    let (_, out) = session(
+        &cx,
+        &["q1abc", "sysop-pw", "SC q3def", "Hello", "first line", "/EX", "q1abc, q4ghi", "B"],
+    )
+    .await;
+    assert_eq!(out.matches("Message queued").count(), 3, "to q3def, and two copies: {out}");
+    let (_, out) = session(
+        &cx,
+        &[
+            "q3def", "secret-3", "PAGE 0", "A tech", "KA", "A q3def", "R 1", "SF q5jkl", "KA", "L",
+            "KU 1", "LA", "B",
+        ],
+    )
+    .await;
+    assert!(out.contains("KA kills everything in your own mailbox only."), "{out}");
+    assert!(out.matches("Message queued").count() == 1, "SF sent a copy: {out}");
+    assert!(out.contains("Message 1 killed."), "{out}");
+    assert!(out.contains("Message 1 restored as #"), "{out}");
+    assert!(out.rsplit_once("restored").unwrap().1.contains("Hello"), "back in the list: {out}");
 }

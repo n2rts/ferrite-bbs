@@ -383,6 +383,9 @@ struct Session<'a> {
     unlocked: bool,
     /// Wrong codes given to `SYSOP` in this session.
     wrong_codes: u8,
+    /// What this session killed, as (area id, number): `KU` can undo those
+    /// (JNOS's kills only take effect at logoff).
+    killed: Vec<(i64, i64)>,
 }
 
 /// Wrong codes to `SYSOP` before the session ends.
@@ -437,6 +440,7 @@ impl<'a> Session<'a> {
             holds_sysop,
             unlocked: false,
             wrong_codes: 0,
+            killed: Vec::new(),
         }
     }
 
@@ -479,7 +483,11 @@ impl<'a> Session<'a> {
                     sid: line.to_string(),
                 });
             }
+            // As JNOS: Enter reads the next message, once one has been read
+            // in this area (otherwise, as a bare CR often is over the air,
+            // it's nothing).
             if line.is_empty() {
+                self.read_next(t).await?;
                 continue;
             }
             // The account as it is now, before each command (F125).
@@ -610,6 +618,13 @@ impl<'a> Session<'a> {
             return Ok(Flow::Continue);
         }
         let sysop = self.user.is_sysop();
+        // A bare number reads that message, as JNOS does.
+        if rest.is_empty()
+            && let Ok(n) = cmd.parse::<i64>()
+        {
+            self.read_one(t, n, false).await?;
+            return Ok(Flow::Continue);
+        }
         match cmd.as_str() {
             "B" | "BYE" | "QUIT" => {
                 t.write_text(&format!("73! Thank you for using {}.\n", self.cx.own())).await?;
@@ -640,11 +655,15 @@ impl<'a> Session<'a> {
             "LH" if sysop => self.list(t, ListWhat::Held, rest).await?,
             "R" | "READ" => self.read_cmd(t, rest, false).await?,
             "RH" | "V" => self.read_cmd(t, rest, true).await?,
-            "RM" => self.read_mine(t).await?,
-            "S" | "SP" | "SB" | "ST" => self.send(t, &cmd, rest, None).await?,
+            "RM" => self.read_unread(t, false).await?,
+            "VM" => self.read_unread(t, true).await?,
+            "S" | "SP" | "SB" | "ST" | "SC" => self.send(t, &cmd, rest, None).await?,
+            "SF" => self.forward_copy(t, rest).await?,
             "SR" => self.reply(t, rest).await?,
             "K" | "KILL" => self.kill(t, rest).await?,
             "KM" => self.kill_mine(t).await?,
+            "KA" => self.kill_all(t).await?,
+            "KU" => self.unkill(t, rest).await?,
             // As JNOS: N is the node list; a name is registered with NAME.
             "N" | "NODES" => self.nodes(t, rest).await?,
             "NR" | "NROUTE" => self.neighbors(t).await?,
@@ -718,11 +737,13 @@ impl<'a> Session<'a> {
              L  LA  L n [m]  list unread / all / from n (to m)\n\
              LB LT LL n      list bulletins / traffic / the last n\n\
              LS text  L> to  L< from  L@ bbs   list by subject, To, From, @BBS\n\
-             R n...  RH n    read (RH: with full headers)\n\
-             RM              read your unread personal mail\n\
+             R n...  n       read (V n, RH n: with full headers); Enter reads the next\n\
+             RM  VM          read the unread here (VM: with full headers)\n\
              SP call[@bbs]   send personal mail; SB cat@dist a bulletin; ST zip@ntsXX traffic\n\
+             SC call         send, with copies (asks Cc:); SF call [n] send a copy on\n\
              SR [n]          reply to a message\n\
-             K n...  KM      kill messages / kill your read mail\n\
+             K n...  KM  KA  kill messages / your read mail / all of your mailbox\n\
+             KU n            undo a kill made this session\n\
              NAME name  NH bbs  NE email   register your name, home BBS, email\n\
              X               expert mode on/off\n\
              N [node]  NR    the NET/ROM nodes (or the routes to one), the neighbors\n\
@@ -986,21 +1007,66 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    async fn read_mine<T: Terminal>(&mut self, t: &mut T) -> io::Result<()> {
-        let login = self.user.login.clone();
-        self.select_area(&login).await?;
+    /// `RM` (and `VM`, with every header): all the unread messages in this
+    /// area, as JNOS reads them.
+    async fn read_unread<T: Terminal>(&mut self, t: &mut T, full: bool) -> io::Result<()> {
         let unread: Vec<i64> =
             self.current_list().await?.iter().filter(|e| !e.read).map(|e| e.uid).collect();
         if unread.is_empty() {
-            return t.write_text("No new personal mail.\n").await;
+            return t.write_text("No unread messages here.\n").await;
         }
         for n in unread {
-            self.read_one(t, n, false).await?;
+            self.read_one(t, n, full).await?;
             if t.output_stopped() {
                 break;
             }
         }
         Ok(())
+    }
+
+    /// Enter: the message after the one last read here, if there is one.
+    async fn read_next<T: Terminal>(&mut self, t: &mut T) -> io::Result<()> {
+        let here = self.area().await?;
+        let Some(last) = self.last_read.filter(|(a, _)| Some(*a) == here).map(|(_, n)| n) else {
+            return Ok(());
+        };
+        let next = self.current_list().await?.iter().map(|e| e.uid).filter(|u| *u > last).min();
+        match next {
+            Some(n) => self.read_one(t, n, false).await,
+            None => t.write_text("No more messages here.\n").await,
+        }
+    }
+
+    /// `SF call[@bbs] [n]`: a copy of message n (or the one last read) sent
+    /// on to someone, as JNOS's SF does.
+    async fn forward_copy<T: Terminal>(&mut self, t: &mut T, rest: &str) -> io::Result<()> {
+        let mut words = rest.split_whitespace();
+        let Some(to) = words.next() else {
+            return t.write_text("Usage: SF call[@bbs] [n]\n").await;
+        };
+        let here = self.area().await?;
+        let last = self.last_read.filter(|(a, _)| Some(*a) == here).map(|(_, n)| n);
+        let Some(n) = words.next().and_then(|w| w.parse::<i64>().ok()).or(last) else {
+            return t.write_text("Forward which message? (SF call n, or read it first)\n").await;
+        };
+        let Some(area) = here else {
+            return t.write_text(&format!("No message {n}.\n")).await;
+        };
+        let uid = self.user.id;
+        let got = self.read_store(move |s| s.read_message(area, n, uid)).await?;
+        let Some((e, raw)) = got.filter(|(e, _)| e.held.is_none() || self.user.is_sysop()) else {
+            return t.write_text(&format!("No message {n}.\n")).await;
+        };
+        let subject = e.subject.clone().unwrap_or_default();
+        let mut body = format!(
+            "Forwarded by {}. Originally from {}, to {}:\r\n\r\n",
+            self.user.login,
+            e.from_addr.as_deref().unwrap_or("?"),
+            e.to_addr.as_deref().unwrap_or("?")
+        )
+        .into_bytes();
+        body.extend_from_slice(ferrite_core::message::body_of(&raw.raw));
+        self.post_to(t, MessageType::Personal, to, None, None, &subject, &body).await
     }
 
     // ---- sending ----
@@ -1063,10 +1129,48 @@ impl<'a> Session<'a> {
             body.extend_from_slice(b"\r\n");
         }
 
-        let from = args.from.clone().unwrap_or_else(|| self.sender_address());
+        // SC: copies to others, each its own message (and BID).
+        let mut copies = Vec::new();
+        if cmd == "SC" {
+            t.write_text("Cc: ").await?;
+            if let Ok(cc) = read(t, self.cx).await? {
+                copies = cc
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                    .map(String::from)
+                    .collect();
+            }
+        }
+        let (from, bid) = (args.from.clone(), args.bid.clone());
+        self.post_to(t, kind, &args.to, from, bid, &subject, &body).await?;
+        for cc in copies {
+            self.post_to(t, kind, &cc, args.from.clone(), None, &subject, &body).await?;
+        }
+        Ok(())
+    }
+
+    /// Posts one message the user has written, and says what became of it.
+    #[allow(clippy::too_many_arguments)]
+    async fn post_to<T: Terminal>(
+        &mut self,
+        t: &mut T,
+        kind: MessageType,
+        to: &str,
+        from: Option<String>,
+        bid: Option<String>,
+        subject: &str,
+        body: &[u8],
+    ) -> io::Result<()> {
+        let from = from.unwrap_or_else(|| self.sender_address());
         let origin = format!("mailbox:{}", self.user.login);
-        let (routes, station, to, bid) =
-            (self.cx.routes.get(), self.cx.station.clone(), args.to.clone(), args.bid.clone());
+        let (routes, station, to, subject, body) = (
+            self.cx.routes.get(),
+            self.cx.station.clone(),
+            to.to_string(),
+            subject.to_string(),
+            body.to_vec(),
+        );
         let result = self
             .cx
             .store
@@ -1179,6 +1283,9 @@ impl<'a> Session<'a> {
             let killed = self.store(move |s| s.transaction(|tx| tx.kill(area, n))).await?;
             // Each as it's done: a later one failing doesn't hide it.
             if killed {
+                if e.held.is_none() {
+                    self.killed.push((area, n));
+                }
                 tracing::info!(
                     event = "mailbox.killed", user = %self.user.login, area = %self.area, uid = n,
                     message_id = e.message_id, bid = e.bid.as_deref().unwrap_or(""),
@@ -1190,6 +1297,54 @@ impl<'a> Session<'a> {
                 "{}",
                 if killed { format!("Message {n} killed.") } else { format!("No message {n}.") }
             );
+        }
+        t.write_text(&out).await
+    }
+
+    /// `KA`: everything in this area, as JNOS's does: in your own mailbox,
+    /// or anywhere for the sysop.
+    async fn kill_all<T: Terminal>(&mut self, t: &mut T) -> io::Result<()> {
+        let own_box = self.area == self.user.login.to_ascii_lowercase();
+        if !(own_box || self.user.is_sysop()) {
+            return t.write_text("KA kills everything in your own mailbox only.\n").await;
+        }
+        let uids: Vec<i64> = self.current_list().await?.iter().map(|e| e.uid).collect();
+        if uids.is_empty() {
+            return t.write_text("No messages.\n").await;
+        }
+        let list = uids.iter().map(i64::to_string).collect::<Vec<_>>().join(" ");
+        self.kill(t, &list).await
+    }
+
+    /// `KU n`: undoes a kill this session made (JNOS's kills only take
+    /// effect at logoff). The message comes back under a new number.
+    async fn unkill<T: Terminal>(&mut self, t: &mut T, rest: &str) -> io::Result<()> {
+        let Some(area) = self.area().await? else {
+            return t.write_text("Nothing to unkill here.\n").await;
+        };
+        let nums = numbers(rest);
+        if nums.is_empty() {
+            return t.write_text("Unkill which message? (KU n)\n").await;
+        }
+        let mut out = String::new();
+        for n in nums {
+            if !self.killed.contains(&(area, n)) {
+                let _ = writeln!(out, "Message {n} wasn't killed in this session.");
+                continue;
+            }
+            match self.store(move |s| s.transaction(|tx| tx.unkill(area, n))).await? {
+                Some(now) => {
+                    self.killed.retain(|k| *k != (area, n));
+                    tracing::info!(
+                        event = "mailbox.unkilled", user = %self.user.login, area = %self.area,
+                        was_uid = n, uid = now, "mailbox: unkilled",
+                    );
+                    let _ = writeln!(out, "Message {n} restored as #{now}.");
+                }
+                None => {
+                    let _ = writeln!(out, "Message {n} can't be restored.");
+                }
+            }
         }
         t.write_text(&out).await
     }
@@ -1214,6 +1369,7 @@ impl<'a> Session<'a> {
             })
         })
         .await?;
+        self.killed.extend(uids.iter().map(|u| (area, *u)));
         if n > 0 {
             tracing::info!(
                 event = "mailbox.killed_read", user = %self.user.login, area = %self.area,

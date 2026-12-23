@@ -57,13 +57,14 @@ every mailbox command).
 | `B`, `BYE` | Implemented | |
 | `L` (unread), `LM`, `L n [m]`, `LA`, `LB`, `LT`, `LL n` | Implemented | As JNOS: `L` and `LM` list the unread |
 | `LS subject`, `L> to`, `L< from`, `L@ bbs` | Implemented | With or without a space before the text |
-| `R n`, `RM` | Implemented | |
-| `V`, `VH`, `VM` | Partial | `V` and `RH` read with headers; no `VM` |
+| `R n`, a bare number, Enter (the next), `RM` | Implemented | As JNOS: `RM` reads the unread in this area; Enter reads the next once one has been read here |
+| `V`, `VM` | Implemented | `V` (and `RH`) read with every header, `VM` the unread |
+| `VH` (sysop: held, verbose) | Partial | `LH` lists them, `V n` reads one |
 | `S`, `SP`, `SB`, `ST`, `SR` | Implemented | |
-| `SC` (send a copy) | Missing | |
-| `SF user` (forward a copy to a user) | Missing | |
+| `SC` (copies, asks Cc:) | Implemented | Each copy is its own message |
+| `SF user [n]` (send a copy on) | Implemented | |
 | `K n`, `KM` | Implemented | |
-| `KA`, `KU` (unkill) | Missing | |
+| `KA`, `KU` (unkill) | Implemented | `KA` in your own mailbox (anywhere for the sysop); `KU` undoes this session's kills, the message getting a new number |
 | `M`, `ML [n \| call]` | Partial | `M` (and `U`) who's on now; `ML` who has been on and when, without JNOS's connection counts |
 | `MS` (system statistics) | Missing | |
 | `MC`, `MM` | Implemented | Sysop copy and move |
