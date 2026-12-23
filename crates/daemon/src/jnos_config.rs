@@ -19,6 +19,19 @@ pub struct Conversion {
 }
 
 /// Splits a command line into words, keeping "quoted strings" whole.
+/// `s` as a TOML comment can hold it: control characters (a JNOS `escape`
+/// line holds one) as `^X`.
+fn printable(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\u{0}'..='\u{1f}' => format!("^{}", char::from(c as u8 + 64)),
+            '\u{7f}' => "^?".to_string(),
+            c if c.is_control() => format!("\\u{{{:x}}}", c as u32),
+            c => c.to_string(),
+        })
+        .collect()
+}
+
 fn words(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -129,7 +142,7 @@ pub fn convert(autoexec: &str) -> Conversion {
 pub fn convert_with_secrets(autoexec: &str, secrets_file: &str) -> Conversion {
     let mut s = Seen::default();
     let mut notes: Vec<String> = Vec::new();
-    let mut note = |n: usize, msg: &str| notes.push(format!("line {n}: {msg}"));
+    let mut note = |n: usize, msg: &str| notes.push(format!("line {n}: {}", printable(msg)));
 
     for (i, raw) in autoexec.lines().enumerate() {
         let n = i + 1;
@@ -349,7 +362,37 @@ pub fn convert_with_secrets(autoexec: &str, secrets_file: &str) -> Conversion {
             ("domain", "addserver") => note(n, "DNS: ferrite uses the host's resolver settings"),
             ("domain", _) => {}
             ("popmail", _) | ("hostname", _) => {}
-            _ => {}
+            // Nothing to convert, deliberately. Each group says why; anything
+            // else is noted below.
+            // AX.25 tuning ferrite's link sets itself, or doesn't model
+            // (maxframe, paclen, irtt, and retries convert, above).
+            ("ax25", "version" | "blimit" | "hsize" | "pthresh" | "t2" | "t3" | "t4")
+            | ("ax25", "timertype" | "window" | "filter") => {}
+            // The host's IP stack, interfaces, and routing (operations.md,
+            // section 4).
+            ("ifconfig", _) | ("ip", _) | ("route", _) | ("rip", _) | ("mode", _) => {}
+            // Console settings, and commands JNOS runs once at start.
+            ("eol" | "escape" | "history" | "hop" | "host" | "ping" | "shell" | "strace", _) => {}
+            // Services ferrite doesn't offer, already noted by their `start`
+            // line (ftp), or its own web interface (http).
+            ("ftype" | "ftptdisc" | "http" | "lzw", _) => {}
+            // `attended off`: OP answers that the sysop isn't at the keyboard.
+            ("attended", _) => {}
+            // BID history is kept for good here; JNOS forgets BIDs after oldbid's days.
+            ("oldbid", _) => {}
+            ("third-party", _) => note(
+                n,
+                "third-party isn't converted: check what it allows in JNOS (SMTP relaying is [smtp] relay)",
+            ),
+            // Anything not handled above is said so: a line skipped without
+            // a word is how a feature goes missing (F-parity).
+            _ => note(
+                n,
+                &format!(
+                    "`{}` isn't converted; check whether the station depends on it",
+                    w.iter().take(2).cloned().collect::<Vec<_>>().join(" ")
+                ),
+            ),
         }
     }
 
@@ -663,6 +706,21 @@ at now+0001 "MBOX KICK+"
                 conv.notes
             );
         }
+    }
+
+    /// Every line is converted, set aside on purpose, or noted: none is
+    /// skipped without a word (that's how a feature goes missing). A note
+    /// quoting a control character still makes a config that loads.
+    #[test]
+    fn nothing_is_skipped_silently() {
+        let conv = convert(&format!("{AUTOEXEC}frobnicate on\nescape \u{1b}\nwidget mode fast\n"));
+        for needle in ["`frobnicate on` isn't converted", "`widget mode` isn't converted"] {
+            assert!(conv.notes.iter().any(|n| n.contains(needle)), "{needle}: {:?}", conv.notes);
+        }
+        assert!(!conv.notes.iter().any(|n| n.contains("escape")), "escape is set aside on purpose");
+        let bad = convert("frobnicate \u{1b}x\n");
+        assert!(bad.notes.iter().any(|n| n.contains("frobnicate ^[x")), "{:?}", bad.notes);
+        assert!(!bad.config.chars().any(|c| c.is_control() && c != '\n'));
     }
 
     #[test]
