@@ -53,7 +53,7 @@ every mailbox command).
 | JNOS | Status | Notes |
 |---|---|---|
 | `?`, `H`, `HELP` | Implemented | |
-| `A`, `AF`, `A name` | Partial | `A` and `A name`; no `AF` |
+| `A`, `AF`, `AN`, `A name` | Implemented | `A` and `AF` both show descriptions; `AN` the areas with unread mail |
 | `B`, `BYE` | Implemented | |
 | `L` (unread), `LM`, `L n [m]`, `LA`, `LB`, `LT`, `LL n` | Implemented | As JNOS: `L` and `LM` list the unread |
 | `LS subject`, `L> to`, `L< from`, `L@ bbs` | Implemented | With or without a space before the text |
@@ -64,9 +64,10 @@ every mailbox command).
 | `SF user` (forward a copy to a user) | Missing | |
 | `K n`, `KM` | Implemented | |
 | `KA`, `KU` (unkill) | Missing | |
-| `M`, `ML`, `MS` | Partial | `U` shows who's on now; no list of past users |
+| `M`, `ML [n \| call]` | Partial | `M` (and `U`) who's on now; `ML` who has been on and when, without JNOS's connection counts |
+| `MS` (system statistics) | Missing | |
 | `MC`, `MM` | Implemented | Sysop copy and move |
-| `N` (nodes), `NODES` | Partial | `NODES` lists them; `N` is name registration here (MBL style), which a JNOS user may not expect |
+| `N`, `NODES`, `N node`, `NR` | Implemented | As JNOS: `N` lists nodes; a name is registered with `NAME` (and shown with `NAME` alone), not `N` |
 | `NRR` | Missing | NET/ROM route record |
 | `C` (connect onward) | Missing | Out over AX.25 or NET/ROM from the BBS |
 | `T`, `TELNET host` | Partial | Named telnet gateways (`[[mailbox.gateway]]`), on every connection; no free `T host` |
@@ -76,14 +77,14 @@ every mailbox command).
 | `PING` | Missing | |
 | `IP` (IP routes) | Retired | The host's routing |
 | `I`, `INFO` | Implemented | |
-| `OP`, `OPERATOR` | Missing | `OP` sets the page length here (as `PAGE` does), and `OPERATOR` isn't recognized; nothing reaches the sysop |
-| `Q` (callbook query) | Missing | `Q` is quit here |
+| `OP`, `OPERATOR` | Partial | As JNOS when no one is attending: the sysop isn't at the keyboard, leave a message. No keyboard chat |
+| `Q` (callbook query) | Partial | Says there's no callbook (it no longer logs off) |
 | `CONV [channel]` | Implemented | |
 | `D`, `DU`, `U`, `W`, `Z` (files) | Missing | Download, upload, list, delete files |
 | `E`, `ESCAPE` | Missing | A gateway session ends when the far end closes (or after 30 idle minutes) |
 | `X` | Implemented | Expert prompt |
 | `XA`, `XN`, `XP`, `XR`, `XG` | Missing | |
-| `XM n` | Partial | `PAGE n` sets lines per page; `XM` isn't recognized |
+| `XM n` | Implemented | Also `PAGE n` |
 
 ## 3. AX.25, NET/ROM, the node
 

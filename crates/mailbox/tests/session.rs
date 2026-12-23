@@ -921,3 +921,30 @@ async fn list_commands_select_as_jnos_does() {
     assert_eq!(lists(&[], "L@ NTSNY").await, ["QTC 1 Albany"]);
     assert!(lists(&[], "LS").await.is_empty());
 }
+
+/// Where JNOS and MBL differ, JNOS's meaning: N lists nodes and NAME
+/// registers a name; OP is the operator (not at the keyboard), XM the page
+/// length, Q the callbook (none), M and ML who's on and who has been.
+#[tokio::test]
+async fn jnos_meanings_where_they_differ() {
+    let (cx, store) = context(vec![]);
+    let (ended, out) = session(
+        &cx,
+        &["q3def", "secret-3", "N", "NAME Robin", "NAME", "OP", "XM 0", "Q", "M", "ML", "B"],
+    )
+    .await;
+    assert_eq!(ended, Ended::Bye, "Q doesn't log off: {out}");
+    assert!(out.contains("No NET/ROM nodes known."), "N is the node list: {out}");
+    assert!(out.contains("Name: Robin"), "NAME registers, NAME alone shows: {out}");
+    assert!(out.contains("The sysop isn't at the keyboard. Leave a message: SP Q1ABC"), "{out}");
+    assert!(out.contains("There's no callbook here."), "{out}");
+    assert!(out.contains("Online: "), "{out}");
+    assert!(
+        out.lines()
+            .any(|l| l.trim_start_matches("q3def> ").starts_with("Q3DEF ") && l.contains("UTC")),
+        "ML: {out}"
+    );
+    let name =
+        store.call(|s| s.user_by_login("Q3DEF")).await.unwrap().unwrap().and_then(|u| u.name);
+    assert_eq!(name.as_deref(), Some("Robin"));
+}

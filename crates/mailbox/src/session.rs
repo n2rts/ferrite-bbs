@@ -569,7 +569,7 @@ impl<'a> Session<'a> {
             .await?;
         }
         if self.user.name.is_none() || self.user.home_bbs.is_none() {
-            t.write_text("Please register: N <your name>, then NH <your home BBS>.\n").await?;
+            t.write_text("Please register: NAME <your name>, then NH <your home BBS>.\n").await?;
         }
         Ok(())
     }
@@ -611,12 +611,13 @@ impl<'a> Session<'a> {
         }
         let sysop = self.user.is_sysop();
         match cmd.as_str() {
-            "B" | "BYE" | "Q" | "QUIT" => {
+            "B" | "BYE" | "QUIT" => {
                 t.write_text(&format!("73! Thank you for using {}.\n", self.cx.own())).await?;
                 return Ok(Flow::End(Ended::Bye));
             }
             "?" | "H" | "HELP" => self.help(t).await?,
-            "A" | "AREA" => self.area_cmd(t, rest).await?,
+            "A" | "AREA" | "AF" => self.area_cmd(t, rest, false).await?,
+            "AN" => self.area_cmd(t, rest, true).await?,
             // As JNOS lists: L (and LM) the unread, L n [m] from n (to m),
             // LA everything.
             "L" | "LIST" | "LM" => {
@@ -644,7 +645,10 @@ impl<'a> Session<'a> {
             "SR" => self.reply(t, rest).await?,
             "K" | "KILL" => self.kill(t, rest).await?,
             "KM" => self.kill_mine(t).await?,
-            "N" => self.register(t, Some(rest), None, None).await?,
+            // As JNOS: N is the node list; a name is registered with NAME.
+            "N" | "NODES" => self.nodes(t, rest).await?,
+            "NR" | "NROUTE" => self.neighbors(t).await?,
+            "NAME" => self.register(t, Some(rest).filter(|r| !r.is_empty()), None, None).await?,
             "NH" => self.register(t, None, Some(rest), None).await?,
             "NE" => self.register(t, None, None, Some(rest)).await?,
             "X" => {
@@ -662,7 +666,6 @@ impl<'a> Session<'a> {
                 });
                 t.write_text(&format!("{text}\n")).await?;
             }
-            "NODES" => self.nodes(t, rest).await?,
             "CONV" | "CHAT" if self.cx.chat.is_some() => {
                 let hub = self.cx.chat.clone().expect("checked");
                 // Chat arrives on its own; a more-prompt would hold it up.
@@ -673,10 +676,20 @@ impl<'a> Session<'a> {
                     return Ok(Flow::End(ended));
                 }
             }
-            "U" => {
+            "M" | "U" => {
                 let online: Vec<String> = lock(&self.cx.online).values().cloned().collect();
                 t.write_text(&format!("Online: {}\n", online.join(", "))).await?;
             }
+            "ML" => self.past_users(t, rest).await?,
+            // JNOS's keyboard chat with the operator; there's no console here.
+            "OP" | "OPERATOR" => {
+                let own = self.cx.station.callsign.base().to_string();
+                t.write_text(&format!(
+                    "The sysop isn't at the keyboard. Leave a message: SP {own}\n"
+                ))
+                .await?;
+            }
+            "Q" | "QUERY" => t.write_text("There's no callbook here.\n").await?,
             // Sysop commands.
             "MM" | "MC" if sysop => self.move_copy(t, rest, cmd == "MC").await?,
             "HOLD" if sysop => self.hold(t, rest).await?,
@@ -693,7 +706,7 @@ impl<'a> Session<'a> {
             }
             "TOTP" if sysop && self.via == Via::Ssh => self.totp(t, rest).await?,
             // OP is FBB's name for it.
-            "PAGE" | "OP" => self.page(t, rest).await?,
+            "PAGE" | "XM" => self.page(t, rest).await?,
             _ => t.write_text(&format!("Unknown command {cmd}. Type ? for help.\n")).await?,
         }
         Ok(Flow::Continue)
@@ -710,11 +723,13 @@ impl<'a> Session<'a> {
              SP call[@bbs]   send personal mail; SB cat@dist a bulletin; ST zip@ntsXX traffic\n\
              SR [n]          reply to a message\n\
              K n...  KM      kill messages / kill your read mail\n\
-             N name  NH bbs  NE email   register your name, home BBS, email\n\
+             NAME name  NH bbs  NE email   register your name, home BBS, email\n\
              X               expert mode on/off\n\
-             NODES [node]    the NET/ROM node table, or the routes to one node\n\
-             I  U  B         info, who's online, bye\n\
-             PAGE [n|AUTO]   lines per page (0 for no paging)\n\
+             N [node]  NR    the NET/ROM nodes (or the routes to one), the neighbors\n\
+             I  M  ML [n]    info, who's on now, who has been on\n\
+             AN              areas with unread mail\n\
+             XM [n|AUTO]     lines per page (0 for no paging); also PAGE\n\
+             B               bye\n\
              PASSWD          change your password\n",
         );
         if self.cx.chat.is_some() {
@@ -801,13 +816,23 @@ impl<'a> Session<'a> {
         Ok(id.is_some())
     }
 
-    async fn area_cmd<T: Terminal>(&mut self, t: &mut T, rest: &str) -> io::Result<()> {
+    /// `A` (and `AF`) lists the areas, `AN` only those with unread mail, and
+    /// `A name` changes to one.
+    async fn area_cmd<T: Terminal>(
+        &mut self,
+        t: &mut T,
+        rest: &str,
+        new_only: bool,
+    ) -> io::Result<()> {
         let uid = self.user.id;
         let areas = self.read_store(move |s| s.areas(uid)).await?;
         if rest.is_empty() {
             let mut out = String::from("Area         Msgs   New  Description\n");
             for a in areas.iter().filter(|a| self.can_read_area(&a.name, a.kind)) {
                 if !a.listed && a.messages == 0 && !self.user.is_sysop() {
+                    continue;
+                }
+                if new_only && a.unread == 0 {
                     continue;
                 }
                 let _ = writeln!(
@@ -1280,6 +1305,55 @@ impl<'a> Session<'a> {
     }
 
     // ---- NET/ROM ----
+
+    /// `NR`: the NET/ROM neighbors, with how many destinations each is
+    /// the way to and its best quality.
+    async fn neighbors<T: Terminal>(&self, t: &mut T) -> io::Result<()> {
+        let table = lock(&self.cx.nodes).clone();
+        let mut by: std::collections::BTreeMap<String, (usize, u8)> = Default::default();
+        for n in &table {
+            for (neighbor, quality, _) in &n.routes {
+                let e = by.entry(neighbor.clone()).or_default();
+                e.0 += 1;
+                e.1 = e.1.max(*quality);
+            }
+        }
+        if by.is_empty() {
+            return t.write_text("No NET/ROM neighbors known.\n").await;
+        }
+        let mut out = String::from("Neighbor    Destinations  Best quality\n");
+        for (neighbor, (count, quality)) in by {
+            let _ = writeln!(out, "{neighbor:<11} {count:>12}  {quality:>12}");
+        }
+        t.write_text(&out).await
+    }
+
+    /// `ML [n | call]`: who has logged in, most recent first (the last 20,
+    /// or n), or when one call last did.
+    async fn past_users<T: Terminal>(&self, t: &mut T, rest: &str) -> io::Result<()> {
+        let mut users = self.read_store(|s| s.users()).await?;
+        users.retain(|u| u.last_login_at.is_some());
+        users.sort_by_key(|u| std::cmp::Reverse(u.last_login_at));
+        let arg = rest.split_whitespace().next().unwrap_or_default();
+        if !arg.is_empty() && arg.parse::<usize>().is_err() {
+            let u = users.iter().find(|u| u.login.eq_ignore_ascii_case(arg));
+            return t
+                .write_text(&match u {
+                    Some(u) => format!("{} last on {}\n", u.login, fmt_date(u.last_login_at)),
+                    None => format!("{} hasn't logged in here.\n", arg.to_ascii_uppercase()),
+                })
+                .await;
+        }
+        let n = arg.parse().unwrap_or(20);
+        let mut out = String::new();
+        for u in users.iter().take(n) {
+            let _ = writeln!(out, "{:<10} {}", u.login, fmt_date(u.last_login_at));
+        }
+        if out.is_empty() {
+            out.push_str("Nobody has logged in yet.\n");
+        }
+        t.write_text(&out).await
+    }
 
     async fn nodes<T: Terminal>(&self, t: &mut T, rest: &str) -> io::Result<()> {
         let mut table = lock(&self.cx.nodes).clone();
