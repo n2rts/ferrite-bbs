@@ -35,7 +35,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 type LinkKey = (Address, Address);
 
 /// What a terminal is on: a NET/ROM circuit, or an AX.25 link directly.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Chan {
     Circuit(u8),
     Link(LinkKey),
@@ -259,6 +259,9 @@ struct Driver {
     /// Links to disconnect once what's been sent on them is acknowledged
     /// (their session's last words).
     closing: HashSet<LinkKey>,
+    /// Terminals seen gone without their close yet, and since when: closed
+    /// for them after [`ABANDON_GRACE`].
+    abandoned: HashMap<Chan, Instant>,
     next_epoch: u64,
     connecting: HashMap<u8, (oneshot::Sender<Result<RadioTerminal, String>>, RadioTerminal)>,
     cmd_tx: mpsc::Sender<Cmd>,
@@ -279,6 +282,10 @@ struct Driver {
 /// [`BUSY_LOW`]. RNR stops every circuit on a link at once.
 const BUSY_HIGH: usize = 256 * 1024;
 const BUSY_LOW: usize = 64 * 1024;
+
+/// How long a terminal that has gone is given for its last writes and its
+/// own close, already queued, to be handled before the driver closes for it.
+const ABANDON_GRACE: Duration = Duration::from_secs(5);
 
 /// Starts the node if `[netrom] call` and at least one `[[axip]]` port are set.
 pub async fn start(
@@ -323,6 +330,7 @@ pub async fn start(
         direct: HashMap::new(),
         netrom_links: HashSet::new(),
         closing: HashSet::new(),
+        abandoned: HashMap::new(),
         next_epoch: 1,
         connecting: HashMap::new(),
         cmd_tx: cmd_tx.clone(),
@@ -538,6 +546,7 @@ impl Driver {
                 .values()
                 .filter_map(Link::next_deadline)
                 .chain(self.node.next_deadline())
+                .chain(self.abandoned.values().map(|since| *since + ABANDON_GRACE))
                 .min()
                 .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
             let deadline = if self.busy {
@@ -774,12 +783,15 @@ impl Driver {
                         event = "ax25.link_down", %neighbor, %local, reason = why,
                         "ax25: link down",
                     );
-                    // Its session, if it has one, reads the end and finishes.
+                    // Everything about this link ends with it: its session,
+                    // if it has one, reads the end and finishes, and the
+                    // next link between the same two starts afresh (whether
+                    // it carries NET/ROM is its own to show).
                     self.direct.remove(key);
                     self.closing.remove(key);
-                    if !self.netrom_links.contains(key) {
-                        self.links.remove(key);
-                    }
+                    self.netrom_links.remove(key);
+                    self.abandoned.remove(&Chan::Link(key.clone()));
+                    self.links.remove(key);
                 }
             }
         }
@@ -819,9 +831,12 @@ impl Driver {
         }
     }
 
-    /// Disconnects the links waiting to, whose data has all been taken.
+    /// Disconnects the links waiting to, whose data has all been taken. One
+    /// that has started carrying NET/ROM meanwhile stays up.
     async fn close_drained(&mut self) {
         let now = Instant::now();
+        let netrom = &self.netrom_links;
+        self.closing.retain(|k| !netrom.contains(k));
         let ready: Vec<LinkKey> = self
             .closing
             .iter()
@@ -929,28 +944,47 @@ impl Driver {
         now.is_some_and(|(_, g)| *g == epoch)
     }
 
-    /// Closes circuits whose terminal has gone without saying so (F73).
+    /// Closes circuits, and direct sessions' links, whose terminal has gone
+    /// without saying so (F73). A terminal that has just ended has its last
+    /// writes and its own close in the command queue still, so it's given
+    /// [`ABANDON_GRACE`] for those first: closing for it at once would cut
+    /// off its last words.
     async fn close_abandoned(&mut self) {
-        let gone: Vec<u8> = self
+        self.close_abandoned_at(Instant::now()).await;
+    }
+
+    async fn close_abandoned_at(&mut self, now: Instant) {
+        let gone: Vec<Chan> = self
             .circuits
             .iter()
             .filter(|(c, (tx, _))| tx.is_closed() && !self.connecting.contains_key(c))
-            .map(|(c, _)| *c)
+            .map(|(c, _)| Chan::Circuit(*c))
+            .chain(
+                self.direct
+                    .iter()
+                    .filter(|(_, (tx, _))| tx.is_closed())
+                    .map(|(k, _)| Chan::Link(k.clone())),
+            )
             .collect();
-        for circuit in gone {
-            self.circuits.remove(&circuit);
-            let outs = self.node.close(circuit, Instant::now());
-            self.on_node(outs).await;
-        }
-        let gone: Vec<LinkKey> = self
-            .direct
-            .iter()
-            .filter(|(_, (tx, _))| tx.is_closed())
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in gone {
-            self.direct.remove(&key);
-            self.end_direct(&key);
+        // Those that have closed properly since are forgotten.
+        self.abandoned.retain(|c, _| gone.contains(c));
+        for chan in gone {
+            let since = *self.abandoned.entry(chan.clone()).or_insert(now);
+            if now.duration_since(since) < ABANDON_GRACE {
+                continue;
+            }
+            self.abandoned.remove(&chan);
+            match chan {
+                Chan::Circuit(circuit) => {
+                    self.circuits.remove(&circuit);
+                    let outs = self.node.close(circuit, now);
+                    self.on_node(outs).await;
+                }
+                Chan::Link(key) => {
+                    self.direct.remove(&key);
+                    self.end_direct(&key);
+                }
+            }
         }
     }
 
@@ -1170,6 +1204,7 @@ mod tests {
             direct: HashMap::new(),
             netrom_links: HashSet::new(),
             closing: HashSet::new(),
+            abandoned: HashMap::new(),
             next_epoch: 1,
             connecting: HashMap::new(),
             cmd_tx,
@@ -1314,7 +1349,8 @@ mod tests {
     }
 
     /// F73: a circuit whose terminal went away is closed by the driver, once,
-    /// even if no close command arrived.
+    /// even if no close command arrived; after a grace, in case it's still
+    /// on its way.
     #[tokio::test]
     async fn a_vanished_terminal_is_closed() {
         let (mut d, _cmds) = driver();
@@ -1322,7 +1358,10 @@ mod tests {
         // Its session is gone, and its Close never arrived.
         t.rx.close();
         std::mem::forget(t);
-        d.close_abandoned().await;
+        let now = Instant::now();
+        d.close_abandoned_at(now).await;
+        assert!(d.circuits.contains_key(&9), "not at once: its close may be queued");
+        d.close_abandoned_at(now + ABANDON_GRACE).await;
         assert!(!d.circuits.contains_key(&9));
     }
 
@@ -1505,5 +1544,105 @@ mod tests {
         assert!(d.netrom_links.contains(&key));
         d.end_direct(&key);
         assert!(d.closing.is_empty(), "a NET/ROM link isn't disconnected for a session");
+    }
+
+    /// The mailbox can finish while the driver is handling another frame,
+    /// and the run loop sweeps for vanished terminals before it takes the
+    /// next command: the session's last write must still reach the link.
+    #[tokio::test]
+    async fn queued_goodbye_survives_the_driver_sweep() {
+        let (bbs, caller) = (Address::parse("Q1ABC").unwrap(), Address::parse("Q3DEF").unwrap());
+        let (mut d, mut cmds, peer) = direct(&caller).await;
+        let mut nr = 0;
+        d.on_frame(0, frame(&bbs, &caller, sabm(), b"")).await;
+        let _ = converse(&mut d, &mut cmds, &peer, (&bbs, &caller), &mut nr).await;
+        d.on_frame(0, frame(&bbs, &caller, Control::I { ns: 0, nr, poll: false }, b"B\r")).await;
+        let key = (bbs, caller);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !d.direct[&key].0.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(cmds.len() >= 2, "final write and close are both pending");
+        d.close_abandoned().await;
+        d.close_drained().await;
+        while let Ok(cmd) = cmds.try_recv() {
+            d.on_cmd(cmd).await;
+            d.close_abandoned().await;
+            d.close_drained().await;
+        }
+        let got = heard(&peer).await;
+        assert!(
+            text(&got).0.contains("73!"),
+            "goodbye lost, DISC={}",
+            got.iter().any(is(Unnumbered::Disc))
+        );
+        assert!(!got.iter().any(is(Unnumbered::Disc)));
+    }
+
+    fn nr_ack(node: &Address, remote: &Address, ns: u8, nr: u8) -> Frame {
+        let packet = ferrite_netrom::Packet {
+            origin: remote.clone(),
+            dest: node.clone(),
+            ttl: 9,
+            index: 1,
+            id: 2,
+            tx: 0,
+            rx: 0,
+            opcode: ferrite_netrom::Opcode::InfoAck,
+            flags: 0,
+            payload: vec![],
+        };
+        let mut f = frame(node, remote, Control::I { ns, nr, poll: false }, &packet.encode());
+        f.pid = Some(PID_NETROM);
+        f
+    }
+
+    /// Whether a link carries NET/ROM ends with the link: a text session on
+    /// the next one is disconnected when it ends.
+    #[tokio::test]
+    async fn a_new_text_link_does_not_inherit_an_old_netrom_session() {
+        let (node, caller) = (Address::parse("Q1ABC-7").unwrap(), Address::parse("Q3DEF").unwrap());
+        let (mut d, mut cmds, peer) = direct(&caller).await;
+        let ends = (&node, &caller);
+        d.on_frame(0, frame(&node, &caller, sabm(), b"")).await;
+        d.on_frame(0, nr_ack(&node, &caller, 0, 0)).await;
+        d.on_frame(0, frame(&node, &caller, Control::U { kind: Unnumbered::Disc, pf: true }, b""))
+            .await;
+        let _ = heard(&peer).await;
+        d.on_frame(0, frame(&node, &caller, sabm(), b"")).await;
+        d.on_frame(0, frame(&node, &caller, Control::I { ns: 0, nr: 0, poll: false }, b"\r")).await;
+        let mut nr = 0;
+        let welcome = converse(&mut d, &mut cmds, &peer, ends, &mut nr).await;
+        assert!(text(&welcome).0.contains("Hello"));
+        d.on_frame(0, frame(&node, &caller, Control::I { ns: 1, nr, poll: false }, b"B\r")).await;
+        let got = converse(&mut d, &mut cmds, &peer, ends, &mut nr).await;
+        assert!(text(&got).0.contains("73!"));
+        assert!(got.iter().any(is(Unnumbered::Disc)), "a previous link kept this text link open");
+    }
+
+    /// NET/ROM that arrives while a direct session's link waits to be
+    /// disconnected makes it a shared link: it stays up.
+    #[tokio::test]
+    async fn netrom_traffic_arrives_before_a_pending_direct_close() {
+        let (node, caller) = (Address::parse("Q1ABC-7").unwrap(), Address::parse("Q3DEF").unwrap());
+        let (mut d, mut cmds, peer) = direct(&caller).await;
+        let mut nr = 0;
+        d.on_frame(0, frame(&node, &caller, sabm(), b"")).await;
+        d.on_frame(0, frame(&node, &caller, Control::I { ns: 0, nr, poll: false }, b"\r")).await;
+        let _ = converse(&mut d, &mut cmds, &peer, (&node, &caller), &mut nr).await;
+        d.on_frame(0, frame(&node, &caller, Control::I { ns: 1, nr, poll: false }, b"B\r")).await;
+        pump(&mut d, &mut cmds).await;
+        let got = heard(&peer).await;
+        assert!(text(&got).0.contains("73!"));
+        nr = (nr + text(&got).1) % 8;
+        // The frame that acknowledges the last text also carries NET/ROM.
+        d.on_frame(0, nr_ack(&node, &caller, 2, nr)).await;
+        assert!(d.netrom_links.contains(&(node, caller)));
+        d.close_drained().await;
+        let after = heard(&peer).await;
+        assert!(!after.iter().any(is(Unnumbered::Disc)), "disconnected a newly shared link");
     }
 }
