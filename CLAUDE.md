@@ -146,7 +146,10 @@ a network namespace with no route out). **Unverified on the air.**
   2,048-byte ring. B2 isn't offered. Daily bulletin expiry.
 - **The native stack:** AX.25 links, AXIP/AXUDP ports, and the NET/ROM node
   in one driver task (`daemon/src/node.rs`). Incoming circuits get the
-  mailbox, then forwarding on a SID. Raw AXIP is tested on Linux in
+  mailbox, then forwarding on a SID, and so do direct AX.25 connections
+  (PID 0xF0): to the station's call at once, to the node's call once the
+  caller sends text (NET/ROM there is the node's). Both kinds take places
+  under `[limits]`. Raw AXIP is tested on Linux in
   `unshare -rn`. `netrom/tests/private_capture.rs` verifies NODES, NODES
   polls (0xFE, answered), route quality, and L4 packets against the live JNOS
   link.

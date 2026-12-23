@@ -24,10 +24,14 @@ aprs_is.packet_log_rotate_failed
 aprs_is.packet_log_rotates
 aprs_is.packet_log_works
 aprs_is.receive_only_login
+ax25.data_after_end
+ax25.incoming_session
 ax25.link_down
 ax25.link_up
-ax25.not_netrom
+ax25.not_netrom retired
 ax25.receiver_busy_changed
+ax25.session_ended
+ax25.unknown_pid
 axip.bad_neighbor
 axip.dropped
 axip.duplicate_peer

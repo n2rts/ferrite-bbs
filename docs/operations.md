@@ -68,6 +68,18 @@ JNOS's `attach axip` and `netrom` lines, ready to use. **Don't run ferrite's
 node while JNOS still runs the same AXIP link:** two stacks on one link fight
 over it. An isolated test server doesn't use them (section 5).
 
+Over radio the BBS answers two ways, as JNOS's does, with the same mailbox
+and the same accounts: a NET/ROM circuit to the node, and a direct AX.25
+connection. A direct connection to the station's call (`[station]
+callsign`) is greeted at once. One to the node's call (`[netrom] call`)
+waits for the caller's first data: NET/ROM goes to the node, text to the
+mailbox. Either way the caller's callsign is the login: its account if it
+has one, a guest if `[mailbox] guest_login` allows, otherwise "Not
+permitted."; sysop
+commands wait for a one-time code; and a partner that sends its SID
+forwards. Each session takes a place under `[limits]` (`netrom` and `ax25`)
+and shows in `status`.
+
 Then install them:
 
 ```sh
@@ -462,7 +474,8 @@ submission to the partner's confirmation. Internet mail logs `smtp: sent`,
 stored line's `message_id`.
 
 **Connections and sessions.** Every connection's lines, in every service
-(and each NET/ROM circuit's session, and each web request), carry a
+(and each NET/ROM circuit's or direct AX.25 session, and each web request),
+carry a
 `conn{conn=N service=... peer=...}` prefix, so one connection's lines can
 be picked out: `grep 'conn{conn=42 '`. Each ends with `daemon: connection
 closed`, its `outcome` (`ok`, or `failed` with the `error`), and

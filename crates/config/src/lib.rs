@@ -85,7 +85,8 @@ pub struct Limits {
     #[serde(default = "default_connections")]
     pub connections: usize,
     /// One service's connections (all its addresses together): telnet,
-    /// SMTP, POP3, IMAP, NNTP, IRC, SSH, finger, the web.
+    /// SMTP, POP3, IMAP, NNTP, IRC, SSH, finger, the web, and the BBS over
+    /// radio (`netrom` circuits, `ax25` direct connections).
     #[serde(default = "default_per_service")]
     pub per_service: usize,
     /// HTTPS handshakes in progress at once, inside the web's connections.

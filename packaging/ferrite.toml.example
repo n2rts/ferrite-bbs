@@ -257,5 +257,5 @@ guest_login = true
 # it's accepted, and `status` counts it. The admin socket isn't counted.
 # Changes take effect at the next restart.
 # connections = 512      # every listener together
-# per_service = 128      # one service (telnet, smtp, imaps, web, ...), all its addresses
+# per_service = 128      # one service (telnet, smtp, imaps, web, netrom, ax25, ...), all its addresses
 # handshakes = 32        # HTTPS handshakes in progress

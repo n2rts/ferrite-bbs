@@ -420,7 +420,7 @@ async fn call_partner_in_session(
 
 /// A connection made to a partner, not yet logged in.
 enum Link {
-    Netrom(crate::node::CircuitTerminal),
+    Netrom(crate::node::RadioTerminal),
     Tcp { raw: bool, stream: TcpStream, addr: String, login: ForwardLogin },
 }
 
