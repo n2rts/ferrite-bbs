@@ -1,0 +1,68 @@
+name: Release
+
+# Pushing a tag vX.Y.Z makes a draft GitHub Release of that version for
+# Linux x86-64, after the same checks as CI. Publish the draft on GitHub
+# once it looks right. See "Releases" in CONTRIBUTING.md.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: The tag is the version in Cargo.toml
+        run: |
+          version=$(cargo metadata --no-deps --locked --format-version 1 \
+            | jq -r '.packages[] | select(.name == "ferrite-daemon") | .version')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "the tag is $GITHUB_REF_NAME, but Cargo.toml says $version"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      # FERRITE_RELEASE: every database migration must be listed as shipped
+      # (crates/store/tests/shipped_migrations.rs).
+      - name: Tests
+        run: cargo test --all-targets --locked
+        env:
+          FERRITE_RELEASE: "1"
+      - run: cargo build --release --locked -p ferrite-daemon
+      - run: bash packaging/smoke-release.sh target/release/ferrite-bbs
+      - name: Third-party notices
+        run: |
+          cargo install cargo-about --version 0.9.3 --locked --features cli
+          cargo about generate --locked --fail packaging/third-party.hbs -o THIRD-PARTY-LICENSES.txt
+      # Everything installing needs: the binary, its notices, the guide, and
+      # packaging/ (install.sh, the systemd unit, the example configs).
+      - name: Package
+        run: |
+          name=ferrite-bbs-$VERSION-linux-x86_64
+          mkdir -p "$name/docs"
+          cp target/release/ferrite-bbs LICENSE NOTICE README.md THIRD-PARTY-LICENSES.txt "$name/"
+          cp docs/operations.md "$name/docs/"
+          cp -r packaging "$name/packaging"
+          {
+            echo "version:  $VERSION"
+            echo "revision: $(git rev-parse HEAD)"
+            echo "binary:   $(target/release/ferrite-bbs --version)"
+            echo "rustc:    $(rustc --version)"
+            echo "sha256:   $(sha256sum target/release/ferrite-bbs | cut -d' ' -f1)"
+          } > "$name/build.txt"
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          echo "NAME=$name" >> "$GITHUB_ENV"
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "$NAME.tar.gz" "$NAME.tar.gz.sha256" \
+            --draft --verify-tag --title "ferrite-bbs $VERSION" --notes-file "$NAME/build.txt"

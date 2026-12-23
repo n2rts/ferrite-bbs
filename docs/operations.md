@@ -26,10 +26,14 @@ on a temporary isolated station, and checks that it starts and becomes
 ready. CI does the same with its own release build, and keeps that binary
 with its checksum.
 
+Or use a release: unpack `ferrite-bbs-X.Y.Z-linux-x86_64.tar.gz` (check it
+against its `.sha256` first) and work from inside it; `build.txt` there says
+how the binary was built.
+
 ## 2. Install
 
 ```sh
-sudo packaging/install.sh            # uses target/release/ferrite-bbs
+sudo packaging/install.sh            # target/release/ferrite-bbs, or a release's binary
 ```
 
 The first run:

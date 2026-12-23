@@ -93,6 +93,28 @@ input, and fail if it's missing. Leave them alone unless you have that data.
   notices (`about.toml`) accept the same list.
 - **US English** in prose, comments, and docs.
 
+## Releases
+
+Every push already gets a tested build: CI's `release` job keeps the Linux
+binary with its notices as an artifact of that run. A versioned release is
+made from a tag:
+
+1. Set the version in the workspace `Cargo.toml` (`[workspace.package]`).
+2. Add the new database migrations to `SHIPPED` in
+   `crates/store/tests/shipped_migrations.rs`. Run
+   `FERRITE_RELEASE=1 cargo test -p ferrite-store --test shipped_migrations`:
+   it prints any that are missing, ready to paste. Once listed, a migration
+   can never change.
+3. Commit, tag the commit `vX.Y.Z` (the same version), and push the tag.
+
+`.github/workflows/release.yml` then checks that the tag matches the
+version, runs the tests with every migration required to be listed, builds
+and smoke-tests the binary, writes the third-party notices, and makes a
+**draft** GitHub Release with
+`ferrite-bbs-X.Y.Z-linux-x86_64.tar.gz` (the binary, `LICENSE`, `NOTICE`,
+the notices, the README, `docs/operations.md`, and `packaging/`) and its
+sha256. Look it over and publish it on GitHub.
+
 ## Licensing of contributions
 
 ferrite-bbs is under the [Apache License 2.0](LICENSE). Anything you submit

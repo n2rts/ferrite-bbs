@@ -66,6 +66,27 @@ fn new_migrations_are_listed_once_shipped() {
     }
 }
 
+/// A release ships every migration it has, so each must be in SHIPPED
+/// first. The release workflow sets `FERRITE_RELEASE`; elsewhere this passes.
+#[test]
+fn a_release_lists_every_migration() {
+    if std::env::var_os("FERRITE_RELEASE").is_none() {
+        return;
+    }
+    let migrations = ferrite_store::schema_migrations();
+    let missing: Vec<String> = migrations
+        .iter()
+        .enumerate()
+        .skip(SHIPPED.len())
+        .map(|(i, sql)| format!("({}, {:#018x}),", i + 1, fingerprint(sql)))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "a release must list every migration it ships; add these to SHIPPED:\n{}",
+        missing.join("\n")
+    );
+}
+
 #[test]
 fn the_fingerprint_ignores_line_endings_only() {
     assert_eq!(fingerprint("a;\r\nb;\r\n"), fingerprint("a;\nb;\n"));

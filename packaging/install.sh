@@ -2,7 +2,7 @@
 # Installs, upgrades, or rolls back ferrite-bbs on a systemd Linux host.
 # Written for Fedora; see docs/operations.md.
 #
-#   cargo build --release --locked
+#   cargo build --release --locked              (or unpack a release tarball)
 #   sudo packaging/install.sh [BINARY]          install or upgrade
 #   sudo packaging/install.sh rollback          go back to the previous binary
 #   sudo packaging/install.sh rollback --database
@@ -269,7 +269,13 @@ restore_unit() {
 }
 
 cmd_install() {
-    local new=${1:-$HERE/../target/release/ferrite-bbs}
+    # Without one named: a source checkout's build, or in a release tarball
+    # the binary beside packaging/.
+    local new=${1:-}
+    if [[ -z $new ]]; then
+        new=$HERE/../target/release/ferrite-bbs
+        [[ -x $new ]] || [[ ! -x $HERE/../ferrite-bbs ]] || new=$HERE/../ferrite-bbs
+    fi
     [[ -f $new && -x $new ]] || die "no binary at $new (build it: cargo build --release --locked)"
     local first=no
     if [[ ! -e $BIN ]]; then first=yes; fi

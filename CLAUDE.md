@@ -48,7 +48,7 @@ Front ends never depend on each other (test-only dependencies are fine).
 Shared account logic, such as passwords and SSH keys, lives in
 `mailbox::auth`.
 
-`packaging/` holds the example config, the systemd unit, `install.sh` (install, upgrade, rollback; no RPM, by decision), `test-install.sh`, which rehearses its failure paths against a scratch root (Linux, no root; CI runs it), and `smoke-release.sh`, which runs a built binary once for real (CI runs it on its locked release build). `--version` and `status` name the git revision (`crates/daemon/build.rs`). `docs/operations.md` is the operator's guide (build, install, configure, network addresses, upgrades, backups), including a test server with `[station] isolated = true` (nothing goes out; queues still fill). The production target is
+`packaging/` holds the example config, the systemd unit, `install.sh` (install, upgrade, rollback; no RPM, by decision), `test-install.sh`, which rehearses its failure paths against a scratch root (Linux, no root; CI runs it), and `smoke-release.sh`, which runs a built binary once for real (CI runs it on its locked release build). A `vX.Y.Z` tag makes a draft GitHub Release (`.github/workflows/release.yml`; the steps are in `CONTRIBUTING.md`, "Releases"). `--version` and `status` name the git revision (`crates/daemon/build.rs`). `docs/operations.md` is the operator's guide (build, install, configure, network addresses, upgrades, backups), including a test server with `[station] isolated = true` (nothing goes out; queues still fill). The production target is
 Fedora x86-64 under systemd, running as an unprivileged user with
 `CAP_NET_BIND_SERVICE` and `CAP_NET_RAW`.
 
