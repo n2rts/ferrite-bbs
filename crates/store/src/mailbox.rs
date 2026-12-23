@@ -1399,7 +1399,8 @@ impl Tx<'_> {
 
     /// Deletes the messages killed everywhere before `cutoff` that nothing
     /// needs (see the rule above `PURGEABLE`), with their filings, read
-    /// exceptions, finished deliveries, and Sent removals (F138). BID
+    /// exceptions, finished deliveries, Sent removals (F138), and import
+    /// release marks (export `import_release` first to keep them). BID
     /// history stays, so their BIDs are still refused as duplicates, and no
     /// area's numbering goes back, so no UID is used twice.
     pub fn purge(&self, cutoff: i64) -> Result<Purge> {
@@ -1438,6 +1439,10 @@ impl Tx<'_> {
             as i64;
         self.tx
             .execute("DELETE FROM sent_hidden WHERE message_id IN (SELECT id FROM purging)", [])?;
+        self.tx.execute(
+            "DELETE FROM import_release WHERE message_id IN (SELECT id FROM purging)",
+            [],
+        )?;
         self.tx.execute("DELETE FROM messages WHERE id IN (SELECT id FROM purging)", [])?;
         self.tx.execute("DELETE FROM purging", [])?;
         Ok(Purge { messages, raw_bytes, filings, deliveries })

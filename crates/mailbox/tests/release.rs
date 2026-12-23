@@ -359,3 +359,22 @@ fn a_failed_release_leaves_the_mark_due() {
     release(&mut s, one(area, uid));
     assert_eq!(queued(&s, id), [("Q2XYZ".to_string(), 1), ("Q4GHI".to_string(), 1)]);
 }
+
+/// A settled import mark must not prevent purging this and unrelated messages.
+#[test]
+fn a_refused_import_does_not_block_purge() {
+    let mut s = Store::open_in_memory().unwrap();
+    let (_, area, uid) = imported_bulletin(&mut s, Some(Hold::Age), "X-BBS-Hold: age\r\n");
+    let (_, other, uid2) = stored(&mut s, "bbs:Q3DEF", ('B', "tech@ww"), "", "tech", Hold::Manual);
+    s.transaction(|tx| {
+        assert!(tx.kill(area, uid)?);
+        assert!(tx.kill(other, uid2)?);
+        Ok(())
+    })
+    .unwrap();
+    let preview = s.purgeable(i64::MAX).unwrap();
+    assert_eq!(preview.messages, 2);
+    let purged = s.transaction(|tx| tx.purge(i64::MAX)).unwrap();
+    assert_eq!(purged, preview);
+    assert!(s.bid_seen("123_Q3DEF").unwrap());
+}
