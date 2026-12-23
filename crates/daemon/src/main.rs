@@ -66,6 +66,43 @@ enum Command {
         #[arg(long)]
         unread: bool,
     },
+    /// What a JNOS directory still owes, for the cutover: each recipient left
+    /// in its SMTP queue, each message its forward.bbs sends a partner that
+    /// isn't marked sent there, and, with routes, what ferrite's routes would
+    /// send that JNOS's wouldn't (candidates, not obligations).
+    ///
+    /// Reads only (but for --save, a new file). Exits 0 when every expected
+    /// input was found and read, 2 when coverage is incomplete (a missing
+    /// queue directory, a file it can't read or doesn't know): an incomplete
+    /// run can't show the drain is done, however little it lists.
+    OutstandingJnos {
+        /// The JNOS directory, or a copy of it.
+        dir: PathBuf,
+        /// When intake closed or JNOS stopped, UTC (2026-12-23T18:00:00Z): an
+        /// input modified after it is a gap.
+        #[arg(long)]
+        cutoff: Option<jiff::Timestamp>,
+        /// The rules for candidates. Defaults to the config's routes_file.
+        #[arg(long)]
+        routes: Option<PathBuf>,
+        /// No candidates: only what JNOS itself owes.
+        #[arg(long, conflicts_with = "routes")]
+        no_routes: bool,
+        /// This station's callsign, if there's no config file yet.
+        #[arg(long)]
+        callsign: Option<String>,
+        /// Save the inventory (JSON) to this new file, for --compare later.
+        #[arg(long)]
+        save: Option<PathBuf>,
+        /// Compare with an inventory an earlier run saved (before the stop,
+        /// say): what was added, and what's gone.
+        #[arg(long)]
+        compare: Option<PathBuf>,
+        /// How many candidates to list for each partner (all are counted,
+        /// and all are saved).
+        #[arg(long, default_value_t = 20)]
+        show: usize,
+    },
     /// Translate JNOS rewrite, alias, and forward.bbs into a routes.toml.
     TranslateJnos {
         /// The JNOS directory.
@@ -283,6 +320,26 @@ fn main() -> ExitCode {
         Command::Status { socket, json } => status(config_path, socket, json),
         Command::Ready { socket, wait } => ready(config_path, socket, wait),
         Command::ImportJnos { dir, db, unread } => import_jnos(dir, db, unread),
+        Command::OutstandingJnos {
+            dir,
+            cutoff,
+            routes,
+            no_routes,
+            callsign,
+            save,
+            compare,
+            show,
+        } => outstanding_jnos(
+            &config_path,
+            &dir,
+            cutoff,
+            routes,
+            no_routes,
+            callsign.as_deref(),
+            save.as_deref(),
+            compare.as_deref(),
+            show,
+        ),
         Command::TranslateJnos { dir, output, callsign } => {
             route_cmd::station(&config_path, callsign.as_deref())
                 .and_then(|st| route_cmd::translate_jnos(&dir, &output, &st))
@@ -626,6 +683,49 @@ fn bytes(n: i64) -> String {
         n if n >= 1 << 10 => format!("{:.1} KiB", n as f64 / 1024.0),
         n => format!("{n} bytes"),
     }
+}
+
+/// `outstanding-jnos`: the routes are --routes, else the config's (when
+/// there's a config), else none.
+#[allow(clippy::too_many_arguments)]
+fn outstanding_jnos(
+    config_path: &std::path::Path,
+    dir: &std::path::Path,
+    cutoff: Option<jiff::Timestamp>,
+    routes: Option<PathBuf>,
+    no_routes: bool,
+    callsign: Option<&str>,
+    save: Option<&std::path::Path>,
+    compare: Option<&std::path::Path>,
+    show: usize,
+) -> anyhow::Result<ExitCode> {
+    let routes = match (routes, no_routes) {
+        (_, true) => None,
+        (Some(r), false) => Some(r),
+        (None, false) => match ferrite_config::load(config_path) {
+            Ok(l) => Some(l.config.paths.routes_file),
+            Err(_) => {
+                println!(
+                    "(no config at {}: no candidates; give --routes for them)",
+                    config_path.display()
+                );
+                None
+            }
+        },
+    };
+    let complete = route_cmd::outstanding_jnos(
+        config_path,
+        &route_cmd::OutstandingArgs {
+            dir,
+            cutoff,
+            routes: routes.as_deref(),
+            callsign,
+            save,
+            compare,
+            show,
+        },
+    )?;
+    Ok(if complete { ExitCode::SUCCESS } else { ExitCode::from(2) })
 }
 
 /// `storage`: visible against retained, and a purge's preview or the purge

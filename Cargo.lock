@@ -836,6 +836,9 @@ dependencies = [
  "ferrite-core",
  "ferrite-store",
  "jiff",
+ "ring",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
 ]

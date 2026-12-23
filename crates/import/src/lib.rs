@@ -14,6 +14,7 @@
 mod files;
 mod headers;
 mod mbox;
+pub mod outstanding;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -532,6 +533,38 @@ pub fn read_routing_files(dir: &Path) -> Result<RoutingFiles, ImportError> {
         forward: text("forward.bbs")?,
         areas,
     })
+}
+
+/// What routing needs to know of a JNOS directory, lower case: its areas,
+/// its users (`users.dat`), and its White Pages.
+#[derive(Debug, Clone, Default)]
+pub struct JnosDirectory {
+    pub areas: HashSet<String>,
+    pub users: HashSet<String>,
+    pub wp_users: std::collections::HashMap<String, String>,
+    pub wp_bbs: std::collections::HashMap<String, String>,
+}
+
+/// Reads [`JnosDirectory`] from `dir`; a missing file contributes nothing.
+pub fn read_directory(dir: &Path) -> Result<JnosDirectory, ImportError> {
+    let mut d = JnosDirectory { areas: read_routing_files(dir)?.areas, ..Default::default() };
+    let text = |name: &str| find(dir, name).map(|p| read_text(&p)).transpose();
+    for line in text("users.dat")?.iter().flat_map(|t| t.lines()) {
+        if let Some(u) = files::parse_user_line(line) {
+            d.users.insert(u.login.to_ascii_lowercase());
+        }
+    }
+    for line in text("wp/wpages")?.iter().flat_map(|t| t.lines()) {
+        if let Some((call, bbs, _)) = files::parse_wp_user(line) {
+            d.wp_users.insert(call.to_ascii_lowercase(), bbs.to_ascii_lowercase());
+        }
+    }
+    for line in text("wp/wpagebbs")?.iter().flat_map(|t| t.lines()) {
+        if let Some((call, hierarchy, _)) = files::parse_wp_bbs(line) {
+            d.wp_bbs.insert(call.to_ascii_lowercase(), hierarchy.to_ascii_lowercase());
+        }
+    }
+    Ok(d)
 }
 
 /// A file in the JNOS directory: at the top level, or under `spool/`.

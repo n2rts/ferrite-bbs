@@ -34,8 +34,8 @@ Cargo workspace; crates live in `crates/`:
 | `axip` | `ferrite-axip` | AXIP (raw IP protocol 93) and AXUDP transports, plus the `axip-bridge` binary. Ports on one local address share a socket; the node hands each frame to its sender's port. |
 | `netrom` | `ferrite-netrom` | Sans-IO NET/ROM: NODES encode/decode, node table (quality, min quality, obsolescence, split horizon), L4 circuits. |
 | `fwd` | `ferrite-fwd` | BBS forwarding over any `Terminal`: SID, MBL/RLI ASCII and FBB B1 compressed (`fbb.rs`, on binary-clean connections only: NET/ROM circuits and plain TCP, `connect = "tcp host:port"`, and telnet to a partner with `b1_over_telnet`, as LinFBB's telnet port wants) both directions, R: lines, BID/loop/age checks. |
-| `import` | `ferrite-import` | JNOS importer (areas, history, users.dat, WP) with a byte-for-byte check of every area file. |
-| `daemon` | `ferrite-daemon` | Binary `ferrite-bbs`: `run`, `check-config` (and `--database`), `status`, `ready`, `import-jnos`, `translate-jnos`, `convert-jnos-config`, `route simulate`, `user` (and `user key`, `user totp`), `forward kick`, `forward requeue` (by delivery: `--to`, `--all`), `forward unresolved`, `storage` (visible vs retained; purge), `nodes broadcast`, `reload` (also SIGHUP; `reload.rs` says what's live); the forwarding scheduler (each partner's call its own task, at most `[forward] max_sessions` at once, within `max_session_minutes`; none while a partner is in session either way); the telnet listener; logging; admin socket or pipe; listener registry. |
+| `import` | `ferrite-import` | JNOS importer (areas, history, users.dat, WP) with a byte-for-byte check of every area file; the read-only drain report (`outstanding.rs`: what JNOS's SMTP queue and `forward.bbs` still owe, apart from what ferrite's routes would add; any input missing or not understood makes it incomplete). |
+| `daemon` | `ferrite-daemon` | Binary `ferrite-bbs`: `run`, `check-config` (and `--database`), `status`, `ready`, `import-jnos`, `outstanding-jnos` (exit 2 when incomplete; `--save`, `--compare`), `translate-jnos`, `convert-jnos-config`, `route simulate`, `user` (and `user key`, `user totp`), `forward kick`, `forward requeue` (by delivery: `--to`, `--all`), `forward unresolved`, `storage` (visible vs retained; purge), `nodes broadcast`, `reload` (also SIGHUP; `reload.rs` says what's live); the forwarding scheduler (each partner's call its own task, at most `[forward] max_sessions` at once, within `max_session_minutes`; none while a partner is in session either way); the telnet listener; logging; admin socket or pipe; listener registry. |
 
 Layers, each depending only on the ones above it:
 1. `core`, `store`, `tls`, `ax25`, `net`
@@ -121,7 +121,9 @@ a network namespace with no route out). **Unverified on the air.**
 - **Store and import:** `ferrite-bbs import-jnos <dir>` is a dry run by
   default; `--db <new file>` keeps the result. `ftpusers` accounts import
   with Argon2id passwords and roles; `convert-jnos-config` writes a starting
-  `ferrite.toml` from `autoexec.nos`.
+  `ferrite.toml` from `autoexec.nos`. `outstanding-jnos <dir>` reports what
+  a JNOS directory still owes, for the drain before cutover; it never
+  creates deliveries.
 - **Routing:** `translate-jnos` converts the JNOS rules, and
   `route simulate --corpus <db>` replays stored mail. The author's whole
   spool replays exactly as JNOS filed it.

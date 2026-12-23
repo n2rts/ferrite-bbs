@@ -19,7 +19,7 @@ A Cargo workspace; each crate is in `crates/`:
 | `config` | The `ferrite.toml` schema, strict parsing with file:line:column errors, the secrets file. |
 | `routing` | The routing engine, the `routes.toml` schema, and the JNOS `rewrite`/`alias`/`forward.bbs` translator. |
 | `convers` | Convers chat: the hub every front end shares, the host protocol, and the link to a convers network. |
-| `import` | The JNOS importer, with a byte-for-byte check of every area file. |
+| `import` | The JNOS importer, with a byte-for-byte check of every area file, and the read-only drain report. |
 | `axip` | AXIP (IP protocol 93) and AXUDP transports. |
 | `netrom` | NET/ROM, sans-IO: NODES, the node table, L4 circuits. |
 | `mailbox` | The BBS session over a transport-neutral `Terminal`; `deliver::post`, the one path for posting; shared account logic (`mailbox::auth`). |

@@ -146,7 +146,7 @@ where
                     continue;
                 }
             };
-            let been = rline_calls(&m.raw);
+            let been = ferrite_core::message::rline_calls(&m.raw);
             let mut queues = Vec::new();
             for d in deliveries {
                 let done_before = m.forwarded.iter().chain(&been).any(|c| {
@@ -184,26 +184,6 @@ pub fn log_routed(r: &Routed) {
             "message: released, but not sent on; the sysop should decide"
         );
     }
-}
-
-/// The stations a message's R: lines say it has passed through, by base
-/// call: `R:261223/0608Z @:Q2XYZ.#NYC.NY.USA.NOAM ...` gives `Q2XYZ`.
-fn rline_calls(raw: &[u8]) -> Vec<String> {
-    let body = ferrite_core::message::body_of(raw);
-    let text = String::from_utf8_lossy(body);
-    let mut calls = Vec::new();
-    for line in text.lines().map(str::trim_start).take_while(|l| l.starts_with("R:")) {
-        for word in line.split_whitespace() {
-            let Some(at) = word.strip_prefix("@:").or_else(|| word.strip_prefix('@')) else {
-                continue;
-            };
-            let call = at.split(['.', '-']).next().unwrap_or("");
-            if !call.is_empty() {
-                calls.push(call.to_ascii_uppercase());
-            }
-        }
-    }
-    calls
 }
 
 /// Routes and stores `p`. Runs on the store thread.

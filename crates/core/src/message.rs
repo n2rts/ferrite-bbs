@@ -155,6 +155,27 @@ pub fn body_of(raw: &[u8]) -> &[u8] {
     &raw[split(raw).body_start..]
 }
 
+/// The stations a message's R: lines say it has passed through, by base
+/// call, upper case: each `@:CALL` (or `@CALL`) in the run of `R:` lines at
+/// the top of its body. `R:261223/0608Z @:Q2XYZ.#NYC.NY.USA.NOAM ...`
+/// gives `Q2XYZ`.
+pub fn rline_calls(raw: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(body_of(raw));
+    let mut calls = Vec::new();
+    for line in text.lines().map(str::trim_start).take_while(|l| l.starts_with("R:")) {
+        for word in line.split_whitespace() {
+            let Some(at) = word.strip_prefix("@:").or_else(|| word.strip_prefix('@')) else {
+                continue;
+            };
+            let call = at.split(['.', '-']).next().unwrap_or("");
+            if !call.is_empty() {
+                calls.push(call.to_ascii_uppercase());
+            }
+        }
+    }
+    calls
+}
+
 /// Stored text for display: UTF-8 if it is, otherwise Latin-1, which older
 /// packet software sends. Never lossy.
 pub fn decode_text(b: &[u8]) -> String {

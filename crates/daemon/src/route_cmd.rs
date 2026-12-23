@@ -1,4 +1,4 @@
-//! `translate-jnos` and `route simulate`.
+//! `translate-jnos`, `outstanding-jnos`, and `route simulate`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -6,8 +6,9 @@ use std::path::Path;
 
 use anyhow::{Context, bail};
 use ferrite_core::{Callsign, MessageType};
+use ferrite_import::outstanding::{self, Facts, Inventory};
 use ferrite_routing::translate::{self, JnosFiles};
-use ferrite_routing::{Directory, Input, Outcome, Router, Routes, Station};
+use ferrite_routing::{Directory, Input, Outcome, Router, Routes, SMTP_QUEUE, Station};
 use ferrite_store::Store;
 
 /// The station identity: `--callsign`, or the config's.
@@ -59,6 +60,133 @@ pub fn translate_jnos(dir: &Path, output: &Path, station: &Station) -> anyhow::R
     );
     println!("{} review notes (at the top of the file)", t.notes.len());
     println!("written to {}", output.display());
+    Ok(())
+}
+
+/// What `outstanding-jnos` was asked.
+#[derive(Debug, Clone)]
+pub struct OutstandingArgs<'a> {
+    pub dir: &'a Path,
+    pub cutoff: Option<jiff::Timestamp>,
+    /// The rules for candidates; `None` for none.
+    pub routes: Option<&'a Path>,
+    pub callsign: Option<&'a str>,
+    pub save: Option<&'a Path>,
+    pub compare: Option<&'a Path>,
+    pub show: usize,
+}
+
+/// `outstanding-jnos`: the drain report (`ferrite_import::outstanding`),
+/// printed, and saved or compared if asked. Reads only, but for `save`, a
+/// new file. Returns whether coverage was complete.
+pub fn outstanding_jnos(config_path: &Path, a: &OutstandingArgs<'_>) -> anyhow::Result<bool> {
+    if let Some(s) = a.save
+        && s.exists()
+    {
+        bail!("{} already exists; choose a new file", s.display());
+    }
+    let before: Option<Inventory> = match a.compare {
+        Some(p) => {
+            let text =
+                std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+            let inv: Inventory = serde_json::from_str(&text)
+                .with_context(|| format!("{} isn't a saved inventory", p.display()))?;
+            if inv.format != outstanding::FORMAT {
+                bail!(
+                    "{} has inventory format {}; this build reads {}",
+                    p.display(),
+                    inv.format,
+                    outstanding::FORMAT
+                );
+            }
+            Some(inv)
+        }
+        None => None,
+    };
+    let routing = match a.routes {
+        Some(path) => {
+            let station = station(config_path, a.callsign)?;
+            let bytes =
+                std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+            let config = std::fs::read(config_path)
+                .map(|c| outstanding::sha256_hex(&c))
+                .unwrap_or_else(|_| "none".into());
+            let what = format!(
+                "{} (sha256 {}), config {} (sha256 {config}), station {}",
+                path.display(),
+                outstanding::sha256_hex(&bytes),
+                config_path.display(),
+                station.callsign
+            );
+            let d = ferrite_import::read_directory(a.dir)?;
+            let dir = Directory {
+                areas: d.areas,
+                users: d.users,
+                wp_users: d.wp_users,
+                wp_bbs: d.wp_bbs,
+            };
+            Some((Router::new(Routes::load(path)?, station, dir), what))
+        }
+        None => None,
+    };
+    let route = |f: &Facts<'_>| -> Result<Vec<String>, String> {
+        let Some((router, _)) = &routing else { return Ok(Vec::new()) };
+        let input = Input {
+            to: f.to,
+            from: f.from,
+            kind: f.kind.and_then(MessageType::from_letter),
+            received_from: None,
+        };
+        match router.route(&input).outcome {
+            Outcome::Delivered { deliveries, .. } => {
+                Ok(deliveries.into_iter().map(|d| d.queue).filter(|q| q != SMTP_QUEUE).collect())
+            }
+            Outcome::Refused { by } => Err(by),
+            Outcome::Failed { reason } => Err(reason),
+        }
+    };
+    let opts = outstanding::Options {
+        cutoff: a.cutoff,
+        route: routing.as_ref().map(|(_, what)| (&route as outstanding::Route<'_>, what.clone())),
+    };
+    let inv = outstanding::outstanding(a.dir, &opts);
+    let mut text = String::new();
+    inv.render(&mut text, a.show)?;
+    print!("{text}");
+    if let (Some(before), Some(path)) = (&before, a.compare) {
+        println!();
+        println!(
+            "Compared with {} (snapshot {}, taken {})",
+            path.display(),
+            before.snapshot,
+            before.taken_at
+        );
+        if !before.complete() {
+            println!(
+                "  (that run's coverage was INCOMPLETE: what it didn't see can't be compared)"
+            );
+        }
+        print!("{}", outstanding::compare(before, &inv));
+    }
+    if let Some(s) = a.save {
+        let json = serde_json::to_string_pretty(&inv)? + "\n";
+        write_private(s, json.as_bytes())?;
+        println!();
+        println!("saved to {} (evidence: keep it access-restricted)", s.display());
+    }
+    Ok(inv.complete())
+}
+
+/// Writes a new file only its owner can read (on Unix); never replaces one.
+fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(path).with_context(|| format!("creating {}", path.display()))?;
+    f.write_all(bytes).with_context(|| format!("writing {}", path.display()))?;
+    f.sync_all()?;
     Ok(())
 }
 

@@ -13,7 +13,10 @@ workspace = true
 ferrite-core.workspace = true
 ferrite-store.workspace = true
 jiff = "1.1.1"
+ring = "0.17"
+serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.21"
 
 [dev-dependencies]
+serde_json = "1.0.157"
 tempfile = "3.27.0"
