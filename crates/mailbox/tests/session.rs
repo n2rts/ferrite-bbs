@@ -995,3 +995,16 @@ async fn kill_all_unkill_copies_and_forward() {
     assert!(out.contains("Message 1 restored as #"), "{out}");
     assert!(out.rsplit_once("restored").unwrap().1.contains("Hello"), "back in the list: {out}");
 }
+
+/// The welcome message (JNOS's motd) comes after the greeting.
+#[tokio::test]
+async fn the_motd_follows_the_greeting() {
+    let (cx, _) = context(vec![]);
+    cx.config.set(ferrite_config::Mailbox {
+        motd: Some("NTS desk open: LT lists the traffic.".into()),
+        ..Default::default()
+    });
+    let (_, out) = session(&cx, &["q3def", "secret-3", "B"]).await;
+    let hello = out.find("Hello Pat.").expect("greeted");
+    assert!(out[hello..].contains("NTS desk open: LT lists the traffic."), "{out}");
+}

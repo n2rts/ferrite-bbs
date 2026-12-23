@@ -570,6 +570,9 @@ impl<'a> Session<'a> {
                 write!(hello, ", you have {mine} new message{}", if mine == 1 { "" } else { "s" });
         }
         t.write_text(&format!("{hello}.\n")).await?;
+        if let Some(motd) = self.cx.config.get().motd.as_deref().filter(|m| !m.trim().is_empty()) {
+            t.write_text(&format!("{}\n", motd.trim_end())).await?;
+        }
         if self.via == Via::Radio && self.holds_sysop {
             t.write_text(
                 "Sysop commands are locked over radio: SYSOP and a one-time code unlock them.\n",

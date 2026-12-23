@@ -453,6 +453,9 @@ pub struct Mailbox {
     /// Text for the `I` (info) command.
     #[serde(default)]
     pub info: Option<String>,
+    /// Shown to everyone who logs in, after the greeting (JNOS's `motd`).
+    #[serde(default)]
+    pub motd: Option<String>,
     /// Commands that connect the user elsewhere, like JNOS's `mbox alias`.
     #[serde(default)]
     pub gateway: Vec<Gateway>,
@@ -460,7 +463,7 @@ pub struct Mailbox {
 
 impl Default for Mailbox {
     fn default() -> Self {
-        Self { guest_login: true, info: None, gateway: Vec::new() }
+        Self { guest_login: true, info: None, motd: None, gateway: Vec::new() }
     }
 }
 

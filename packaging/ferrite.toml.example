@@ -57,6 +57,8 @@ listen = ["0.0.0.0:2300"]
 [mailbox]
 # Unknown callsigns may log in as guests who can read but not send.
 guest_login = true
+# Shown to everyone who logs in, after the greeting (JNOS's motd).
+# motd = "Welcome to Q1ABC. NTS traffic: LT lists it."
 # info = "Q1ABC packet BBS. Sysop: Q1ABC."
 
 # Gateway commands, like JNOS's `mbox alias`.

@@ -95,6 +95,8 @@ struct Seen {
     holdold: Option<u64>,
     expire_at: Option<String>,
     nr_call: Option<String>,
+    /// `motd`.
+    motd: Option<String>,
     /// `ax25 bbscall` and `ax25 alias`.
     mailbox_calls: Vec<String>,
     nr_alias: Option<String>,
@@ -161,6 +163,7 @@ pub fn convert_with_secrets(autoexec: &str, secrets_file: &str) -> Conversion {
             }
             ("mbox", "haddress") => s.hierarchy = Some(arg(2).to_ascii_uppercase()),
             ("mbox", "register") => s.register = Some(at(2) == "on"),
+            ("motd", _) => s.motd = Some(arg(1)),
             ("mbox", "alias") => {
                 let name = arg(2).to_ascii_uppercase();
                 let cmd = words(&arg(3));
@@ -423,6 +426,9 @@ pub fn convert_with_secrets(autoexec: &str, secrets_file: &str) -> Conversion {
 
     let _ = writeln!(c, "\n[mailbox]");
     let _ = writeln!(c, "guest_login = {}   # mbox register", s.register.unwrap_or(true));
+    if let Some(m) = s.motd.as_deref().filter(|m| !m.trim().is_empty()) {
+        let _ = writeln!(c, "motd = {}   # motd", q(m));
+    }
     for (name, kind, target) in &s.gateways {
         let _ = writeln!(
             c,
@@ -547,6 +553,7 @@ mod tests {
 # a comment
 ip address       44.0.0.10
 ax25 mycall      q1abc
+motd             "Welcome to Q1ABC: the NTS desk is open"
 ax25 bbscall     q1abc-4
 ax25 alias       bbsabc
 ax25 ttycall     q1abc-1
@@ -612,6 +619,7 @@ at now+0001 "MBOX KICK+"
         assert_eq!(cfg.expire.at, "02:15");
         assert_eq!(cfg.netrom.call.as_deref(), Some("Q1ABC-7"));
         assert_eq!(cfg.netrom.mailbox_calls, ["Q1ABC-4", "BBSABC"]);
+        assert_eq!(cfg.mailbox.motd.as_deref(), Some("Welcome to Q1ABC: the NTS desk is open"));
         assert_eq!(
             (cfg.netrom.port_quality, cfg.netrom.broadcast_minutes, cfg.netrom.timeout_seconds),
             (203, 15, 45)
