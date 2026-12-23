@@ -38,7 +38,7 @@ every mailbox command).
 | `start convers` (the convers server) | Partial | Users chat with `CONV` and IRC, and `[convers] link` joins a hub; clients that connected straight to JNOS's convers port have no server to reach |
 | `start httpvnc` | Retired | ferrite's web interface |
 | `start ftp` | Missing | File transfer; see the file commands in section 2 |
-| `start ttylink` | Missing | Keyboard chat with the console; ferrite has no console. `PAGE` tells the sysop someone wants them |
+| `start ttylink` | Missing | Keyboard chat with the console; ferrite has no console |
 | `start trace`, `trace` | Retired | The log (`docs/logging.md`) |
 | `start rip`, `rip ...` | Host | AMPRNet routes are the host's (`docs/operations.md`, section 4) |
 | `at ... "mbox kick"` | Retired | `[forward] interval_minutes` |
@@ -76,14 +76,14 @@ every mailbox command).
 | `PING` | Missing | |
 | `IP` (IP routes) | Retired | The host's routing |
 | `I`, `INFO` | Implemented | |
-| `OP`, `OPERATOR` | Implemented | `PAGE`/`OP` |
+| `OP`, `OPERATOR` | Missing | `OP` sets the page length here (as `PAGE` does), and `OPERATOR` isn't recognized; nothing reaches the sysop |
 | `Q` (callbook query) | Missing | `Q` is quit here |
 | `CONV [channel]` | Implemented | |
 | `D`, `DU`, `U`, `W`, `Z` (files) | Missing | Download, upload, list, delete files |
 | `E`, `ESCAPE` | Missing | A gateway session ends when the far end closes (or after 30 idle minutes) |
 | `X` | Implemented | Expert prompt |
 | `XA`, `XN`, `XP`, `XR`, `XG` | Missing | |
-| `XM n` | Retired | `PAGE n` |
+| `XM n` | Partial | `PAGE n` sets lines per page; `XM` isn't recognized |
 
 ## 3. AX.25, NET/ROM, the node
 
