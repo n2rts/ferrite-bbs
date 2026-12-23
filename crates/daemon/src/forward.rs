@@ -31,7 +31,8 @@ async fn answer_in_session<T: Terminal>(t: &mut T, fwd: &Forwarder, login: &str,
     );
     if !is_bbs {
         tracing::warn!(
-            user = %login, %sid, "forwarding: refused: the account doesn't have the bbs role",
+            event = "forwarding.refused_no_bbs_role", user = %login, %sid,
+            "forwarding: refused: the account doesn't have the bbs role",
         );
         let _ = t.write_text("*** This account isn't set up for forwarding.\n").await;
         return;
@@ -56,12 +57,14 @@ fn log_session_end(
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     match result {
         Ok(s) => tracing::info!(
-            %partner, outcome = "ok", sent = s.sent, received = s.received,
-            declined_by_partner = s.declined_by_partner, declined_by_us = s.declined_by_us,
-            received_held = s.held, duration_ms, "forwarding: session ended"
+            event = "forwarding.session_ended", %partner, outcome = "ok", sent = s.sent,
+            received = s.received, declined_by_partner = s.declined_by_partner,
+            declined_by_us = s.declined_by_us, received_held = s.held, duration_ms,
+            "forwarding: session ended",
         ),
         Err(e) => tracing::warn!(
-            %partner, outcome = "failed", error = %e, duration_ms, "forwarding: session ended"
+            event = "forwarding.session_ended", %partner, outcome = "failed", error = %e,
+            duration_ms, "forwarding: session ended",
         ),
     }
 }
@@ -103,6 +106,7 @@ pub async fn scheduler(
             Ok(()) => {
                 if let ferrite_core::trouble::Say::Recovered { after } = trouble.ok(now) {
                     tracing::info!(
+                        event = "forwarding.queue_counts_readable",
                         failed_for_secs = after.as_secs(),
                         "forwarding: queue counts can be read again",
                     );
@@ -112,7 +116,8 @@ pub async fn scheduler(
                 if let ferrite_core::trouble::Say::Failing { since, repeats } = trouble.failed(now)
                 {
                     tracing::warn!(
-                        error = %e, failed_for_secs = since.as_secs(), repeats,
+                        event = "forwarding.queue_counts_unreadable", error = %e,
+                        failed_for_secs = since.as_secs(), repeats,
                         "forwarding: queue counts couldn't be read; status shows old ones",
                     );
                 }
@@ -152,15 +157,24 @@ pub async fn scheduler(
             }
             let call = p.call.to_uppercase();
             if lock(&calling).contains(&call) {
-                tracing::debug!(partner = %call, "forwarding: not calling: a call is waiting or under way");
+                tracing::debug!(
+                    event = "forwarding.not_calling_call_pending", partner = %call,
+                    "forwarding: not calling: a call is waiting or under way",
+                );
                 continue;
             }
             if fwd.sessions.contains(&call) {
-                tracing::debug!(partner = %call, "forwarding: not calling: already in session");
+                tracing::debug!(
+                    event = "forwarding.not_calling_in_session", partner = %call,
+                    "forwarding: not calling: already in session",
+                );
                 continue;
             }
             if !forced && let Err(why) = due(&fwd.store, p).await {
-                tracing::debug!(partner = %call, reason = %why, "forwarding: not calling");
+                tracing::debug!(
+                    event = "forwarding.not_calling", partner = %call, reason = %why,
+                    "forwarding: not calling",
+                );
                 continue;
             }
             lock(&calling).insert(call.clone());
@@ -202,7 +216,10 @@ impl CallOne {
         // It may have called in while this call waited.
         let result = match self.fwd.sessions.begin(&call) {
             None => {
-                tracing::debug!(partner = %call, "forwarding: not calling: it called in meanwhile");
+                tracing::debug!(
+                    event = "forwarding.not_calling_called_in", partner = %call,
+                    "forwarding: not calling: it called in meanwhile",
+                );
                 None
             }
             Some(in_session) => {
@@ -377,15 +394,18 @@ async fn call_partner_in_session(
                 };
                 // Line 1 is the main connect line; higher ones are alternates.
                 tracing::info!(
-                    partner = %p.call, connect = %c, attempt = i + 1, connects = connects.len(),
-                    %local, peer = %remote, "forwarding: connected",
+                    event = "forwarding.connected", partner = %p.call, connect = %c,
+                    attempt = i + 1, connects = connects.len(), %local, peer = %remote,
+                    "forwarding: connected",
                 );
                 return run_link(fwd, p, link).await;
             }
             Err(e) => {
                 if i + 1 < connects.len() {
-                    tracing::warn!(partner = %p.call, connect = %c, error = %e,
-                        "forwarding: can't connect; trying the next");
+                    tracing::warn!(
+                        event = "forwarding.connect_failed", partner = %p.call, connect = %c,
+                        error = %e, "forwarding: can't connect; trying the next",
+                    );
                 }
                 kind = e.kind();
                 failed.push(if connects.len() > 1 { format!("{c}: {e}") } else { e.to_string() });
@@ -680,15 +700,26 @@ pub async fn expiry(
         match store.call(move |s| s.transaction(|tx| tx.expire_bulletins(cutoff))).await {
             Ok(Ok(n)) => {
                 last_run = Some(now.date());
-                tracing::info!(messages = n, days, "expiry: old bulletins killed");
+                tracing::info!(
+                    event = "expiry.old_bulletins_killed",
+                    messages = n,
+                    days,
+                    "expiry: old bulletins killed",
+                );
             }
             // Tried again at the next tick.
             Ok(Err(e)) => {
-                tracing::warn!(error = %e, "expiry: bulletins not expired");
+                tracing::warn!(
+                    event = "expiry.bulletins_not_expired", error = %e,
+                    "expiry: bulletins not expired",
+                );
                 continue;
             }
             Err(e) => {
-                tracing::warn!(error = %e, "expiry: bulletins not expired");
+                tracing::warn!(
+                    event = "expiry.bulletins_not_expired", error = %e,
+                    "expiry: bulletins not expired",
+                );
                 continue;
             }
         }
@@ -698,13 +729,18 @@ pub async fn expiry(
             let before = now.timestamp().as_second() - purge_days as i64 * 86_400;
             match store.call(move |s| s.transaction(|tx| tx.purge(before))).await {
                 Ok(Ok(p)) => tracing::info!(
+                    event = "expiry.killed_messages_purged",
                     messages = p.messages,
                     bytes = p.raw_bytes,
                     days = purge_days,
-                    "expiry: killed messages purged"
+                    "expiry: killed messages purged",
                 ),
-                Ok(Err(e)) => tracing::warn!(error = %e, "expiry: purge failed"),
-                Err(e) => tracing::warn!(error = %e, "expiry: purge failed"),
+                Ok(Err(e)) => tracing::warn!(
+                    event = "expiry.purge_failed", error = %e, "expiry: purge failed",
+                ),
+                Err(e) => tracing::warn!(
+                    event = "expiry.purge_failed", error = %e, "expiry: purge failed",
+                ),
             }
         }
     }

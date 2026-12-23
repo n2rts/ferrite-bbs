@@ -50,8 +50,14 @@ pub fn install_reload(registry: &Arc<Registry>, reloader: &Arc<reload::Reloader>
             None => Err("the daemon is stopping".to_string()),
         };
         match &result {
-            Ok(m) => tracing::info!(changes = %m, "daemon: configuration reloaded"),
-            Err(e) => tracing::warn!(error = %e, "daemon: configuration not reloaded"),
+            Ok(m) => tracing::info!(
+                event = "daemon.configuration_reloaded", changes = %m,
+                "daemon: configuration reloaded",
+            ),
+            Err(e) => tracing::warn!(
+                event = "daemon.configuration_not_reloaded", error = %e,
+                "daemon: configuration not reloaded",
+            ),
         }
         result
     }));
@@ -75,15 +81,16 @@ pub async fn run_until(
 ) -> anyhow::Result<()> {
     let config = &loaded.config;
     tracing::info!(
-        version = env!("CARGO_PKG_VERSION"), station = %config.station.callsign,
-        path = %loaded.path.display(), "daemon: starting",
+        event = "daemon.starting", version = env!("CARGO_PKG_VERSION"),
+        station = %config.station.callsign, path = %loaded.path.display(), "daemon: starting",
     );
     for w in &loaded.warnings {
-        tracing::warn!(warning = %w, "config: warning");
+        tracing::warn!(event = "config.warning", warning = %w, "config: warning");
     }
     let isolated = config.station.isolated;
     if isolated {
         tracing::warn!(
+            event = "daemon.isolated",
             "daemon: isolated: nothing goes out (no forwarding calls, internet mail, APRS-IS, \
              convers link, AXIP/NET/ROM, or mailbox gateways); queues still fill",
         );
@@ -95,7 +102,10 @@ pub async fn run_until(
         Some(t) => {
             let loaded = ferrite_tls::Tls::load(&t.cert, &t.key)
                 .with_context(|| format!("loading the TLS certificate {}", t.cert.display()))?;
-            tracing::info!(path = %t.cert.display(), "tls: certificate loaded");
+            tracing::info!(
+                event = "tls.certificate_loaded", path = %t.cert.display(),
+                "tls: certificate loaded",
+            );
             Some(loaded)
         }
         None => None,
@@ -113,7 +123,7 @@ pub async fn run_until(
     let db = config.paths.database();
     let store =
         ferrite_store::Store::open(&db).with_context(|| format!("opening {}", db.display()))?;
-    tracing::info!(path = %db.display(), "store: open");
+    tracing::info!(event = "store.open", path = %db.display(), "store: open");
     let store = ferrite_store::StoreHandle::spawn(store);
 
     // Routing rules.
@@ -121,12 +131,14 @@ pub async fn run_until(
     let routes = if routes_path.exists() {
         let r = ferrite_routing::Routes::load(routes_path)?;
         tracing::info!(
-            path = %routes_path.display(), partners = r.partner.len(), "routing: rules loaded",
+            event = "routing.rules_loaded", path = %routes_path.display(),
+            partners = r.partner.len(), "routing: rules loaded",
         );
         r
     } else {
         tracing::warn!(
-            path = %routes_path.display(), "routing: no rules file; using built-in defaults",
+            event = "routing.no_rules_file", path = %routes_path.display(),
+            "routing: no rules file; using built-in defaults",
         );
         ferrite_routing::Routes::default()
     };
@@ -244,9 +256,16 @@ pub async fn run_until(
                 wait = std::time::Duration::from_secs(86_400);
                 let age = std::time::Duration::from_secs(age * 86_400);
                 match cx.store.call(move |s| ferrite_mailbox::wp::expire(s, age)).await {
-                    Ok(Ok(n)) if n > 0 => tracing::info!(entries = n, "white pages: expired"),
+                    Ok(Ok(n)) if n > 0 => tracing::info!(
+                        event = "white_pages.expired",
+                        entries = n,
+                        "white pages: expired",
+                    ),
                     Ok(Ok(_)) => {}
-                    Ok(Err(e)) => tracing::warn!(error = %e, "white pages: expiry failed"),
+                    Ok(Err(e)) => tracing::warn!(
+                        event = "white_pages.expiry_failed", error = %e,
+                        "white pages: expiry failed",
+                    ),
                     Err(_) => return,
                 }
             }
@@ -284,10 +303,15 @@ pub async fn run_until(
                 wait = std::time::Duration::from_secs(wpc.update_hours * 3600);
                 match result {
                     Ok(Ok(out)) => {
-                        tracing::info!(updates = out.sent, "white pages: updates queued");
+                        tracing::info!(
+                            event = "white_pages.updates_queued",
+                            updates = out.sent,
+                            "white pages: updates queued",
+                        );
                         for (dest, why) in &out.failed {
                             tracing::warn!(
-                                to = %dest, error = %why, "white pages: update not sent",
+                                event = "white_pages.update_not_sent", to = %dest, error = %why,
+                                "white pages: update not sent",
                             );
                         }
                         if !out.failed.is_empty() && !retrying {
@@ -295,7 +319,10 @@ pub async fn run_until(
                             wait = std::time::Duration::from_secs(30 * 60);
                         }
                     }
-                    Ok(Err(e)) => tracing::warn!(error = %e, "white pages: update failed"),
+                    Ok(Err(e)) => tracing::warn!(
+                        event = "white_pages.update_failed", error = %e,
+                        "white pages: update failed",
+                    ),
                     Err(_) => return,
                 }
             }
@@ -459,7 +486,10 @@ pub async fn run_until(
         tokio::spawn(async move {
             match tokio::net::TcpListener::bind(addr).await {
                 Ok(l) => {
-                    tracing::info!(service = "web", listen = %addr, "daemon: listening");
+                    tracing::info!(
+                        event = "daemon.listening", service = "web", listen = %addr,
+                        "daemon: listening",
+                    );
                     record(registry::ListenerState::Listening);
                     // Served until the daemon stops; how it ended is recorded
                     // either way (F113).
@@ -480,8 +510,8 @@ pub async fn run_until(
                 }
                 Err(e) => {
                     tracing::error!(
-                        service = "web", listen = %addr, error = %e,
-                        "daemon: listener failed to start",
+                        event = "daemon.listener_failed_to_start", service = "web", listen = %addr,
+                        error = %e, "daemon: listener failed to start",
                     );
                     record(registry::ListenerState::Failed { error: e.to_string() });
                 }
@@ -619,13 +649,18 @@ pub async fn run_until(
         tokio::spawn(async move {
             use tokio::signal::unix::{SignalKind, signal};
             let Ok(mut hup) = signal(SignalKind::hangup()) else {
-                tracing::warn!("daemon: can't listen for SIGHUP; reload with `ferrite-bbs reload`");
+                tracing::warn!(
+                    event = "daemon.no_sighup",
+                    "daemon: can't listen for SIGHUP; reload with `ferrite-bbs reload`",
+                );
                 return;
             };
             loop {
                 tokio::select! {
                     _ = hup.recv() => {
-                        tracing::info!("daemon: SIGHUP: reloading the configuration");
+                        tracing::info!(
+                            event = "daemon.sighup", "daemon: SIGHUP: reloading the configuration",
+                        );
                         let _ = registry.reload();
                     }
                     _ = stop.wait_for(|s| *s) => return,
@@ -668,28 +703,30 @@ pub async fn run_until(
             // (A34.2). Nothing it was doing is retried here.
             (name, how) = workers.next_exit() => {
                 tracing::error!(
-                    worker = name, reason = %how,
+                    event = "daemon.worker_stopped", worker = name, reason = %how,
                     "daemon: a background worker stopped; that feature is off until a restart",
                 );
                 registry.worker_stopped(name, &how);
             }
         }
     };
-    tracing::info!("daemon: shutting down");
+    tracing::info!(event = "daemon.shutting_down", "daemon: shutting down");
     // Stop taking connections, and tell every worker, on every path (F62).
     let _ = stop_tx.send(true);
     if !admin.is_finished()
         && let Ok(Err(e)) = (&mut admin).await
     {
-        tracing::warn!(error = %e, "admin: stopped with an error");
+        tracing::warn!(
+            event = "admin.stopped_with_an_error", error = %e, "admin: stopped with an error",
+        );
     }
     drain_work(&registry, &mut workers, drain).await;
     // What the store was given before this finishes first; then it closes.
     if tokio::time::timeout(drain, store.read(|_| ())).await.is_err() {
-        tracing::warn!("store: didn't finish in time");
+        tracing::warn!(event = "store.drain_overdue", "store: didn't finish in time");
     }
     store.shutdown();
-    tracing::info!("daemon: stopped");
+    tracing::info!(event = "daemon.stopped", "daemon: stopped");
     match fatal {
         Some(e) => Err(e),
         None => Ok(()),
@@ -711,6 +748,7 @@ async fn drain_work(
     let (left, sessions) = (workers.len(), registry.open_sessions());
     if left > 0 || sessions > 0 {
         tracing::warn!(
+            event = "daemon.shutdown_overdue",
             workers = left,
             sessions,
             "daemon: shutdown not finished in time; ending them",
@@ -731,7 +769,10 @@ async fn shutdown_signal() {
                 }
             }
             Err(e) => {
-                tracing::warn!(error = %e, "daemon: can't listen for SIGTERM; Ctrl-C only");
+                tracing::warn!(
+                    event = "daemon.no_sigterm", error = %e,
+                    "daemon: can't listen for SIGTERM; Ctrl-C only",
+                );
                 let _ = tokio::signal::ctrl_c().await;
             }
         }

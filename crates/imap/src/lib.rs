@@ -750,7 +750,9 @@ impl Session {
             s.transaction(|tx| tx.ensure_area(&own, None, AreaKind::Private, false).map(|_| ()))
         })
         .await?;
-        tracing::info!(peer = %self.peer, user = %user.login, "imap: logged in");
+        tracing::info!(
+            event = "imap.logged_in", peer = %self.peer, user = %user.login, "imap: logged in",
+        );
         self.user = Some(user);
         let out = format!("{tag} OK [CAPABILITY {}] logged in\r\n", self.capabilities());
         send(io, out.as_bytes()).await
@@ -848,7 +850,10 @@ impl Session {
         let fresh = match ferrite_mailbox::auth::current(&self.server.store, &old).await {
             Ok(Some(u)) => u,
             Ok(None) => {
-                tracing::info!(user = %old.login, "imap: account disabled or removed; session ended");
+                tracing::info!(
+                    event = "imap.revoked", user = %old.login,
+                    "imap: account disabled or removed; session ended",
+                );
                 return Ok(Account::End("this account is no longer active"));
             }
             Err(_) => return Ok(Account::Unavailable),
@@ -856,7 +861,10 @@ impl Session {
         let changed = fresh.roles != old.roles;
         self.user = Some(fresh.clone());
         if changed {
-            tracing::info!(user = %fresh.login, roles = %fresh.roles, "imap: roles changed during the session");
+            tracing::info!(
+                event = "imap.roles_changed_in_session", user = %fresh.login, roles = %fresh.roles,
+                "imap: roles changed during the session",
+            );
             if let Some(name) = self.selected.as_ref().map(|s| s.folder.name.clone())
                 && self.folder(&fresh, &name).await?.is_none()
             {
@@ -1184,8 +1192,8 @@ impl Session {
         // An area's messages are killed in the BBS; Sent and Drafts are the
         // user's own views.
         tracing::info!(
-            peer = %self.peer, user = %user.login, %folder,
-            uids = %compact(uids.iter().map(|&u| u as u32).collect()), "imap: expunged"
+            event = "imap.expunged", peer = %self.peer, user = %user.login, %folder,
+            uids = %compact(uids.iter().map(|&u| u as u32).collect()), "imap: expunged",
         );
         Ok(self.forget(idx))
     }
@@ -1343,9 +1351,15 @@ impl Session {
                 }
                 let (area, to_area, messages) = (&src.area, &dest.area, idx.len());
                 if moving {
-                    tracing::info!(user = %user.login, %area, %to_area, messages, "imap: moved");
+                    tracing::info!(
+                        event = "imap.moved", user = %user.login, %area, %to_area, messages,
+                        "imap: moved",
+                    );
                 } else {
-                    tracing::info!(user = %user.login, %area, %to_area, messages, "imap: copied");
+                    tracing::info!(
+                        event = "imap.copied", user = %user.login, %area, %to_area, messages,
+                        "imap: copied",
+                    );
                 }
                 Ok(Ok(if moving { self.forget(idx) } else { Vec::new() }))
             }
@@ -1383,7 +1397,10 @@ impl Session {
                 if let Some(mid) = header_field(raw, "message-id") {
                     let (l, user_id) = (login.clone(), user.id);
                     if self.read_store(move |s| s.sent_has_message_id(user_id, &l, &mid)).await? {
-                        tracing::debug!(user = %login, "imap: APPEND to Sent is a copy of a sent message");
+                        tracing::debug!(
+                            event = "imap.append_sent_copy", user = %login,
+                            "imap: APPEND to Sent is a copy of a sent message",
+                        );
                         return Ok(format!("{tag} OK APPEND completed\r\n"));
                     }
                 }
@@ -1401,7 +1418,9 @@ impl Session {
                     origin: format!("imap:{login}"),
                 };
                 self.store(move |s| s.transaction(|tx| tx.insert_message(&m))).await?;
-                tracing::info!(user = %login, "imap: APPEND to Sent stored");
+                tracing::info!(
+                    event = "imap.append_sent_stored", user = %login, "imap: APPEND to Sent stored",
+                );
                 Ok(format!("{tag} OK APPEND completed\r\n"))
             }
             Kind::Trash => Ok(format!("{tag} NO [CANNOT] Trash can't take uploads\r\n")),

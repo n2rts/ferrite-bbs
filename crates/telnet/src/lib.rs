@@ -331,7 +331,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Terminal for TelnetTerminal<S> {
             if std::mem::take(&mut self.line_ready) {
                 if std::mem::take(&mut self.overflow) {
                     tracing::warn!(
-                        peer = %self.peer, max_bytes = MAX_LINE, "telnet: line cut short",
+                        event = "telnet.line_cut_short", peer = %self.peer, max_bytes = MAX_LINE,
+                        "telnet: line cut short",
                     );
                 }
                 return Ok(Some(std::mem::take(&mut self.line)));

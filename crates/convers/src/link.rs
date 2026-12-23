@@ -65,10 +65,16 @@ pub async fn run(hub: Arc<Hub>, settings: Settings, mut stop: watch::Receiver<bo
         );
         match tokio::select! { r = connect => r, _ = stop.changed() => return } {
             Ok(Ok(stream)) => {
-                tracing::info!(target = %settings.address, "convers: link connected");
+                tracing::info!(
+                    event = "convers.link_connected", target = %settings.address,
+                    "convers: link connected",
+                );
                 let reason = session(&hub, stream, &settings, &mut stop).await;
                 hub.link_down(&reason);
-                tracing::info!(target = %settings.address, %reason, "convers: link down");
+                tracing::info!(
+                    event = "convers.link_down", target = %settings.address, %reason,
+                    "convers: link down",
+                );
                 if *stop.borrow() {
                     return;
                 }
@@ -78,9 +84,15 @@ pub async fn run(hub: Arc<Hub>, settings: Settings, mut stop: watch::Receiver<bo
                 }
             }
             Ok(Err(e)) => {
-                tracing::warn!(target = %settings.address, error = %e, "convers: can't connect")
+                tracing::warn!(
+                    event = "convers.cant_connect", target = %settings.address, error = %e,
+                    "convers: can't connect",
+                )
             }
-            Err(_) => tracing::warn!(target = %settings.address, "convers: connect timed out"),
+            Err(_) => tracing::warn!(
+                event = "convers.connect_timed_out", target = %settings.address,
+                "convers: connect timed out",
+            ),
         }
         tokio::select! {
             () = tokio::time::sleep(wait) => {}
@@ -133,7 +145,9 @@ async fn session(
                 match proto::parse(line) {
                     Received::Text(t) => {
                         if !t.trim().is_empty() {
-                            tracing::debug!(line = %t, "convers: hub says");
+                            tracing::debug!(
+                                event = "convers.hub_says", line = %t, "convers: hub says",
+                            );
                         }
                     }
                     Received::Line(l) => {

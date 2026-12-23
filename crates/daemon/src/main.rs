@@ -334,7 +334,9 @@ fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
 fn run(config_path: PathBuf) -> anyhow::Result<ExitCode> {
     let loaded = ferrite_config::load(&config_path)?;
     let filter = ferrite_daemon::logging::init(&loaded.config.log)?;
-    tracing::info!(filter = %filter, "daemon: logging configured");
+    tracing::info!(
+        event = "daemon.logging_configured", filter = %filter, "daemon: logging configured",
+    );
     runtime()?.block_on(ferrite_daemon::run(loaded))?;
     Ok(ExitCode::SUCCESS)
 }

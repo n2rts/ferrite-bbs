@@ -299,7 +299,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Conn<'_, S> {
                     self.account = Some(fresh);
                 }
                 Ok(None) => {
-                    tracing::info!(user = %old.login, "irc: account disabled or removed; closing");
+                    tracing::info!(
+                        event = "irc.revoked", user = %old.login,
+                        "irc: account disabled or removed; closing",
+                    );
                     self.send("ERROR :Closing link: this account is no longer active").await?;
                     return Ok(Flow::Close);
                 }
@@ -597,7 +600,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Conn<'_, S> {
                 self.numeric("900", &[&m, &acct, &text]).await?;
                 self.numeric("903", &["SASL authentication successful"]).await?;
                 tracing::info!(
-                    user = %u.login, peer = %self.peer, method = "sasl", "irc: logged in",
+                    event = "irc.logged_in", user = %u.login, peer = %self.peer, method = "sasl",
+                    "irc: logged in",
                 );
                 self.account = Some(u);
             }
@@ -646,7 +650,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Conn<'_, S> {
             {
                 Some(u) => {
                     tracing::info!(
-                        user = %u.login, peer = %self.peer, method = "pass", "irc: logged in",
+                        event = "irc.logged_in", user = %u.login, peer = %self.peer,
+                        method = "pass", "irc: logged in",
                     );
                     self.account = Some(u);
                 }

@@ -19,9 +19,11 @@ source and checks it against this page, including the field table below.
   and no arguments after the message.
 - **A message is a name.** Changing one changes the interface: if
   `docs/operations.md` lists it, update it there too.
-- **The message is the event.** There's no separate `event` field: it
-  would only repeat the message, which is already constant and names one
-  kind of event. In JSON it's `fields.message`.
+- **Every line has an `event`**, its first field: a stable name for the
+  kind of event, `component.what_happened` in lowercase with underscores
+  (`forwarding.confirmed`, `login.failed`), its component the message's.
+  One event, one message, both ways. The event is what tools key on: a
+  message may be reworded for people, an event name isn't changed.
 
 Components: `admin`, `aprs-is`, `ax25`, `axip`, `config`, `convers`,
 `daemon`, `expiry`, `forwarding`, `http`, `https`, `imap`, `irc`, `login`,
@@ -78,6 +80,7 @@ of value gets a row here first.
 
 | Field | Value | Meaning |
 |---|---|---|
+| `event` | string | The kind of event: `component.what_happened`, one per message |
 | `service` | string | The front end or listener: `telnet`, `tcp`, `ssh`, `smtp`, `pop3`, `imap`, `nntp`, `irc`, `web`, and their TLS forms |
 | `peer` | address | The far end of a connection, whichever side opened it |
 | `local` | address | Our end of a connection, or the local address an AXIP socket is bound to |

@@ -127,18 +127,19 @@ fn log_posted(p: &Post<'_>, posted: &Posted, prepared: &Prepared) {
                 && !held.starts_with("route leads back") =>
         {
             tracing::warn!(
-                message_id = id, bid = %posted.bid, %kind, from = p.from, to = p.to,
-                origin = p.origin, filed = ?filed, queued = ?queued, waiting = ?waiting,
+                event = "message.held", message_id = id, bid = %posted.bid, %kind, from = p.from,
+                to = p.to, origin = p.origin, filed = ?filed, queued = ?queued, waiting = ?waiting,
                 reason = held, "message: held",
             )
         }
         Some(held) => tracing::info!(
-            message_id = id, bid = %posted.bid, %kind, from = p.from, to = p.to, origin = p.origin,
-            filed = ?filed, queued = ?queued, waiting = ?waiting, reason = held, "message: held",
+            event = "message.held", message_id = id, bid = %posted.bid, %kind, from = p.from,
+            to = p.to, origin = p.origin, filed = ?filed, queued = ?queued, waiting = ?waiting,
+            reason = held, "message: held",
         ),
         None => tracing::info!(
-            message_id = id, bid = %posted.bid, %kind, from = p.from, to = p.to, origin = p.origin,
-            filed = ?filed, queued = ?queued, "message: stored",
+            event = "message.stored", message_id = id, bid = %posted.bid, %kind, from = p.from,
+            to = p.to, origin = p.origin, filed = ?filed, queued = ?queued, "message: stored",
         ),
     }
 }
@@ -147,8 +148,8 @@ fn log_posted(p: &Post<'_>, posted: &Posted, prepared: &Prepared) {
 fn log_not_posted(p: &Post<'_>, e: &PostError) {
     if matches!(e, PostError::Refused(_) | PostError::Unroutable(_) | PostError::BadBid(_)) {
         tracing::info!(
-            kind = %p.kind.letter(), from = p.from, to = p.to, origin = p.origin, reason = %e,
-            "message: not stored",
+            event = "message.not_stored", kind = %p.kind.letter(), from = p.from, to = p.to,
+            origin = p.origin, reason = %e, "message: not stored",
         );
     }
 }

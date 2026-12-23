@@ -96,7 +96,8 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
   station configs never go in the repo, and `.gitignore` blocks the obvious ones.
   Public test fixtures are synthetic, with calls mapped to `Q#XXX`.
 - **Logging** follows `docs/logging.md`: constant `component: event`
-  messages, fields only from its table (one name per meaning),
+  messages, each with a stable `event` (`component.what_happened`, one
+  per message) first; fields only from its table (one name per meaning),
   `outcome` and `duration_ms` where something ends, other times in
   `_secs`; each connection in a `conn` span (`listen::serve`), each
   forwarding session in a `forward` one; `daemon/tests/log_standard.rs`

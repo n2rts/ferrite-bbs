@@ -60,13 +60,14 @@ async fn run<F, Fut>(
         Ok(l) => l,
         Err(e) => {
             tracing::error!(
-                service = name, listen = %addr, error = %e, "daemon: listener failed to start",
+                event = "daemon.listener_failed_to_start", service = name, listen = %addr,
+                error = %e, "daemon: listener failed to start",
             );
             record(ListenerState::Failed { error: e.to_string() });
             return;
         }
     };
-    tracing::info!(service = name, listen = %addr, "daemon: listening");
+    tracing::info!(event = "daemon.listening", service = name, listen = %addr, "daemon: listening");
     record(ListenerState::Listening);
     let handle = Arc::new(handle);
     // This service's places, shared by its addresses, inside the overall
@@ -79,7 +80,8 @@ async fn run<F, Fut>(
                 Ok((stream, peer)) => {
                     if !ferrite_config::permits(&permit.get(), peer.ip()) {
                         tracing::info!(
-                            service = name, %peer, "daemon: connection refused by access list",
+                            event = "daemon.connection_refused_access", service = name, %peer,
+                            "daemon: connection refused by access list",
                         );
                         continue;
                     }
@@ -89,15 +91,16 @@ async fn run<F, Fut>(
                     let Some(ticket) = places.try_admit() else {
                         if let ferrite_core::trouble::Say::Failing { repeats, .. } = full.failed(now) {
                             tracing::warn!(
-                                service = name, %peer, repeats,
-                                "daemon: connection refused: too many at once ([limits])",
+                                event = "daemon.connection_refused_limit", service = name, %peer,
+                                repeats, "daemon: connection refused: too many at once ([limits])",
                             );
                         }
                         continue;
                     };
                     if let ferrite_core::trouble::Say::Recovered { after } = full.ok(now) {
                         tracing::info!(
-                            service = name, failed_for_secs = after.as_secs(),
+                            event = "daemon.accepting_connections_again", service = name,
+                            failed_for_secs = after.as_secs(),
                             "daemon: accepting connections again",
                         );
                     }
@@ -113,7 +116,10 @@ async fn run<F, Fut>(
                         span.in_scope(|| log_closed(&result, started));
                     });
                 }
-                Err(e) => tracing::warn!(service = name, error = %e, "daemon: accept failed"),
+                Err(e) => tracing::warn!(
+                    event = "daemon.accept_failed", service = name, error = %e,
+                    "daemon: accept failed",
+                ),
             },
             _ = stop.wait_for(|s| *s) => break,
         }
@@ -125,9 +131,15 @@ async fn run<F, Fut>(
 pub(crate) fn log_closed(result: &std::io::Result<()>, started: std::time::Instant) {
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     match result {
-        Ok(()) => tracing::info!(outcome = "ok", duration_ms, "daemon: connection closed"),
+        Ok(()) => tracing::info!(
+            event = "daemon.connection_closed",
+            outcome = "ok",
+            duration_ms,
+            "daemon: connection closed",
+        ),
         Err(e) => tracing::info!(
-            outcome = "failed", error = %e, duration_ms, "daemon: connection closed"
+            event = "daemon.connection_closed", outcome = "failed", error = %e, duration_ms,
+            "daemon: connection closed",
         ),
     }
 }
@@ -217,14 +229,15 @@ pub async fn supervise<Fut>(
         (Ok(()), true) => ListenerState::Stopped,
         (Ok(()), false) => {
             tracing::error!(
-                service = %info.name, listen = %info.address,
-                "daemon: listener stopped unexpectedly",
+                event = "daemon.listener_stopped_unexpectedly", service = %info.name,
+                listen = %info.address, "daemon: listener stopped unexpectedly",
             );
             ListenerState::Failed { error: "stopped unexpectedly".into() }
         }
         (Err(e), _) => {
             tracing::error!(
-                service = %info.name, listen = %info.address, error = %e, "daemon: listener failed",
+                event = "daemon.listener_failed", service = %info.name, listen = %info.address,
+                error = %e, "daemon: listener failed",
             );
             ListenerState::Failed { error: e.to_string() }
         }

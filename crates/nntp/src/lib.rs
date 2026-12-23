@@ -254,7 +254,10 @@ impl Session {
             match ferrite_mailbox::auth::current(&self.server.mailbox.store, &old).await {
                 Ok(Some(fresh)) => {
                     if fresh.roles != old.roles {
-                        tracing::info!(user = %fresh.login, roles = %fresh.roles, "nntp: roles changed during the session");
+                        tracing::info!(
+                            event = "nntp.roles_changed_in_session", user = %fresh.login,
+                            roles = %fresh.roles, "nntp: roles changed during the session",
+                        );
                         // A selected group the account may no longer read is
                         // let go: the next article command needs a GROUP.
                         if let Some(name) = self.selected.as_ref().map(|s| s.group.name.clone())
@@ -266,7 +269,10 @@ impl Session {
                     self.user = Some(fresh);
                 }
                 Ok(None) => {
-                    tracing::info!(user = %old.login, "nntp: account disabled or removed; session ended");
+                    tracing::info!(
+                        event = "nntp.revoked", user = %old.login,
+                        "nntp: account disabled or removed; session ended",
+                    );
                     reply(io, "400 this account is no longer active".into()).await?;
                     return Ok(false);
                 }
@@ -369,7 +375,8 @@ impl Session {
                         {
                             Some(u) => {
                                 tracing::info!(
-                                    peer = %self.peer, user = %u.login, "nntp: logged in",
+                                    event = "nntp.logged_in", peer = %self.peer, user = %u.login,
+                                    "nntp: logged in",
                                 );
                                 self.user = Some(u);
                                 reply(io, "281 logged in".into()).await?;
@@ -948,7 +955,10 @@ impl Session {
             .await;
         match result {
             Ok(Ok(p)) => {
-                tracing::info!(peer = %self.peer, user = %user.login, bid = %p.bid, "nntp: posted");
+                tracing::info!(
+                    event = "nntp.posted", peer = %self.peer, user = %user.login, bid = %p.bid,
+                    "nntp: posted",
+                );
                 send(io, format!("240 posted, BID {}\r\n", p.bid).as_bytes()).await
             }
             Ok(Err(e)) => send(io, format!("441 {e}\r\n").as_bytes()).await,

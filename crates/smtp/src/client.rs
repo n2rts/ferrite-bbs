@@ -183,10 +183,11 @@ impl Client {
                 Recorded::Yes => {
                     self.lock_unrecorded().remove(&key);
                     tracing::info!(
+                        event = "smtp.outcome_recorded_at_last",
                         message_id = id,
                         to = key.recipient.as_deref().unwrap_or(""),
                         state,
-                        "smtp: outcome recorded at last"
+                        "smtp: outcome recorded at last",
                     );
                 }
                 // Nothing left to record: the delivery's new state stands
@@ -212,7 +213,10 @@ impl Client {
                 Ok(Ok(Some(m))) => m,
                 Ok(Ok(None)) => continue,
                 Ok(Err(e)) => {
-                    tracing::warn!(error = %e, "smtp: couldn't claim a delivery; not sent");
+                    tracing::warn!(
+                        event = "smtp.claim_failed", error = %e,
+                        "smtp: couldn't claim a delivery; not sent",
+                    );
                     continue;
                 }
                 Err(_) => return Err("the store stopped during a pass".into()),
@@ -247,21 +251,30 @@ impl Client {
             let retry_in = next.map(|n| n - done);
             match &result {
                 Attempt::Sent => {
-                    tracing::info!(message_id = m.message_id, to, attempt, "smtp: sent")
+                    tracing::info!(
+                        event = "smtp.sent",
+                        message_id = m.message_id,
+                        to,
+                        attempt,
+                        "smtp: sent",
+                    )
                 }
                 Attempt::Temporary(e) => {
                     tracing::warn!(
-                        message_id = m.message_id, to, attempt, retry_in_secs = retry_in,
-                        error = %e, state, "smtp: not sent",
+                        event = "smtp.not_sent", message_id = m.message_id, to, attempt,
+                        retry_in_secs = retry_in, error = %e, state, "smtp: not sent",
                     )
                 }
                 Attempt::Permanent(e) => {
-                    tracing::warn!(message_id = m.message_id, to, attempt, error = %e, "smtp: rejected")
+                    tracing::warn!(
+                        event = "smtp.rejected", message_id = m.message_id, to, attempt, error = %e,
+                        "smtp: rejected",
+                    )
                 }
                 Attempt::Unconfirmed(e) => {
                     tracing::warn!(
-                        message_id = m.message_id, to, attempt, retry_in_secs = retry_in,
-                        error = %e, state,
+                        event = "smtp.no_final_reply", message_id = m.message_id, to, attempt,
+                        retry_in_secs = retry_in, error = %e, state,
                         "smtp: no final reply after the whole message was sent; the peer may \
                          have it, so a retry may duplicate it",
                     );
@@ -271,9 +284,10 @@ impl Client {
             if self.record(&key, state, next, note.as_deref()).await == Recorded::Failed {
                 if matches!(result, Attempt::Sent) {
                     tracing::error!(
+                        event = "smtp.delivered_not_recorded",
                         message_id = m.message_id,
                         to,
-                        "smtp: delivered, but not recorded; it stays offered and won't be sent again"
+                        "smtp: delivered, but not recorded; it stays offered and won't be sent again",
                     );
                 }
                 self.lock_unrecorded().insert(key, (state, next, note));
@@ -340,16 +354,21 @@ impl Client {
             Ok(Ok(true)) => Recorded::Yes,
             Ok(Ok(false)) => {
                 tracing::warn!(
+                    event = "smtp.changed_in_flight",
                     message_id = id,
                     to = key.recipient.as_deref().unwrap_or(""),
                     state,
                     "smtp: outcome not recorded: the delivery changed while in flight (a sysop's \
-                     requeue or hold); its new state stands"
+                     requeue or hold); its new state stands",
                 );
                 Recorded::Superseded
             }
             Ok(Err(e)) => {
-                tracing::warn!(message_id = id, to = key.recipient.as_deref().unwrap_or(""), state, error = %e, "smtp: outcome not recorded");
+                tracing::warn!(
+                    event = "smtp.outcome_not_recorded", message_id = id,
+                    to = key.recipient.as_deref().unwrap_or(""), state, error = %e,
+                    "smtp: outcome not recorded",
+                );
                 Recorded::Failed
             }
             Err(_) => Recorded::Failed,
@@ -364,21 +383,22 @@ impl Client {
                     // The command that sends it again.
                     let command = format!("ferrite-bbs forward requeue {id} --to {to}");
                     tracing::error!(
-                        message_id = id, %to, %command,
-                        "smtp: delivery outcome unknown (stopped mid-delivery?); not resent"
+                        event = "smtp.outcome_unknown", message_id = id, %to, %command,
+                        "smtp: delivery outcome unknown (stopped mid-delivery?); not resent",
                     );
                 }
             }
             Err(e) => tracing::error!(
-                error = %e,
-                "smtp: couldn't check for deliveries whose outcome is unknown"
+                event = "smtp.outcome_check_failed", error = %e,
+                "smtp: couldn't check for deliveries whose outcome is unknown",
             ),
         }
         if let Ok(found) = self.unresolved().await {
             for u in found.iter().filter(|u| u.state != "offered") {
                 tracing::warn!(
-                    message_id = u.message_id, header_message_id = %u.msgid, to = %u.address,
-                    state = %u.state, error = u.unconfirmed.as_deref().unwrap_or(""),
+                    event = "smtp.unresolved_from_earlier", message_id = u.message_id,
+                    header_message_id = %u.msgid, to = %u.address, state = %u.state,
+                    error = u.unconfirmed.as_deref().unwrap_or(""),
                     "smtp: an earlier attempt got no final reply after the whole message was \
                      sent; the peer may have it. Listed by: ferrite-bbs forward unresolved",
                 );
@@ -391,6 +411,7 @@ impl Client {
                 Ok(_) => {
                     if let ferrite_core::trouble::Say::Recovered { after } = trouble.ok(now) {
                         tracing::info!(
+                            event = "smtp.queue_readable",
                             failed_for_secs = after.as_secs(),
                             "smtp: the outbound queue can be read again",
                         );
@@ -401,7 +422,8 @@ impl Client {
                         trouble.failed(now)
                     {
                         tracing::warn!(
-                            error = %e, failed_for_secs = since.as_secs(), repeats,
+                            event = "smtp.queue_unreadable", error = %e,
+                            failed_for_secs = since.as_secs(), repeats,
                             "smtp: outbound mail isn't being sent: the queue can't be read",
                         );
                     }

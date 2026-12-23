@@ -130,7 +130,8 @@ impl russh::server::Handler for Conn {
         match ferrite_mailbox::auth::verify_logged(store, "ssh", &peer, user, password).await {
             Some(u) => {
                 tracing::info!(
-                    peer = %self.peer, user = %u.login, method = "password", "ssh: logged in",
+                    event = "ssh.logged_in", peer = %self.peer, user = %u.login,
+                    method = "password", "ssh: logged in",
                 );
                 self.user = Some(u);
                 Ok(Auth::Accept)
@@ -159,7 +160,7 @@ impl russh::server::Handler for Conn {
         match self.user(user).await {
             Some(u) if self.has_key(&u, key.public_key).await => {
                 tracing::info!(
-                    peer = %self.peer, user = %u.login,
+                    event = "ssh.logged_in", peer = %self.peer, user = %u.login,
                     fingerprint = %key.public_key.fingerprint(HashAlg::Sha256), method = "key",
                     "ssh: logged in",
                 );
@@ -169,8 +170,8 @@ impl russh::server::Handler for Conn {
             _ => {
                 let fingerprint = key.public_key.fingerprint(HashAlg::Sha256);
                 tracing::info!(
-                    peer = %self.peer, login = user, fingerprint = %fingerprint,
-                    "ssh: key login refused",
+                    event = "ssh.key_login_refused", peer = %self.peer, login = user,
+                    fingerprint = %fingerprint, "ssh: key login refused",
                 );
                 Ok(Auth::reject())
             }
@@ -251,10 +252,19 @@ impl russh::server::Handler for Conn {
             let mut term = term;
             match ferrite_mailbox::run(&mut term, &cx, Identity::Account(user)).await {
                 Ok(Ended::Forwarding { login, .. }) => {
-                    tracing::info!(%peer, user = login, "ssh: forwarding isn't offered over SSH");
+                    tracing::info!(
+                        event = "ssh.forwarding_refused", %peer, user = login,
+                        "ssh: forwarding isn't offered over SSH",
+                    );
                 }
-                Ok(ended) => tracing::info!(%peer, reason = ended.reason(), "ssh: session ended"),
-                Err(e) => tracing::info!(%peer, error = %e, "ssh: session ended with an error"),
+                Ok(ended) => tracing::info!(
+                    event = "ssh.session_ended", %peer, reason = ended.reason(),
+                    "ssh: session ended",
+                ),
+                Err(e) => tracing::info!(
+                    event = "ssh.session_failed", %peer, error = %e,
+                    "ssh: session ended with an error",
+                ),
             }
             let _ = handle.exit_status_request(channel, 0).await;
             let _ = handle.eof(channel).await;
@@ -340,7 +350,10 @@ pub fn host_key(path: &Path) -> io::Result<PrivateKey> {
                 std::fs::create_dir_all(dir)?;
             }
             write_private(path, text.as_bytes())?;
-            tracing::info!(path = %path.display(), fingerprint = %key.fingerprint(HashAlg::Sha256), "ssh: made a host key");
+            tracing::info!(
+                event = "ssh.host_key_made", path = %path.display(),
+                fingerprint = %key.fingerprint(HashAlg::Sha256), "ssh: made a host key",
+            );
             Ok(key)
         }
         Err(e) => Err(e),

@@ -422,14 +422,17 @@ The daemon logs to standard error: under systemd, the journal
 (`journalctl -u ferrite-bbs`). `[log]` sets the level and the format, text
 or JSON.
 
-Every line is a message that names what happened, `component: event`
-(`forwarding: confirmed`, `login: failed`), and named fields: `peer` for a
+Every line is a message that says what happened, `component: what
+happened` (`forwarding: confirmed`, `login: failed`), and named fields,
+the first of them `event`, a stable name for the same thing
+(`forwarding.confirmed`, `login.failed`) for tools to key on. Then `peer` for a
 connection's far end, `user` for the account acting, `message_id` and `bid`
 for a message, `reason` and `error` for why, `outcome` (`ok` or `failed`)
 and `duration_ms` where something ends, other times in `_secs`. The same
 name always means the same thing, in every service; `docs/logging.md` lists
 them all. To follow a field in JSON: `journalctl -u ferrite-bbs -o cat | jq
-'select(.fields.bid == "1V4_Q1ABC")'`.
+'select(.fields.bid == "1V4_Q1ABC")'`, or to count failed logins: `jq
+'select(.fields.event == "login.failed")'`.
 
 **A message's history.** Every message has one line when it's stored
 (`message: stored`, or `message: held` with the reason), whichever way it

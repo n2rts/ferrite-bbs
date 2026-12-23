@@ -230,7 +230,10 @@ impl Server {
                     }
                     match self.authenticate(&mut io, &arg, peer).await? {
                         Some(user) => {
-                            tracing::info!(%peer, user = %user.login, "smtp: authenticated");
+                            tracing::info!(
+                                event = "smtp.authenticated", %peer, user = %user.login,
+                                "smtp: authenticated",
+                            );
                             authed = Some(user);
                             reply(io.get_mut(), "235 2.7.0 authenticated".into()).await?;
                         }
@@ -266,7 +269,10 @@ impl Server {
                             }
                             Ok(Some(fresh)) => authed = Some(fresh),
                             Ok(None) => {
-                                tracing::info!(%peer, user = %old.login, "smtp: account disabled or removed; authentication dropped");
+                                tracing::info!(
+                                    event = "smtp.revoked", %peer, user = %old.login,
+                                    "smtp: account disabled or removed; authentication dropped",
+                                );
                                 authed = None;
                                 reply(w, "530 5.7.0 this account is no longer active".into())
                                     .await?;
@@ -307,7 +313,10 @@ impl Server {
                             reply(io.get_mut(), "250 2.1.5 OK".into()).await?;
                         }
                         Err(why) => {
-                            tracing::info!(%peer, %from, to = %addr, reply = %why, "smtp: recipient refused");
+                            tracing::info!(
+                                event = "smtp.recipient_refused", %peer, %from, to = %addr,
+                                reply = %why, "smtp: recipient refused",
+                            );
                             reply(io.get_mut(), why).await?
                         }
                     }
@@ -525,18 +534,24 @@ impl Server {
                     match f {
                         ferrite_mailbox::Filed::Posted(p) => {
                             tracing::info!(
-                                to = %rc_dest_for_log(p), bid = %p.bid, "smtp: message accepted",
+                                event = "smtp.message_accepted", to = %rc_dest_for_log(p),
+                                bid = %p.bid, "smtp: message accepted",
                             )
                         }
                         ferrite_mailbox::Filed::Duplicate(b) => {
-                            tracing::info!(bid = %b, "smtp: duplicate; dropped")
+                            tracing::info!(
+                                event = "smtp.duplicate", bid = %b, "smtp: duplicate; dropped",
+                            )
                         }
                     }
                 }
                 "250 2.0.0 OK queued".into()
             }
             Ok(Err(e)) => {
-                tracing::warn!(error = %e, "smtp: delivery failed; nothing stored");
+                tracing::warn!(
+                    event = "smtp.delivery_failed", error = %e,
+                    "smtp: delivery failed; nothing stored",
+                );
                 format!("451 4.3.0 not delivered: {e}")
             }
             Err(_) => "451 4.3.0 not delivered: store unavailable".into(),

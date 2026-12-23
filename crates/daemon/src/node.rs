@@ -259,7 +259,10 @@ pub async fn start(
 ) -> Option<NodeHandle> {
     let call = Address::parse(nr.call.as_deref()?)?;
     if ports.is_empty() {
-        tracing::warn!("netrom: a node call is set but there are no [[axip]] ports");
+        tracing::warn!(
+            event = "netrom.no_ports",
+            "netrom: a node call is set but there are no [[axip]] ports",
+        );
         return None;
     }
     let params = NodeParams {
@@ -298,13 +301,19 @@ pub async fn start(
     let mut wanted: Vec<(&Axip, Address, Shared, SocketAddr)> = Vec::new();
     for p in ports {
         let Some(neighbor) = Address::parse(&p.neighbor) else {
-            tracing::error!(port = %p.name, neighbor = %p.neighbor, "axip: bad neighbor callsign; port skipped");
+            tracing::error!(
+                event = "axip.bad_neighbor", port = %p.name, neighbor = %p.neighbor,
+                "axip: bad neighbor callsign; port skipped",
+            );
             continue;
         };
         let (shared, peer) = match where_from(p).await {
             Ok(w) => w,
             Err(e) => {
-                tracing::error!(port = %p.name, error = %e, "axip: port failed to open");
+                tracing::error!(
+                    event = "axip.port_failed_to_open", port = %p.name, error = %e,
+                    "axip: port failed to open",
+                );
                 continue;
             }
         };
@@ -312,7 +321,7 @@ pub async fn start(
         // apart.
         if let Some((other, ..)) = wanted.iter().find(|(_, _, s, q)| *s == shared && *q == peer) {
             tracing::error!(
-                port = %p.name, other_port = %other.name, %peer,
+                event = "axip.duplicate_peer", port = %p.name, other_port = %other.name, %peer,
                 "axip: another port has this peer; port skipped",
             );
             continue;
@@ -331,7 +340,10 @@ pub async fn start(
             Ok(t) => sockets.push((shared.clone(), Arc::new(t), HashMap::new())),
             Err(e) => {
                 for (p, ..) in wanted.iter().filter(|(_, _, s, _)| s == shared) {
-                    tracing::error!(port = %p.name, error = %e, "axip: port failed to open");
+                    tracing::error!(
+                        event = "axip.port_failed_to_open", port = %p.name, error = %e,
+                        "axip: port failed to open",
+                    );
                 }
             }
         }
@@ -341,8 +353,8 @@ pub async fn start(
             continue;
         };
         tracing::info!(
-            port = %p.name, transport = p.kind.as_str(), peer = %p.peer, %neighbor,
-            "axip: port open",
+            event = "axip.port_open", port = %p.name, transport = p.kind.as_str(), peer = %p.peer,
+            %neighbor, "axip: port open",
         );
         let idx = driver.ports.len();
         by_peer.insert(peer, idx);
@@ -382,11 +394,15 @@ pub async fn start(
                     }
                     Ok(Received::Dropped { from, why }) => {
                         tracing::debug!(
-                            local = %shared, peer = %from, reason = why, "axip: dropped",
+                            event = "axip.dropped", local = %shared, peer = %from, reason = why,
+                            "axip: dropped",
                         )
                     }
                     Err(e) => {
-                        tracing::warn!(local = %shared, error = %e, "axip: receive failed");
+                        tracing::warn!(
+                            event = "axip.receive_failed", local = %shared, error = %e,
+                            "axip: receive failed",
+                        );
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                 }
@@ -515,7 +531,7 @@ impl Driver {
         let Some(&idx) = self.port_of.get(neighbor) else { return };
         let (transport, peer) = &self.ports[idx];
         if let Err(e) = transport.send_to(frame, *peer).await {
-            tracing::warn!(%neighbor, error = %e, "axip: send failed");
+            tracing::warn!(event = "axip.send_failed", %neighbor, error = %e, "axip: send failed");
         }
     }
 
@@ -580,8 +596,9 @@ impl Driver {
     async fn requested_broadcast(&mut self) {
         self.send_nodes().await;
         tracing::info!(
+            event = "netrom.nodes_broadcast_sent",
             neighbors = self.neighbors.len(),
-            "netrom: NODES broadcast sent (requested)"
+            "netrom: NODES broadcast sent (requested)",
         );
     }
 
@@ -615,7 +632,10 @@ impl Driver {
                 let known = self.neighbors.iter().any(|(n, _)| *n == f.source);
                 let recent =
                     self.poll_answered.is_some_and(|t| t.elapsed() < Duration::from_secs(60));
-                tracing::debug!(neighbor = %f.source, %alias, known, recent, "netrom: NODES poll");
+                tracing::debug!(
+                    event = "netrom.nodes_poll", neighbor = %f.source, %alias, known, recent,
+                    "netrom: NODES poll",
+                );
                 if known && !recent {
                     self.poll_answered = Some(tokio::time::Instant::now());
                     self.send_nodes().await;
@@ -624,7 +644,8 @@ impl Driver {
             }
             if let Some(nodes) = Nodes::decode(&f.info) {
                 tracing::debug!(
-                    neighbor = %f.source, entries = nodes.entries.len(), "netrom: NODES received",
+                    event = "netrom.nodes_received", neighbor = %f.source,
+                    entries = nodes.entries.len(), "netrom: NODES received",
                 );
                 self.port_of.entry(f.source.clone()).or_insert(port);
                 self.node.receive_nodes(&f.source, &nodes);
@@ -656,7 +677,12 @@ impl Driver {
             return;
         }
         self.busy = busy;
-        tracing::info!(backlog = queued, busy, "ax25: receiver busy changed");
+        tracing::info!(
+            event = "ax25.receiver_busy_changed",
+            backlog = queued,
+            busy,
+            "ax25: receiver busy changed",
+        );
         let now = Instant::now();
         let neighbors: Vec<Address> = self.links.keys().cloned().collect();
         for n in neighbors {
@@ -678,11 +704,16 @@ impl Driver {
                 Event::Transmit(f) => self.transmit(neighbor, &f).await,
                 Event::Data { pid: PID_NETROM, data } => received.push(data),
                 Event::Data { pid, .. } => {
-                    tracing::debug!(%neighbor, pid, "ax25: data that isn't NET/ROM; ignored")
+                    tracing::debug!(
+                        event = "ax25.not_netrom", %neighbor, pid,
+                        "ax25: data that isn't NET/ROM; ignored",
+                    )
                 }
-                Event::Connected => tracing::info!(%neighbor, "ax25: link up"),
+                Event::Connected => tracing::info!(
+                    event = "ax25.link_up", %neighbor, "ax25: link up",
+                ),
                 Event::Disconnected(why) => tracing::info!(
-                    %neighbor, reason = why, "ax25: link down",
+                    event = "ax25.link_down", %neighbor, reason = why, "ax25: link down",
                 ),
             }
         }
@@ -711,7 +742,10 @@ impl Driver {
                     Box::pin(self.on_link_events(&neighbor, evs)).await;
                 }
                 Out::Incoming { circuit, user, node } => {
-                    tracing::info!(circuit, %user, %node, "netrom: incoming circuit");
+                    tracing::info!(
+                        event = "netrom.incoming_circuit", circuit, %user, %node,
+                        "netrom: incoming circuit",
+                    );
                     let t = self.terminal(circuit, format!("netrom {user} via {node}"));
                     self.spawn_session(t, user);
                 }
@@ -734,7 +768,12 @@ impl Driver {
                     }
                 }
                 Out::Closed { circuit, reason } => {
-                    tracing::info!(circuit, reason, "netrom: circuit closed");
+                    tracing::info!(
+                        event = "netrom.circuit_closed",
+                        circuit,
+                        reason,
+                        "netrom: circuit closed",
+                    );
                     self.circuits.remove(&circuit);
                     if let Some((reply, _)) = self.connecting.remove(&circuit) {
                         let _ = reply.send(Err(reason.to_string()));
@@ -797,7 +836,10 @@ impl Driver {
                         crate::forward::answer(&mut t, &fwd, &login, &sid).await
                     }
                     ended => {
-                        tracing::info!(%user, reason = ended.reason(), "netrom: session ended")
+                        tracing::info!(
+                            event = "netrom.session_ended", %user, reason = ended.reason(),
+                            "netrom: session ended",
+                        )
                     }
                 }
                 Ok(())
@@ -822,7 +864,11 @@ impl Driver {
             },
             Cmd::Send { circuit, epoch, data } => {
                 if !self.current(circuit, epoch) {
-                    tracing::debug!(circuit, "netrom: data from an ended session; dropped");
+                    tracing::debug!(
+                        event = "netrom.data_after_end",
+                        circuit,
+                        "netrom: data from an ended session; dropped",
+                    );
                     return;
                 }
                 let outs = self.node.send(circuit, &data, now);

@@ -157,7 +157,9 @@ impl Forwarder {
         their_sid: &Sid,
     ) -> io::Result<Summary> {
         let b1 = t.binary() && their_sid.b1();
-        tracing::info!(%partner, sid = %their_sid, b1, "forwarding: answering");
+        tracing::info!(
+            event = "forwarding.answering", %partner, sid = %their_sid, b1, "forwarding: answering",
+        );
         let mut summary = Summary::default();
         if b1 {
             // The mailbox's prompt already went out with our SID; the caller
@@ -194,7 +196,9 @@ impl Forwarder {
         }
         let their_sid = their_sid.ok_or_else(closed)?;
         let b1 = t.binary() && their_sid.b1();
-        tracing::info!(%partner, sid = %their_sid, b1, "forwarding: calling");
+        tracing::info!(
+            event = "forwarding.calling", %partner, sid = %their_sid, b1, "forwarding: calling",
+        );
         t.write_text(&format!("{}\n", sid::ours_for(t.binary()))).await?;
         let mut summary = Summary::default();
         if b1 {
@@ -279,17 +283,26 @@ impl Forwarder {
             };
             let line = proposal.line();
             let bid = m.bid.clone().unwrap_or_default();
-            tracing::info!(%partner, proposal = %line, message_id = m.message_id, "forwarding: offered");
+            tracing::info!(
+                event = "forwarding.offered", %partner, proposal = %line, message_id = m.message_id,
+                "forwarding: offered",
+            );
             t.write_text(&format!("{line}\n")).await?;
             let reply = read_reply(t).await?.ok_or_else(closed)?;
             let reply_up = reply.trim().to_ascii_uppercase();
             let answer = |a: &str| {
-                tracing::info!(%partner, %bid, reply = %reply.trim(), answer = a, "forwarding: answered");
+                tracing::info!(
+                    event = "forwarding.answered", %partner, %bid, reply = %reply.trim(),
+                    answer = a, "forwarding: answered",
+                );
             };
             if reply_up.starts_with("OK") {
                 answer("accepted");
                 self.send_message(t, &m, partner).await?;
-                tracing::info!(%partner, %bid, bytes = m.raw.len(), "forwarding: transmitted");
+                tracing::info!(
+                    event = "forwarding.transmitted", %partner, %bid, bytes = m.raw.len(),
+                    "forwarding: transmitted",
+                );
                 // The prompt after /EX is the partner saying it has it; one
                 // that never comes (or a session cut off by its time limit
                 // while waiting) leaves the message queued.
@@ -311,7 +324,10 @@ impl Forwarder {
                 summary.declined_by_partner += 1;
                 if reply_up.starts_with("REJ") { "rejected" } else { "sent" }
             } else {
-                tracing::warn!(%partner, reply = %reply.trim(), "forwarding: unexpected reply; stopping");
+                tracing::warn!(
+                    event = "forwarding.unexpected_reply", %partner, reply = %reply.trim(),
+                    "forwarding: unexpected reply; stopping",
+                );
                 return Err(io::Error::other(format!("unexpected reply {:?}", reply.trim())));
             };
             let (id, p) = (m.message_id, partner.to_string());
@@ -389,17 +405,26 @@ impl Forwarder {
                 return Ok(Turn::Done);
             }
             let Some(p) = Proposal::parse(trimmed) else {
-                tracing::warn!(%partner, proposal = %trimmed, "forwarding: offer not understood");
+                tracing::warn!(
+                    event = "forwarding.offer_not_understood", %partner, proposal = %trimmed,
+                    "forwarding: offer not understood",
+                );
                 t.write_text("NO - not understood\n>\n").await?;
                 continue;
             };
             if let Some(why) = self.decline(&p, partner).await? {
-                tracing::info!(%partner, proposal = %trimmed, answer = "declined", reason = %why, "forwarding: offered to us");
+                tracing::info!(
+                    event = "forwarding.offered_to_us", %partner, proposal = %trimmed,
+                    answer = "declined", reason = %why, "forwarding: offered to us",
+                );
                 summary.declined_by_us += 1;
                 t.write_text(&format!("NO - {why}\n>\n")).await?;
                 continue;
             }
-            tracing::info!(%partner, proposal = %trimmed, answer = "accepted", "forwarding: offered to us");
+            tracing::info!(
+                event = "forwarding.offered_to_us", %partner, proposal = %trimmed,
+                answer = "accepted", "forwarding: offered to us",
+            );
             t.write_text("OK\n").await?;
             let subject = read(t).await?.ok_or_else(closed)?;
             let mut body = Vec::new();
@@ -554,15 +579,24 @@ impl Forwarder {
         match result {
             Ok(posted) => {
                 summary.received += 1;
-                tracing::info!(%partner, bid = %posted.bid, to = %p.to, "forwarding: received");
+                tracing::info!(
+                    event = "forwarding.received", %partner, bid = %posted.bid, to = %p.to,
+                    "forwarding: received",
+                );
                 Ok(Receipt::Stored)
             }
             Err(PostError::DuplicateBid(b)) => {
-                tracing::info!(%partner, bid = %b, "forwarding: duplicate on arrival; dropped");
+                tracing::info!(
+                    event = "forwarding.duplicate_on_arrival", %partner, bid = %b,
+                    "forwarding: duplicate on arrival; dropped",
+                );
                 Ok(Receipt::Duplicate)
             }
             Err(e) => {
-                tracing::warn!(%partner, error = %e, to = %p.to, "forwarding: received message not stored");
+                tracing::warn!(
+                    event = "forwarding.received_message_not_stored", %partner, error = %e,
+                    to = %p.to, "forwarding: received message not stored",
+                );
                 Ok(Receipt::Failed(e.to_string()))
             }
         }
@@ -681,8 +715,9 @@ impl Unconfirmed {
                         let e = io::Error::other(e);
                         for (id, bid) in &sent {
                             tracing::error!(
-                                %partner, %bid, message_id = id, error = %e,
-                                "forwarding: delivered, but not recorded as sent; it stays queued"
+                                event = "forwarding.delivered_not_recorded", %partner, %bid,
+                                message_id = id, error = %e,
+                                "forwarding: delivered, but not recorded as sent; it stays queued",
                             );
                         }
                         return Err(e);
@@ -691,14 +726,18 @@ impl Unconfirmed {
                 let mut recorded = 0;
                 for ((id, bid), n) in sent.iter().zip(rows) {
                     if n > 0 {
-                        tracing::info!(%partner, %bid, message_id = id, "forwarding: confirmed");
+                        tracing::info!(
+                            event = "forwarding.confirmed", %partner, %bid, message_id = id,
+                            "forwarding: confirmed",
+                        );
                         recorded += 1;
                     } else {
                         // Its queue entry was held (or removed) meanwhile. If
                         // it's released, the partner declines it by its BID.
                         tracing::warn!(
-                            %partner, %bid, message_id = id,
-                            "forwarding: delivered, but held or removed meanwhile; not recorded as sent"
+                            event = "forwarding.delivered_held_meanwhile", %partner, %bid,
+                            message_id = id,
+                            "forwarding: delivered, but held or removed meanwhile; not recorded as sent",
                         );
                     }
                 }
@@ -718,8 +757,8 @@ impl Drop for Unconfirmed {
         let why = self.why.as_deref().unwrap_or("the session was cut off");
         for (id, bid) in &self.sent {
             tracing::warn!(
-                partner = %self.partner, %bid, message_id = id, error = why,
-                "forwarding: unconfirmed; it stays queued"
+                event = "forwarding.unconfirmed", partner = %self.partner, %bid, message_id = id,
+                error = why, "forwarding: unconfirmed; it stays queued",
             );
         }
     }

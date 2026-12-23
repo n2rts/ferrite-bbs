@@ -158,12 +158,15 @@ impl Tls {
             }
             match self.reload_if_changed() {
                 Ok(true) => tracing::info!(
-                    path = %self.cert.display(), fingerprint = %self.fingerprint(),
-                    "tls: certificate reloaded",
+                    event = "tls.certificate_reloaded", path = %self.cert.display(),
+                    fingerprint = %self.fingerprint(), "tls: certificate reloaded",
                 ),
                 Ok(false) => {}
                 Err(e) => {
-                    tracing::warn!(error = %e, "tls: new certificate files don't load; keeping the old one")
+                    tracing::warn!(
+                        event = "tls.reload_failed", error = %e,
+                        "tls: new certificate files don't load; keeping the old one",
+                    )
                 }
             }
         }

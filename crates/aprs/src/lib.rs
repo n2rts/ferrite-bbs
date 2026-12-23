@@ -118,9 +118,13 @@ pub async fn run(cfg: Config, call: String, passcode: i32, mut stop: watch::Rece
         let session = connect_and_serve(&cfg, &server, &call, passcode, stop.clone(), &mut log);
         tokio::select! {
             result = session => match result {
-                Ok(()) => tracing::info!(target = %server, "aprs-is: connection closed"),
+                Ok(()) => tracing::info!(
+                    event = "aprs_is.connection_closed", target = %server,
+                    "aprs-is: connection closed",
+                ),
                 Err(e) => tracing::warn!(
-                    target = %server, error = %e, "aprs-is: connection failed",
+                    event = "aprs_is.connection_failed", target = %server, error = %e,
+                    "aprs-is: connection failed",
                 ),
             },
             () = stopped(&mut stop) => return,
@@ -151,7 +155,7 @@ async fn connect_and_serve(
     let mut r = BufReader::new(r);
     w.write_all(format!("{}\r\n", login_line(call, passcode, cfg.filter.as_deref())).as_bytes())
         .await?;
-    tracing::info!(target = %server, %call, "aprs-is: login sent");
+    tracing::info!(event = "aprs_is.login_sent", target = %server, %call, "aprs-is: login sent");
 
     // Beacons go only once the server says this login is verified, on this
     // connection: an unverified login is receive-only (F68).
@@ -171,7 +175,10 @@ async fn connect_and_serve(
                 if let Some(c) = text.strip_prefix('#') {
                     match logresp(c, call) {
                         Some(true) => {
-                            tracing::info!(reply = %c.trim(), "aprs-is: login verified");
+                            tracing::info!(
+                                event = "aprs_is.login_verified", reply = %c.trim(),
+                                "aprs-is: login verified",
+                            );
                             if !verified {
                                 verified = true;
                                 next_beacon = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -180,12 +187,15 @@ async fn connect_and_serve(
                         Some(false) => {
                             if wants_beacons {
                                 tracing::warn!(
-                                    reply = %c.trim(),
+                                    event = "aprs_is.login_not_verified", reply = %c.trim(),
                                     "aprs-is: login not verified (check the passcode); \
-                                     receive-only, no beacons"
+                                     receive-only, no beacons",
                                 );
                             } else {
-                                tracing::info!(reply = %c.trim(), "aprs-is: receive-only login");
+                                tracing::info!(
+                                    event = "aprs_is.receive_only_login", reply = %c.trim(),
+                                    "aprs-is: receive-only login",
+                                );
                             }
                             verified = false;
                         }
@@ -202,7 +212,7 @@ async fn connect_and_serve(
                 if let Some(status) = &cfg.beacon.status {
                     w.write_all(format!("{}\r\n", packet(call, &format!(">{status}"))).as_bytes()).await?;
                 }
-                tracing::debug!(%call, "aprs-is: beacon sent");
+                tracing::debug!(event = "aprs_is.beacon_sent", %call, "aprs-is: beacon sent");
                 next_beacon = tokio::time::Instant::now() + interval;
             }
             () = stopped(&mut stop) => return Ok(()),
@@ -266,8 +276,8 @@ impl PacketLog {
             Ok(()) => {
                 if let ferrite_core::trouble::Say::Recovered { after } = self.rotation.ok(now) {
                     tracing::info!(
-                        path = %path.display(), failed_for_secs = after.as_secs(),
-                        "aprs-is: the packet log rotates again",
+                        event = "aprs_is.packet_log_rotates", path = %path.display(),
+                        failed_for_secs = after.as_secs(), "aprs-is: the packet log rotates again",
                     );
                 }
             }
@@ -276,8 +286,9 @@ impl PacketLog {
                     self.rotation.failed(now)
                 {
                     tracing::warn!(
-                        path = %path.display(), error = %e, failed_for_secs = since.as_secs(),
-                        repeats, "aprs-is: the packet log can't be rotated; it keeps growing",
+                        event = "aprs_is.packet_log_rotate_failed", path = %path.display(),
+                        error = %e, failed_for_secs = since.as_secs(), repeats,
+                        "aprs-is: the packet log can't be rotated; it keeps growing",
                     );
                 }
             }
@@ -286,7 +297,8 @@ impl PacketLog {
             Ok(()) => {
                 if let ferrite_core::trouble::Say::Recovered { after } = self.trouble.ok(now) {
                     tracing::info!(
-                        path = %path.display(), packets = std::mem::take(&mut self.dropped_now),
+                        event = "aprs_is.packet_log_works", path = %path.display(),
+                        packets = std::mem::take(&mut self.dropped_now),
                         failed_for_secs = after.as_secs(), "aprs-is: the packet log works again",
                     );
                 }
@@ -298,8 +310,8 @@ impl PacketLog {
                     self.trouble.failed(now)
                 {
                     tracing::warn!(
-                        path = %path.display(), operation = op, error = %e,
-                        failed_for_secs = since.as_secs(), repeats,
+                        event = "aprs_is.packet_log_failed", path = %path.display(), operation = op,
+                        error = %e, failed_for_secs = since.as_secs(), repeats,
                         "aprs-is: packets aren't being logged",
                     );
                 }

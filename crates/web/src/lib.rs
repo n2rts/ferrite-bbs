@@ -260,11 +260,17 @@ impl Web {
                             // when it ends; the connection's travels with it
                             // to the server and lasts as long as it does.
                             let Some(place) = places.try_admit() else {
-                                tracing::debug!(%peer, "https: refused, too many connections");
+                                tracing::debug!(
+                                    event = "https.refused_connections", %peer,
+                                    "https: refused, too many connections",
+                                );
                                 continue;
                             };
                             let Some(shaking) = handshaking.try_admit() else {
-                                tracing::debug!(%peer, "https: refused, too many handshakes");
+                                tracing::debug!(
+                                    event = "https.refused_handshakes", %peer,
+                                    "https: refused, too many handshakes",
+                                );
                                 continue;
                             };
                             let (tls, tx) = (tls.clone(), tx.clone());
@@ -275,12 +281,17 @@ impl Web {
                                     Ok(s) => {
                                         let _ = tx.send((Ticketed { io: s, _place: place }, peer)).await;
                                     }
-                                    Err(e) => tracing::debug!(%peer, error = %e, "https: TLS handshake failed"),
+                                    Err(e) => tracing::debug!(
+                                        event = "https.tls_handshake_failed", %peer, error = %e,
+                                        "https: TLS handshake failed",
+                                    ),
                                 }
                             });
                         }
                         Err(e) => {
-                            tracing::warn!(error = %e, "https: accept failed");
+                            tracing::warn!(
+                                event = "https.accept_failed", error = %e, "https: accept failed",
+                            );
                             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                         }
                     },
@@ -408,10 +419,13 @@ impl axum::serve::Listener for PlainListener {
                         let _ = io.set_nodelay(true);
                         return (Ticketed { io, _place: place }, peer);
                     }
-                    None => tracing::debug!(%peer, "http: refused, too many connections"),
+                    None => tracing::debug!(
+                        event = "http.refused_connections", %peer,
+                        "http: refused, too many connections",
+                    ),
                 },
                 Err(e) => {
-                    tracing::warn!(error = %e, "http: accept failed");
+                    tracing::warn!(event = "http.accept_failed", error = %e, "http: accept failed");
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
             }
@@ -610,7 +624,7 @@ async fn login(
         Ok(u) => u,
         Err(ferrite_mailbox::auth::Denied::Unavailable(e)) => {
             tracing::error!(
-                service = "web", %peer, login, error = %e,
+                event = "login.store_unavailable", service = "web", %peer, login, error = %e,
                 "login: can't check: the account store didn't answer",
             );
             return (StatusCode::SERVICE_UNAVAILABLE, "can't check logins just now")
@@ -635,7 +649,7 @@ async fn login(
         expires: Instant::now() + SESSION_LIFETIME,
     };
     web.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(token.clone(), session);
-    tracing::info!(%peer, user = %u.login, "web: logged in");
+    tracing::info!(event = "web.logged_in", %peer, user = %u.login, "web: logged in");
     let cookie = format!(
         "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
         SESSION_LIFETIME.as_secs()
@@ -1146,7 +1160,9 @@ async fn kill(
     }
     match web.store(move |s| s.transaction(|tx| tx.kill(id, n))).await {
         Ok(_) => {
-            tracing::info!(user = %me.login, area = %name, messages = n, "web: killed");
+            tracing::info!(
+                event = "web.killed", user = %me.login, area = %name, messages = n, "web: killed",
+            );
             Redirect::to(&format!("/area/{}", seg(&name))).into_response()
         }
         Err(r) => r,
@@ -1343,11 +1359,15 @@ async fn held_action(State(web): State<Web>, headers: HeaderMap, body: String) -
             for (area_id, uid, released) in done {
                 match released {
                     None => {
-                        tracing::info!(user = %me.login, area_id, uid, "web: held message killed")
+                        tracing::info!(
+                            event = "web.held_message_killed", user = %me.login, area_id, uid,
+                            "web: held message killed",
+                        )
                     }
                     Some(r) => tracing::info!(
-                        user = %me.login, area_id, message_id = r.message_id,
-                        was_uid = r.was_uid, uid = r.uid, "web: held message released"
+                        event = "web.held_message_released", user = %me.login, area_id,
+                        message_id = r.message_id, was_uid = r.was_uid, uid = r.uid,
+                        "web: held message released",
                     ),
                 }
             }

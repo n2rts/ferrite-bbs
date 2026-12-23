@@ -329,7 +329,10 @@ impl State {
         if let Some(l) = self.locals.get(&id)
             && l.tx.try_send(event).is_err()
         {
-            tracing::debug!(nick = %l.who.nick, "convers: event dropped for a slow session");
+            tracing::debug!(
+                event = "convers.event_dropped", nick = %l.who.nick,
+                "convers: event dropped for a slow session",
+            );
         }
     }
 
@@ -718,7 +721,10 @@ impl Hub {
         match line {
             Line::Ping => return Some(Line::Pong),
             Line::Host { name, software, .. } => {
-                tracing::info!(hub = %name, %software, "convers: hub identified");
+                tracing::info!(
+                    event = "convers.hub_identified", hub = %name, %software,
+                    "convers: hub identified",
+                );
                 if let Some(l) = st.link.as_mut() {
                     l.peer = Some(name);
                 }
@@ -793,7 +799,10 @@ impl Hub {
                     .map(|(id, _)| *id)
                     .collect();
                 if ids.is_empty() {
-                    tracing::debug!(nick = %to, "convers: private message for no one here");
+                    tracing::debug!(
+                        event = "convers.private_unaddressed", nick = %to,
+                        "convers: private message for no one here",
+                    );
                 }
                 for id in ids {
                     st.deliver(
@@ -816,7 +825,8 @@ impl Hub {
                 let at = (time, host.to_ascii_lowercase());
                 if c.topic_at.as_ref().is_some_and(|last| at <= *last) {
                     tracing::debug!(
-                        channel, topic_time = time, %host, "convers: older topic ignored",
+                        event = "convers.older_topic_ignored", channel, topic_time = time, %host,
+                        "convers: older topic ignored",
                     );
                     return None;
                 }
@@ -857,7 +867,9 @@ impl Hub {
                 st.dests.insert(node, Dest { n, software, hops, via });
             }
             Line::Pong => {}
-            Line::Other(s) => tracing::debug!(line = %s, "convers: line not understood"),
+            Line::Other(s) => tracing::debug!(
+                event = "convers.line_not_understood", line = %s, "convers: line not understood",
+            ),
         }
         None
     }

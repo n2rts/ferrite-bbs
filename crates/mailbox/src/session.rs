@@ -175,13 +175,18 @@ pub async fn run<T: Terminal>(t: &mut T, cx: &Context, identity: Identity) -> io
     };
     let id = cx.next_id.fetch_add(1, Ordering::Relaxed);
     lock(&cx.online).insert(id, user.login.clone());
-    tracing::info!(user = %user.login, peer = %t.peer(), "mailbox: logged in");
+    tracing::info!(
+        event = "mailbox.logged_in", user = %user.login, peer = %t.peer(), "mailbox: logged in",
+    );
     // Interactive output is paged, and the transport may echo and edit lines
     // itself. A BBS logging in to forward gets neither.
     let setting = if user.has_role("bbs") {
         // A partner set for FBB's B1 over telnet is offered B1 in the SID.
         if cx.routes.get().b1_over_telnet(&user.login) && !t.binary() && t.allow_binary() {
-            tracing::info!(user = %user.login, "mailbox: B1 over telnet, FBB's way");
+            tracing::info!(
+                event = "mailbox.b1_over_telnet", user = %user.login,
+                "mailbox: B1 over telnet, FBB's way",
+            );
         }
         Some(0)
     } else {
@@ -503,7 +508,10 @@ impl<'a> Session<'a> {
                 let changed = fresh.roles != self.user.roles;
                 self.user = fresh;
                 if changed {
-                    tracing::info!(user = %self.user.login, roles = %self.user.roles, "mailbox: roles changed during the session");
+                    tracing::info!(
+                        event = "mailbox.roles_changed_in_session", user = %self.user.login,
+                        roles = %self.user.roles, "mailbox: roles changed during the session",
+                    );
                     let (uid, area) = (self.user.id, self.area.clone());
                     let kind = self
                         .read_store(move |s| {
@@ -525,7 +533,10 @@ impl<'a> Session<'a> {
                 Ok(None)
             }
             Ok(None) => {
-                tracing::info!(user = %self.user.login, "mailbox: account disabled or removed; session ended");
+                tracing::info!(
+                    event = "mailbox.revoked", user = %self.user.login,
+                    "mailbox: account disabled or removed; session ended",
+                );
                 t.write_text("This account is no longer active. 73.\n").await?;
                 Ok(Some(Flow::End(Ended::Revoked)))
             }
@@ -1022,8 +1033,9 @@ impl<'a> Session<'a> {
                 // How it came in (the stored origin names only the account):
                 // the peer says telnet, plain TCP, SSH, or the radio call.
                 tracing::info!(
-                    user = %self.user.login, via = self.via.name(), peer = %t.peer(),
-                    message_id = p.message_id, bid = %p.bid, "mailbox: message entered",
+                    event = "mailbox.message_entered", user = %self.user.login,
+                    via = self.via.name(), peer = %t.peer(), message_id = p.message_id,
+                    bid = %p.bid, "mailbox: message entered",
                 );
                 let mut msg = format!("Message queued, BID {}.", p.bid);
                 if let Some(h) = p.filings.iter().find_map(|f| f.hold.as_ref()) {
@@ -1103,9 +1115,9 @@ impl<'a> Session<'a> {
             // Each as it's done: a later one failing doesn't hide it.
             if killed {
                 tracing::info!(
-                    user = %self.user.login, area = %self.area, uid = n,
+                    event = "mailbox.killed", user = %self.user.login, area = %self.area, uid = n,
                     message_id = e.message_id, bid = e.bid.as_deref().unwrap_or(""),
-                    "mailbox: killed"
+                    "mailbox: killed",
                 );
             }
             let _ = writeln!(
@@ -1138,7 +1150,10 @@ impl<'a> Session<'a> {
         })
         .await?;
         if n > 0 {
-            tracing::info!(user = %self.user.login, area = %self.area, uids = ?uids, "mailbox: killed the read ones (KM)");
+            tracing::info!(
+                event = "mailbox.killed_read", user = %self.user.login, area = %self.area,
+                uids = ?uids, "mailbox: killed the read ones (KM)",
+            );
         }
         t.write_text(&format!("{n} read message{} killed.\n", if n == 1 { "" } else { "s" })).await
     }
@@ -1216,7 +1231,10 @@ impl<'a> Session<'a> {
             })
             .await?;
         if done {
-            tracing::info!(user = %self.user.login, account = %login, "mailbox: password changed");
+            tracing::info!(
+                event = "mailbox.password_changed", user = %self.user.login, account = %login,
+                "mailbox: password changed",
+            );
         }
         t.write_text(if done { "Password changed.\n" } else { "No such user.\n" }).await
     }
@@ -1316,9 +1334,15 @@ impl<'a> Session<'a> {
         if !refiled.is_empty() {
             let (user, area) = (&self.user.login, &self.area);
             if copy {
-                tracing::info!(%user, %area, to_area = %target, uids = ?refiled, "mailbox: copied");
+                tracing::info!(
+                    event = "mailbox.copied", %user, %area, to_area = %target, uids = ?refiled,
+                    "mailbox: copied",
+                );
             } else {
-                tracing::info!(%user, %area, to_area = %target, uids = ?refiled, "mailbox: moved");
+                tracing::info!(
+                    event = "mailbox.moved", %user, %area, to_area = %target, uids = ?refiled,
+                    "mailbox: moved",
+                );
             }
         }
         let mut out = String::new();
@@ -1369,8 +1393,8 @@ impl<'a> Session<'a> {
             .await?;
         if done > 0 {
             tracing::info!(
-                user = %self.user.login, area = %self.area, uids = ?picked, messages = done,
-                %reason, "mailbox: held",
+                event = "mailbox.held", user = %self.user.login, area = %self.area, uids = ?picked,
+                messages = done, %reason, "mailbox: held",
             );
         }
         t.write_text(&format!("{done} of {n} held.\n")).await
@@ -1414,8 +1438,8 @@ impl<'a> Session<'a> {
     fn log_released(&self, released: &[ferrite_store::Released]) {
         for r in released {
             tracing::info!(
-                user = %self.user.login, area = %self.area, message_id = r.message_id,
-                was_uid = r.was_uid, uid = r.uid, "mailbox: released"
+                event = "mailbox.released", user = %self.user.login, area = %self.area,
+                message_id = r.message_id, was_uid = r.was_uid, uid = r.uid, "mailbox: released",
             );
         }
     }
@@ -1523,14 +1547,20 @@ impl<'a> Session<'a> {
         match crate::totp::check(&self.cx.store, self.user.id, &code, now).await {
             Ok(crate::totp::Checked::Accepted) => {
                 self.unlocked = true;
-                tracing::info!(user = %login, %peer, "mailbox: sysop commands unlocked by one-time code");
+                tracing::info!(
+                    event = "mailbox.sysop_unlocked", user = %login, %peer,
+                    "mailbox: sysop commands unlocked by one-time code",
+                );
                 t.write_text("Sysop commands unlocked for this session.\n").await?;
                 // Take the account with sysop now, so the next prompt shows it.
                 return self.refresh_account(t).await;
             }
             Ok(crate::totp::Checked::Refused) => {
                 self.wrong_codes += 1;
-                tracing::warn!(user = %login, %peer, "mailbox: wrong one-time code for SYSOP");
+                tracing::warn!(
+                    event = "mailbox.sysop_wrong_code", user = %login, %peer,
+                    "mailbox: wrong one-time code for SYSOP",
+                );
                 if self.wrong_codes >= WRONG_CODES_PER_SESSION {
                     t.write_text("Too many wrong codes. 73.\n").await?;
                     return Ok(Some(Flow::End(Ended::LoginFailed)));
@@ -1538,7 +1568,10 @@ impl<'a> Session<'a> {
                 t.write_text("That code isn't right.\n").await?;
             }
             Ok(crate::totp::Checked::Locked(until)) => {
-                tracing::warn!(user = %login, %peer, until, "mailbox: one-time codes locked for SYSOP");
+                tracing::warn!(
+                    event = "mailbox.sysop_locked", user = %login, %peer, until,
+                    "mailbox: one-time codes locked for SYSOP",
+                );
                 t.write_text(&format!(
                     "Too many wrong codes: they're refused for this account until {}.\n",
                     fmt_date(Some(until))
@@ -1601,7 +1634,10 @@ impl<'a> Session<'a> {
                      Then type TOTP and the code the app shows, to finish.\n",
                     totp::grouped(&totp::base32(&secret))
                 );
-                tracing::info!(user = %self.user.login, "mailbox: one-time code setup started");
+                tracing::info!(
+                    event = "mailbox.one_time_code_setup_started", user = %self.user.login,
+                    "mailbox: one-time code setup started",
+                );
                 // All at once: a more-prompt part way would split the code.
                 t.suspend_paging(true);
                 let written = t.write_text(&out).await;
@@ -1621,7 +1657,10 @@ impl<'a> Session<'a> {
                 match totp::check(&self.cx.store, id, &code, now).await {
                     Ok(totp::Checked::Accepted) => {
                         self.store(move |s| s.transaction(|tx| tx.totp_remove(id))).await?;
-                        tracing::info!(user = %self.user.login, "mailbox: one-time codes removed");
+                        tracing::info!(
+                            event = "mailbox.one_time_codes_removed", user = %self.user.login,
+                            "mailbox: one-time codes removed",
+                        );
                         t.write_text("One-time codes removed: sysop commands over radio are off.\n")
                             .await
                     }
@@ -1641,7 +1680,10 @@ impl<'a> Session<'a> {
             }
             Some(_) => match totp::confirm(&self.cx.store, id, rest, now).await {
                 Ok(totp::Confirmed::Done) => {
-                    tracing::info!(user = %self.user.login, "mailbox: one-time codes set up");
+                    tracing::info!(
+                        event = "mailbox.one_time_codes_set_up", user = %self.user.login,
+                        "mailbox: one-time codes set up",
+                    );
                     t.write_text(
                         "One-time codes are set up. Over radio, SYSOP and a code unlock sysop \
                          commands.\n",
@@ -1709,7 +1751,10 @@ impl<'a> Session<'a> {
             })
             .await?;
         if done {
-            tracing::info!(user = %self.user.login, account = %login, %roles, "mailbox: roles changed");
+            tracing::info!(
+                event = "mailbox.roles_changed", user = %self.user.login, account = %login, %roles,
+                "mailbox: roles changed",
+            );
             t.write_text(&format!("Roles of {login}: {roles}.\n")).await
         } else {
             t.write_text("No such user.\n").await
@@ -1734,15 +1779,16 @@ impl<'a> Session<'a> {
                 let (user, host) = g.target.split_once('@').unwrap_or(("", g.target.as_str()));
                 let addr = if host.contains(':') { host.to_string() } else { format!("{host}:79") };
                 tracing::info!(
-                    user = %self.user.login, gateway = %g.name, target = %addr,
-                    "mailbox: gateway (finger)",
+                    event = "mailbox.gateway_finger", user = %self.user.login, gateway = %g.name,
+                    target = %addr, "mailbox: gateway (finger)",
                 );
                 t.write_text(&format!("Trying {addr}...\n")).await?;
                 match finger(&addr, user).await {
                     Ok(text) => t.write_raw(&text).await?,
                     Err(e) => {
                         tracing::info!(
-                            user = %self.user.login, gateway = %g.name, target = %addr, error = %e,
+                            event = "mailbox.gateway_failed", user = %self.user.login,
+                            gateway = %g.name, target = %addr, error = %e,
                             "mailbox: gateway failed",
                         );
                         t.write_text(&format!("{}: {e}\n", g.name)).await?
@@ -1757,8 +1803,8 @@ impl<'a> Session<'a> {
                     format!("{}:23", g.target)
                 };
                 tracing::info!(
-                    user = %self.user.login, gateway = %g.name, target = %addr,
-                    "mailbox: gateway (telnet)",
+                    event = "mailbox.gateway_telnet", user = %self.user.login, gateway = %g.name,
+                    target = %addr, "mailbox: gateway (telnet)",
                 );
                 t.write_text(&format!("Trying {addr}...\n")).await?;
                 let connect = tokio::time::timeout(
@@ -1783,15 +1829,17 @@ impl<'a> Session<'a> {
                     }
                     Ok(Err(e)) => {
                         tracing::info!(
-                            user = %self.user.login, gateway = %g.name, target = %addr, error = %e,
+                            event = "mailbox.gateway_failed", user = %self.user.login,
+                            gateway = %g.name, target = %addr, error = %e,
                             "mailbox: gateway failed",
                         );
                         t.write_text(&format!("{}: {e}\n", g.name)).await
                     }
                     Err(_) => {
                         tracing::info!(
-                            user = %self.user.login, gateway = %g.name, target = %addr,
-                            error = "timed out", "mailbox: gateway failed",
+                            event = "mailbox.gateway_failed", user = %self.user.login,
+                            gateway = %g.name, target = %addr, error = "timed out",
+                            "mailbox: gateway failed",
                         );
                         t.write_text(&format!("{}: timed out\n", g.name)).await
                     }

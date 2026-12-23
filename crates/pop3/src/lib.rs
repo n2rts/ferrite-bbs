@@ -180,7 +180,10 @@ impl Server {
                             Ok(m) => {
                                 let (count, size) = totals(&m);
                                 who = u.to_uppercase();
-                                tracing::info!(%peer, user = %who, messages = count, "pop3: logged in");
+                                tracing::info!(
+                                    event = "pop3.logged_in", %peer, user = %who, messages = count,
+                                    "pop3: logged in",
+                                );
                                 mbox = Some(m);
                                 send(
                                     io.get_mut(),
@@ -189,7 +192,10 @@ impl Server {
                                 .await?;
                             }
                             Err(Refused::InUse) => {
-                                tracing::info!(%peer, user = %u, "pop3: mailbox in use by another session");
+                                tracing::info!(
+                                    event = "pop3.in_use", %peer, user = %u,
+                                    "pop3: mailbox in use by another session",
+                                );
                                 send(
                                     io.get_mut(),
                                     "-ERR [IN-USE] mailbox in use by another session",
@@ -225,7 +231,10 @@ impl Server {
                 match ferrite_mailbox::auth::current(&self.store, &mb.user).await {
                     Ok(Some(fresh)) => mb.user = fresh,
                     Ok(None) => {
-                        tracing::info!(user = %mb.user.login, "pop3: account disabled or removed; session ended");
+                        tracing::info!(
+                            event = "pop3.revoked", user = %mb.user.login,
+                            "pop3: account disabled or removed; session ended",
+                        );
                         send(io.get_mut(), "-ERR [AUTH] this account is no longer active").await?;
                         return Ok(());
                     }
@@ -308,8 +317,8 @@ impl Server {
                             .await;
                         if !matches!(marked, Ok(Ok(_))) {
                             tracing::warn!(
-                                user = %mb.user.login, area_id = area, uid,
-                                "pop3: retrieved, but not marked read",
+                                event = "pop3.not_marked_read", user = %mb.user.login,
+                                area_id = area, uid, "pop3: retrieved, but not marked read",
                             );
                         }
                     }
@@ -352,12 +361,18 @@ impl Server {
                             })
                             .await;
                         if !matches!(result, Ok(Ok(()))) {
-                            tracing::warn!(%peer, user = %who, messages = n, "pop3: deletions not made");
+                            tracing::warn!(
+                                event = "pop3.deletions_not_made", %peer, user = %who, messages = n,
+                                "pop3: deletions not made",
+                            );
                             send(io.get_mut(), "-ERR some messages weren't deleted").await?;
                             return Ok(());
                         }
                         // DELE kills in the BBS.
-                        tracing::info!(%peer, user = %who, messages = n, "pop3: deleted (killed)");
+                        tracing::info!(
+                            event = "pop3.deleted", %peer, user = %who, messages = n,
+                            "pop3: deleted (killed)",
+                        );
                     }
                     send(io.get_mut(), &format!("+OK bye ({n} deleted)")).await?;
                     return Ok(());

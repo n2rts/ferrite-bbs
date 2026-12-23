@@ -59,7 +59,10 @@ fn handle(request: &str, registry: &Registry) -> Response {
             match registry.kick(partner) {
                 Ok(()) => {
                     // The session's own lines say how it went.
-                    tracing::info!(partner = %who, "admin: forwarding kick requested");
+                    tracing::info!(
+                        event = "admin.forwarding_kick_requested", partner = %who,
+                        "admin: forwarding kick requested",
+                    );
                     Response::Ok {
                         message: format!(
                             "asked the scheduler to forward to {who} now; `status` shows the result"
@@ -67,7 +70,10 @@ fn handle(request: &str, registry: &Registry) -> Response {
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(partner = %who, error = %e, "admin: forwarding kick refused");
+                    tracing::warn!(
+                        event = "admin.forwarding_kick_refused", partner = %who, error = %e,
+                        "admin: forwarding kick refused",
+                    );
                     Response::Error { message: e }
                 }
             }
@@ -79,17 +85,23 @@ fn handle(request: &str, registry: &Registry) -> Response {
         // Queued for the node, which logs the sending itself.
         Ok(Request::NodesBroadcast) => match registry.broadcast() {
             Ok(()) => {
-                tracing::info!("admin: NODES broadcast requested");
+                tracing::info!(
+                    event = "admin.nodes_broadcast_requested",
+                    "admin: NODES broadcast requested",
+                );
                 Response::Ok { message: "NODES broadcast requested".into() }
             }
             Err(e) => {
-                tracing::warn!(error = %e, "admin: NODES broadcast refused");
+                tracing::warn!(
+                    event = "admin.nodes_broadcast_refused", error = %e,
+                    "admin: NODES broadcast refused",
+                );
                 Response::Error { message: e.into() }
             }
         },
         Ok(Request::Audit { what, by, changes }) => {
             tracing::info!(
-                command = %what, local_user = %by, changes = ?changes,
+                event = "admin.cli_change", command = %what, local_user = %by, changes = ?changes,
                 "admin: changed from the command line",
             );
             Response::Ok { message: "logged".into() }
@@ -129,7 +141,10 @@ where
 {
     tokio::spawn(async move {
         if let Err(e) = serve_connection(stream, registry).await {
-            tracing::debug!(error = %e, "admin: connection ended with an error");
+            tracing::debug!(
+                event = "admin.connection_failed", error = %e,
+                "admin: connection ended with an error",
+            );
         }
     });
 }
@@ -228,19 +243,24 @@ mod imp {
         let listener = match bound {
             Ok(l) => l,
             Err(e) => {
-                tracing::error!(listen = %endpoint.display(), error = %e, "admin: failed to start");
+                tracing::error!(
+                    event = "admin.failed_to_start", listen = %endpoint.display(), error = %e,
+                    "admin: failed to start",
+                );
                 record(&registry, "unix", endpoint, ListenerState::Failed { error: e.to_string() });
                 return Ok(());
             }
         };
-        tracing::info!(listen = %endpoint.display(), "admin: listening");
+        tracing::info!(event = "admin.listening", listen = %endpoint.display(), "admin: listening");
         record(&registry, "unix", endpoint, ListenerState::Listening);
 
         loop {
             tokio::select! {
                 accepted = listener.accept() => match accepted {
                     Ok((stream, _)) => spawn_connection(stream, registry.clone()),
-                    Err(e) => tracing::warn!(error = %e, "admin: accept failed"),
+                    Err(e) => tracing::warn!(
+                        event = "admin.accept_failed", error = %e, "admin: accept failed",
+                    ),
                 },
                 _ = shutdown.wait_for(|stop| *stop) => break,
             }
@@ -286,19 +306,24 @@ mod imp {
                 bail!("another ferrite-bbs is already running: {} exists", endpoint.display());
             }
             Err(e) => {
-                tracing::error!(listen = %endpoint.display(), error = %e, "admin: failed to start");
+                tracing::error!(
+                    event = "admin.failed_to_start", listen = %endpoint.display(), error = %e,
+                    "admin: failed to start",
+                );
                 record(&registry, "pipe", endpoint, ListenerState::Failed { error: e.to_string() });
                 return Ok(());
             }
         };
-        tracing::info!(listen = %endpoint.display(), "admin: listening");
+        tracing::info!(event = "admin.listening", listen = %endpoint.display(), "admin: listening");
         record(&registry, "pipe", endpoint, ListenerState::Listening);
 
         loop {
             tokio::select! {
                 connected = server.connect() => {
                     if let Err(e) = connected {
-                        tracing::warn!(error = %e, "admin: accept failed");
+                        tracing::warn!(
+                            event = "admin.accept_failed", error = %e, "admin: accept failed",
+                        );
                         continue;
                     }
                     // Create the next instance before handing this one off, so a

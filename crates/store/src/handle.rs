@@ -138,7 +138,10 @@ impl StoreHandle {
                         // Its result sender went with the unwinding, so the
                         // caller hears StoreGone.
                         Err(_) => {
-                            tracing::error!("store: a job panicked; its changes were rolled back")
+                            tracing::error!(
+                                event = "store.job_panicked",
+                                "store: a job panicked; its changes were rolled back",
+                            )
                         }
                     }
                 }

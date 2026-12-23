@@ -23,7 +23,9 @@ pub async fn session(
         Ended::Forwarding { login, sid } => {
             crate::forward::answer(&mut t, &fwd, &login, &sid).await
         }
-        ended => tracing::info!(%peer, reason = ended.reason(), "telnet: session ended"),
+        ended => tracing::info!(
+            event = "telnet.session_ended", %peer, reason = ended.reason(), "telnet: session ended",
+        ),
     }
     Ok(())
 }
@@ -43,7 +45,9 @@ pub async fn raw_session(
         Ended::Forwarding { login, sid } => {
             crate::forward::answer(&mut t, &fwd, &login, &sid).await
         }
-        ended => tracing::info!(%peer, reason = ended.reason(), "tcp: session ended"),
+        ended => tracing::info!(
+            event = "tcp.session_ended", %peer, reason = ended.reason(), "tcp: session ended",
+        ),
     }
     Ok(())
 }

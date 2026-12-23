@@ -1,6 +1,7 @@
 //! Every `tracing` call in the source follows `docs/logging.md`: its
-//! message is a constant `component: what happened`, and its fields are
-//! from the page's table (a list's only, by `Debug`). Each documented field
+//! message is a constant `component: what happened`, its first field an
+//! `event` named for the same component, one event to one message, and its
+//! fields are from the page's table (a list's only, by `Debug`). Each documented field
 //! is used somewhere, so the table doesn't collect names nobody logs.
 //! Spans too: a span's name must be one the page describes, and its fields
 //! from the table.
@@ -160,6 +161,8 @@ fn every_log_line_follows_the_standard() {
     let doc = std::fs::read_to_string(root().join("docs/logging.md")).unwrap();
     let mut used = BTreeSet::new();
     let mut wrong = Vec::new();
+    // Each event's message, and each message's event, wherever they're logged.
+    let (mut by_event, mut by_message) = (BTreeMap::new(), BTreeMap::new());
     for path in sources() {
         let text = std::fs::read_to_string(&path).unwrap();
         let rel = path.strip_prefix(root()).unwrap_or(&path).display().to_string();
@@ -192,9 +195,46 @@ fn every_log_line_follows_the_standard() {
                 wrong.push(format!("{at}: a value in the message: {message}"));
             }
             let text = message.trim_matches('"');
-            match text.split_once(": ") {
-                Some((c, _)) if components.iter().any(|k| k == c) => {}
-                _ => wrong.push(format!("{at}: no known component: {message}")),
+            let component = match text.split_once(": ") {
+                Some((c, _)) if components.iter().any(|k| k == c) => c,
+                _ => {
+                    wrong.push(format!("{at}: no known component: {message}"));
+                    ""
+                }
+            };
+            // The event: first, a literal, named for the message's component.
+            let event = call.args[0]
+                .strip_prefix("event = \"")
+                .and_then(|e| e.strip_suffix('"'))
+                .filter(|_| m > 0);
+            match event {
+                None => wrong.push(format!("{at}: no `event = \"...\"` first")),
+                Some(e) => {
+                    let prefix = format!("{}.", component.replace([' ', '-'], "_"));
+                    let rest = e.strip_prefix(&prefix).unwrap_or("");
+                    let named = !rest.is_empty()
+                        && rest
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+                    if !named {
+                        wrong.push(format!("{at}: event {e} isn't `{prefix}what_happened`"));
+                    }
+                    // A message split over lines reads as Rust joins it.
+                    let joined: String = {
+                        let mut s = String::new();
+                        let mut lines = text.split("\\\n");
+                        s.push_str(lines.next().unwrap_or(""));
+                        for l in lines {
+                            s.push_str(l.trim_start());
+                        }
+                        s
+                    };
+                    by_event
+                        .entry(e.to_string())
+                        .or_insert_with(BTreeSet::new)
+                        .insert(joined.clone());
+                    by_message.entry(joined).or_insert_with(BTreeSet::new).insert(e.to_string());
+                }
             }
             for arg in &call.args[..m] {
                 let Some((name, debug)) = field(arg) else {
@@ -211,6 +251,12 @@ fn every_log_line_follows_the_standard() {
                 used.insert(name);
             }
         }
+    }
+    for (e, messages) in by_event.iter().filter(|(_, m)| m.len() > 1) {
+        wrong.push(format!("event {e} has more than one message: {messages:?}"));
+    }
+    for (m, events) in by_message.iter().filter(|(_, e)| e.len() > 1) {
+        wrong.push(format!("message {m:?} has more than one event: {events:?}"));
     }
     for unused in fields.keys().filter(|f| !used.contains(*f)) {
         wrong.push(format!("docs/logging.md: `{unused}` is never logged"));

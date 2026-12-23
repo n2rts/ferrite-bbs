@@ -182,7 +182,10 @@ pub(crate) async fn totp_new(
     }
     match ferrite_mailbox::totp::begin(&web.mailbox.store, me.user_id).await {
         Ok(_) => {
-            tracing::info!(user = %me.login, "web: one-time code setup started");
+            tracing::info!(
+                event = "web.one_time_code_setup_started", user = %me.login,
+                "web: one-time code setup started",
+            );
             Redirect::to("/settings?done=totp-started#totp").into_response()
         }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "store error").into_response(),
@@ -207,7 +210,9 @@ pub(crate) async fn totp_confirm(
     let now = jiff::Timestamp::now().as_second();
     match ferrite_mailbox::totp::confirm(&web.mailbox.store, me.user_id, &f.code, now).await {
         Ok(Confirmed::Done) => {
-            tracing::info!(user = %me.login, "web: one-time codes set up");
+            tracing::info!(
+                event = "web.one_time_codes_set_up", user = %me.login, "web: one-time codes set up",
+            );
             Redirect::to("/settings?done=totp-done#totp").into_response()
         }
         Ok(Confirmed::Wrong | Confirmed::NothingPending) => {
@@ -237,7 +242,10 @@ pub(crate) async fn totp_remove(
     let id = me.user_id;
     match web.store(move |s| s.transaction(|tx| tx.totp_remove(id))).await {
         Ok(_) => {
-            tracing::info!(user = %me.login, "web: one-time codes removed");
+            tracing::info!(
+                event = "web.one_time_codes_removed", user = %me.login,
+                "web: one-time codes removed",
+            );
             Redirect::to("/settings?done=totp-removed#totp").into_response()
         }
         Err(r) => r,
@@ -303,7 +311,9 @@ pub(crate) async fn password(
     let id = me.user_id;
     match web.store(move |s| s.transaction(|tx| tx.set_password_hash(id, &hash))).await {
         Ok(()) => {
-            tracing::info!(user = %me.login, "web: password changed");
+            tracing::info!(
+                event = "web.password_changed", user = %me.login, "web: password changed",
+            );
             Redirect::to("/settings?done=password").into_response()
         }
         Err(r) => r,
@@ -327,7 +337,10 @@ pub(crate) async fn key_add(
     let id = me.user_id;
     match web.store(move |s| s.transaction(|tx| tx.add_ssh_key(id, &stored))).await {
         Ok(()) => {
-            tracing::info!(user = %me.login, fingerprint = %fp, "web: SSH key added");
+            tracing::info!(
+                event = "web.ssh_key_added", user = %me.login, fingerprint = %fp,
+                "web: SSH key added",
+            );
             Redirect::to("/settings?done=key-added").into_response()
         }
         Err(r) => r,
@@ -345,7 +358,8 @@ pub(crate) async fn key_remove(
     match web.store(move |s| s.transaction(|tx| tx.remove_ssh_key(id, &key))).await {
         Ok(removed) => {
             tracing::info!(
-                user = %me.login, fingerprint = %fingerprint, removed, "web: SSH key removed",
+                event = "web.ssh_key_removed", user = %me.login, fingerprint = %fingerprint,
+                removed, "web: SSH key removed",
             );
             Redirect::to("/settings?done=key-removed").into_response()
         }

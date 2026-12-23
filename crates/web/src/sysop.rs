@@ -99,7 +99,8 @@ pub(crate) async fn set_roles(
         Ok(Some(id)) => {
             web.refresh_sessions(id, &roles);
             tracing::info!(
-                user = %me.login, account = %login, roles = %roles, "web: roles changed",
+                event = "web.roles_changed", user = %me.login, account = %login, roles = %roles,
+                "web: roles changed",
             );
             Redirect::to("/sysop/users").into_response()
         }

@@ -416,7 +416,10 @@ impl Forwarder {
         }
         lines.push_str("F>\n");
         for (m, offer) in batch.iter().zip(&offers) {
-            tracing::info!(%partner, proposal = %offer.line(), message_id = m.message_id, "forwarding: offered");
+            tracing::info!(
+                event = "forwarding.offered", %partner, proposal = %offer.line(),
+                message_id = m.message_id, "forwarding: offered",
+            );
         }
         t.write_text(&lines).await?;
         let answers = loop {
@@ -441,7 +444,10 @@ impl Forwarder {
                 Answer::Reject => "rejected or duplicate",
                 Answer::Defer => "deferred",
             };
-            tracing::info!(%partner, bid = %offer.bid, %answer, "forwarding: answered");
+            tracing::info!(
+                event = "forwarding.answered", %partner, bid = %offer.bid, %answer,
+                "forwarding: answered",
+            );
             match a {
                 Answer::Accept => {
                     let text = self.outgoing_text(m, partner);
@@ -453,7 +459,10 @@ impl Forwarder {
                     let block = encode_message(subject, &text);
                     t.write_bytes(&block).await?;
                     // Not yet received: the partner's next turn confirms it.
-                    tracing::info!(%partner, bid = %offer.bid, bytes = text.len(), compressed = block.len(), "forwarding: transmitted");
+                    tracing::info!(
+                        event = "forwarding.transmitted", %partner, bid = %offer.bid,
+                        bytes = text.len(), compressed = block.len(), "forwarding: transmitted",
+                    );
                     unconfirmed.push((m.message_id, offer.bid.clone()));
                 }
                 // They have it or won't take it: either way, done with it.
@@ -568,10 +577,16 @@ impl Forwarder {
             };
             match why {
                 Some(why) => {
-                    tracing::info!(%partner, proposal = %p.line(), %answer, reason = %why, "forwarding: offered to us")
+                    tracing::info!(
+                        event = "forwarding.offered_to_us", %partner, proposal = %p.line(), %answer,
+                        reason = %why, "forwarding: offered to us",
+                    )
                 }
                 None => {
-                    tracing::info!(%partner, proposal = %p.line(), %answer, "forwarding: offered to us")
+                    tracing::info!(
+                        event = "forwarding.offered_to_us", %partner, proposal = %p.line(), %answer,
+                        "forwarding: offered to us",
+                    )
                 }
             }
             answers.push(a);
