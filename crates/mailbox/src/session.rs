@@ -1648,7 +1648,7 @@ impl<'a> Session<'a> {
                 t.write_text(&format!("Trying {addr}...\n")).await?;
                 let connect = tokio::time::timeout(
                     Duration::from_secs(30),
-                    tokio::net::TcpStream::connect(&addr),
+                    ferrite_net::connect(&addr, None),
                 )
                 .await;
                 match connect {
@@ -1692,7 +1692,7 @@ enum ListWhat {
 async fn finger(addr: &str, user: &str) -> io::Result<Vec<u8>> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let work = async {
-        let mut s = tokio::net::TcpStream::connect(addr).await?;
+        let mut s = ferrite_net::connect(addr, None).await?;
         s.write_all(format!("{user}\r\n").as_bytes()).await?;
         let mut out = Vec::new();
         s.take(64 * 1024).read_to_end(&mut out).await?;

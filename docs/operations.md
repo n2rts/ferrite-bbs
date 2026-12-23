@@ -117,52 +117,85 @@ install -D -m 0640 -o root -g ferrite "$RENEWED_LINEAGE/privkey.pem" /etc/ferrit
 Point `[tls] cert` and `key` at those files. The daemon picks up renewed
 files within five minutes.
 
-**Firewall.** Open the listener ports only in the zone they're meant for,
-for example the WireGuard interface's zone:
+**Firewall.** Accept each listener's port only on the interface or from the
+networks it's meant for, and AXIP (IP protocol 93) only from each partner's
+address. These arrive on the host's input path: a station moving from a
+JNOS behind a tun interface had them on the forward path before, so rules
+written for JNOS don't cover ferrite. With firewalld, add the ports to the
+tunnel's zone (`firewall-cmd --permanent --zone=<zone> --add-port=2300/tcp`,
+then `--reload`); with plain nftables, for example:
 
 ```sh
-sudo firewall-cmd --permanent --zone=<zone> --add-port=2300/tcp   # and so on
-sudo firewall-cmd --reload
+nft add rule inet filter input iifname "wg0" ip saddr 192.0.2.1 meta l4proto 93 accept
+nft add rule inet filter input iifname "wg0" ip saddr { 44.0.0.0/9, 44.128.0.0/10 } tcp dport { 2300, 25 } accept
 ```
+
+Cloud hosts filter in front of that as well (an AWS security group).
 
 ## 4. Network addresses
 
-A station often has more than one network: a 44Net address over a tunnel
-(WireGuard here) and a LAN. Each listener names the exact addresses it takes
-(`listen = ["192.0.2.130:23"]`), so some services can answer on one network
-and some on the other. The station's own address goes on the host, e.g.
-`ip addr add 192.0.2.130/32 dev lo`, made persistent, with a policy routing
-rule that sends that address out the tunnel.
+A station often has more than one network: a 44Net address over a tunnel,
+say, and a LAN or internet address. ferrite leaves the path to the host,
+as every other program on it does: listeners take the addresses you name,
+and outgoing connections go where the host's routing sends them, from the
+address it picks. Set the networks up once in the routing, and ferrite,
+mailbox gateways, and a shell's `ping` all follow it.
 
-- **Outgoing connections.** ferrite uses the host's stack, so set
-  `source = "192.0.2.130"` in each section whose connections should come
-  from it: `[forward]` (or per
-  partner in `routes.toml`), `[smtp]`, `[convers]`, `[aprs]`. A service
-  reaching the internet over the LAN (a smarthost, APRS-IS) leaves it
-  unset, or names the LAN address. `check-config` lists each source and
-  warns about one the host doesn't have.
-- **Never out the internet when the tunnel is down.** A connection given
-  a source either comes from it or fails: ferrite never tries another
-  address. But when the WireGuard interface goes down its routes go with
-  it, and the kernel then looks further: the policy rule's table has
-  nothing, the main table's default route matches, and 44Net traffic
-  (AXIP included) would leave by the internet connection. Routes that
-  don't depend on the interface stop that, kept at the lowest priority so
-  the tunnel's own routes win while it's up:
+The examples use a WireGuard tunnel `wg0`, policy routing table 44, the
+station's tunnel address `192.0.2.130`, and the networks the tunnel
+carries, here AMPRNet's `44.0.0.0/9` and `44.128.0.0/10`. Any tunnel
+(WireGuard, IPIP, GRE) works the same way.
+
+- **Listeners.** Each names the exact addresses it takes
+  (`listen = ["192.0.2.130:23"]`), so some services answer on one network
+  and some on another. A listener's address must be on the host: if it
+  isn't already on the tunnel's interface, add it, e.g.
+  `ip addr add 192.0.2.130/32 dev lo`, made persistent.
+- **Outgoing connections.** Send the tunnel's networks into the tunnel,
+  from the station's address:
   ```sh
-  # The policy rule's table (here 44): a lookup ends here, never in main.
-  ip route add unreachable default table 44 metric 4294967295
-  # The main table: 44Net never by the default route. Use the same
-  # prefixes as the tunnel's routes: a narrower unreachable route would
-  # win over a wider tunnel route even while the tunnel is up.
-  ip route add unreachable 44.0.0.0/9 metric 4294967295
-  ip route add unreachable 44.128.0.0/10 metric 4294967295
+  # Replies from the station's address go back out the tunnel.
+  ip rule add from 192.0.2.130 lookup 44
+  # So does everything bound for the tunnel's networks, from any program.
+  ip rule add to 44.0.0.0/9 lookup 44
+  ip rule add to 44.128.0.0/10 lookup 44
+  # In the tunnel, new connections come from the station's address.
+  ip route add default dev wg0 src 192.0.2.130 table 44
   ```
-  Make them persistent independently of the tunnel (they have no
-  interface, so they stay when it goes down), e.g. a oneshot unit ordered
-  before `wg-quick@wg0`. Check with the tunnel up: `ip route
-  get 192.0.2.1 from 192.0.2.130` names `wg0`. In a maintenance window,
-  with it down, the same command says `unreachable`.
+  If the host also serves the internet from another address, and an
+  internet client could have an address in the tunnel's networks, add
+  `ip rule add from <that address> lookup main` at a higher priority (a
+  lower number) than the `to` rules, so replies to that client leave the
+  way its connection came. With wg-quick, `Table = 44` and `PostUp` lines
+  in the tunnel's config can make all of these.
+- **A service's own `source`.** Where the routing can't decide, for
+  example two services that must reach the same network from different
+  addresses, a `source` pins one service's connections to one address of
+  the host: `[forward]` (or per partner in `routes.toml`), `[smtp]`,
+  `[convers]`, `[aprs]`. A connection given a source either comes from it
+  or fails; ferrite never tries another address. Most stations leave these
+  unset. `check-config` lists each one set and warns about one the host
+  doesn't have. AXIP ports always name their local address (`source` in
+  each `[[axip]]`): it's the address the partner's AXIP points at.
+- **Never out the internet when the tunnel is down.** When the tunnel's
+  interface goes down its routes go with it, and the kernel then looks
+  further: table 44 is empty, the main table's default route matches, and
+  traffic for the tunnel's networks (AXIP included) would leave by the
+  internet connection. A route that doesn't depend on the interface stops
+  that, kept at the lowest priority so the tunnel's own route wins while
+  it's up:
+  ```sh
+  # Table 44: a lookup ends here, never in main.
+  ip route add unreachable default table 44 metric 4294967295
+  ```
+  Make it persistent independently of the tunnel (it has no interface, so
+  it stays when the tunnel goes down), e.g. a oneshot unit ordered before
+  the tunnel's. Check with the tunnel up: `ip route get 44.0.0.1` and
+  `ip route get 192.0.2.1 from 192.0.2.130` name the tunnel. In a
+  maintenance window, with it down, both say `unreachable`. Leave the main
+  table alone on a host that also serves the internet: an unreachable
+  route there would drop replies to internet clients that happen to have
+  addresses in those networks.
 
 ## 5. A test server
 

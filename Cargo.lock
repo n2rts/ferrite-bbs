@@ -859,6 +859,7 @@ dependencies = [
  "ferrite-config",
  "ferrite-convers",
  "ferrite-core",
+ "ferrite-net",
  "ferrite-routing",
  "ferrite-store",
  "getrandom 0.4.4",
