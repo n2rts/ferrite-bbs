@@ -110,6 +110,9 @@ struct Seen {
     wp_dest: Vec<String>,
     wp_update: Option<String>,
     wp_age: Option<String>,
+    convers_host: Option<String>,
+    convers_channel: Option<String>,
+    convers_link: Option<String>,
 }
 
 pub fn convert(autoexec: &str) -> Conversion {
@@ -223,6 +226,10 @@ pub fn convert_with_secrets(autoexec: &str, secrets_file: &str) -> Conversion {
             }
             ("start", "finger") => s.finger = true,
             ("start", "ax25" | "netrom" | "forward" | "smtp_client") => {}
+            ("start", "convers") => note(
+                n,
+                "`start convers` (JNOS's convers server) has no equivalent: users chat with CONV and IRC, and [convers] link joins the network",
+            ),
             ("start", other) => note(n, &format!("`start {other}` has no equivalent yet")),
             ("bulletin", "holdold") => s.holdold = arg(2).parse().ok(),
             ("bulletin", _) => {}
@@ -318,7 +325,17 @@ pub fn convert_with_secrets(autoexec: &str, secrets_file: &str) -> Conversion {
             ("wp", "update") => s.wp_update = Some(arg(2)),
             ("wp", "age") => s.wp_age = Some(arg(2)),
             ("wp", _) => {}
-            ("convers", "link") => note(n, "convers host links aren't supported yet"),
+            ("convers", "host") => s.convers_host = w.get(2).cloned(),
+            ("convers", "channel") => s.convers_channel = w.get(2).cloned(),
+            ("convers", "link") => match (w.get(2), w.get(3)) {
+                (Some(host), Some(port)) if s.convers_link.is_none() => {
+                    s.convers_link = Some(format!("{host}:{port}"));
+                }
+                (Some(host), None) if s.convers_link.is_none() => {
+                    s.convers_link = Some(format!("{host}:3600"));
+                }
+                _ => note(n, "only one convers link is kept: ferrite links to one hub"),
+            },
             ("convers", _) => {}
             ("domain", "addserver") => note(n, "DNS: ferrite uses the host's resolver settings"),
             ("domain", _) => {}
@@ -485,6 +502,19 @@ pub fn convert_with_secrets(autoexec: &str, secrets_file: &str) -> Conversion {
         }
     }
 
+    if s.convers_host.is_some() || s.convers_link.is_some() {
+        let _ = writeln!(c, "\n[convers]");
+        if let Some(v) = &s.convers_host {
+            let _ = writeln!(c, "host = {}   # convers host", q(v));
+        }
+        if let Some(v) = &s.convers_link {
+            let _ = writeln!(c, "link = {}   # convers link", q(v));
+        }
+        if let Some(v) = s.convers_channel.as_ref().filter(|v| v.parse::<u16>().is_ok()) {
+            let _ = writeln!(c, "default_channel = {v}   # convers channel");
+        }
+    }
+
     if !s.wp_dest.is_empty() {
         let _ = writeln!(c, "\n[wp]\ndestinations = {}   # wp destinations", list(&s.wp_dest));
         if let Some(v) = &s.wp_update {
@@ -534,6 +564,10 @@ aprs bc stat     "Q1ABC-4 BBS"
 aprs bc timer    10
 wp destinations  q2xyz
 wp update        12
+convers host     q1abc
+convers channel  68
+convers link     44.0.0.2 3600 Hub_X
+start convers
 start telnet  -4 2300
 start smtp    -4 25
 start smtp    -4 2525
@@ -577,6 +611,12 @@ at now+0001 "MBOX KICK+"
         assert_eq!(cfg.aprs.server.as_deref(), Some("aprs.example.org:14580"));
         assert_eq!(cfg.aprs.beacon.position.as_deref(), Some("4103.  N/07348.  WB"));
         assert_eq!(cfg.wp.destinations, vec!["Q2XYZ"]);
+        // The convers link. Which address it comes from is the host's
+        // routing's choice (docs/operations.md), so no source is written.
+        assert_eq!(cfg.convers.host.as_deref(), Some("q1abc"));
+        assert_eq!(cfg.convers.link.as_deref(), Some("44.0.0.2:3600"));
+        assert_eq!(cfg.convers.default_channel, 68);
+        assert_eq!((cfg.convers.source, cfg.aprs.source), (None, None));
         assert!(cfg.access.permit.iter().any(|p| p.to_string() == "127.0.0.0/8"));
 
         // The passcode goes to the secrets file only.
@@ -586,7 +626,15 @@ at now+0001 "MBOX KICK+"
             Some(true)
         );
         // Unsupported things are noted.
-        for needle in ["g8bpq", "LZW", "start ftp", "MBOX KICK", "tun interface", "the leading ^"] {
+        for needle in [
+            "g8bpq",
+            "LZW",
+            "start ftp",
+            "start convers",
+            "MBOX KICK",
+            "tun interface",
+            "the leading ^",
+        ] {
             assert!(
                 conv.notes.iter().any(|n| n.contains(needle)),
                 "note about {needle}: {:#?}",
