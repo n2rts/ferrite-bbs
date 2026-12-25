@@ -21,7 +21,7 @@
 //! message is sent as:
 //!
 //! ```text
-//! SOH <len> <title> NUL <offset> NUL      offset is "0"; resuming isn't offered
+//! SOH <len> <title> NUL <offset> NUL      offset is "0": asked to resume, we send it all
 //! STX <len> <up to 250 bytes>             as many as needed; len 0 means 256
 //! EOT <checksum>                          the data bytes and this sum to 0 mod 256
 //! ```
@@ -121,21 +121,33 @@ pub enum Answer {
     Accept,
     Reject,
     Defer,
+    /// `!n` (or `An`): the partner kept the first `n` bytes of an earlier,
+    /// interrupted try and asks for the rest. This station doesn't resume:
+    /// it sends the whole message, its header saying offset 0, which LinBPQ
+    /// 6.0.26.1 takes as the whole message (checked 2026-12-25). Leaving the
+    /// answer unanswered isn't an option: the partner waits for the data,
+    /// and asks the same on every later call.
+    Resume(u64),
 }
 
 impl Answer {
+    /// Our answers are only ever `+`, `-` or `=`.
     fn letter(self) -> char {
         match self {
-            Answer::Accept => '+',
+            Answer::Accept | Answer::Resume(_) => '+',
             Answer::Reject => '-',
             Answer::Defer => '=',
         }
     }
+
+    /// Whether the message goes now.
+    fn sends(self) -> bool {
+        matches!(self, Answer::Accept | Answer::Resume(_))
+    }
 }
 
-/// Parses `FS +-=`. FBB's letter forms (`Y`, `N`, `L`, ...) are accepted too.
-/// A request to resume from an offset (`!n` or `An`) is taken as a deferral:
-/// this station doesn't resume.
+/// Parses `FS +-=`. FBB's letter forms (`Y`, `N`, `L`, ...) are accepted too,
+/// and a request to resume from an offset (`!n` or `An`).
 pub fn parse_answers(line: &str) -> Option<Vec<Answer>> {
     let rest = line.trim().strip_prefix("FS")?.trim();
     let mut out = Vec::new();
@@ -146,10 +158,12 @@ pub fn parse_answers(line: &str) -> Option<Vec<Answer>> {
             '-' | 'N' | 'R' | 'E' => Answer::Reject,
             '=' | 'L' | 'H' => Answer::Defer,
             '!' | 'A' => {
-                while chars.peek().is_some_and(char::is_ascii_digit) {
+                let mut n: u64 = 0;
+                while let Some(d) = chars.peek().and_then(|c| c.to_digit(10)) {
+                    n = n.saturating_mul(10).saturating_add(u64::from(d));
                     chars.next();
                 }
-                Answer::Defer
+                Answer::Resume(n)
             }
             c if c.is_whitespace() => continue,
             _ => return None,
@@ -443,13 +457,14 @@ impl Forwarder {
                 Answer::Accept => "accepted",
                 Answer::Reject => "rejected or duplicate",
                 Answer::Defer => "deferred",
+                Answer::Resume(_) => "resume asked; sent whole",
             };
             tracing::info!(
                 event = "forwarding.answered", %partner, message_id = m.message_id,
                 bid = %offer.bid, %answer, "forwarding: answered",
             );
             match a {
-                Answer::Accept => {
+                Answer::Accept | Answer::Resume(_) => {
                     let text = self.outgoing_text(m, partner);
                     let subject = m
                         .subject
@@ -572,7 +587,7 @@ impl Forwarder {
                 (Answer::Accept, None)
             };
             let answer = match a {
-                Answer::Accept => "accepted",
+                Answer::Accept | Answer::Resume(_) => "accepted",
                 Answer::Reject => "declined",
                 Answer::Defer => "deferred",
             };
@@ -595,7 +610,7 @@ impl Forwarder {
         let fs: String = answers.iter().map(|a| a.letter()).collect();
         t.write_text(&format!("FS {fs}\n")).await?;
         for (p, a) in props.iter().zip(&answers) {
-            if *a != Answer::Accept {
+            if !a.sends() {
                 continue;
             }
             let m = match read_message(t).await? {
@@ -647,7 +662,10 @@ mod tests {
         assert_eq!(parse_answers("FS +-="), Some(vec![Accept, Reject, Defer]));
         assert_eq!(parse_answers("FS +"), Some(vec![Accept]));
         assert_eq!(parse_answers("FS YNL"), Some(vec![Accept, Reject, Defer]));
-        assert_eq!(parse_answers("FS !120+"), Some(vec![Defer, Accept]));
+        // LinBPQ 6.0.26.1 after an interrupted message: `!6500=`.
+        assert_eq!(parse_answers("FS !6500="), Some(vec![Resume(6500), Defer]));
+        assert_eq!(parse_answers("FS A120+"), Some(vec![Resume(120), Accept]));
+        assert!(Resume(1).sends() && Accept.sends() && !Defer.sends() && !Reject.sends());
         assert_eq!(parse_answers("FS +?"), None);
         assert_eq!(parse_answers("OK"), None);
     }

@@ -310,6 +310,38 @@ async fn review_failed_post_ack() {
     );
 }
 
+/// After an interrupted message, LinBPQ 6.0.26.1 asks to resume it from
+/// where it got to (`FS !6500=`, seen 2026-12-25). Treated as a deferral,
+/// the partner waited for the data and the session hung until it timed
+/// out, on every call. Now the whole message goes, its header saying offset
+/// 0 (LinBPQ stores it whole), and it's confirmed as usual.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_request_gets_the_whole_message() {
+    let a = station("Q1ABC", "Q2XYZ");
+    let body = b"Interrupted once, then asked to resume.\r\n".repeat(200);
+    post(&a, "tech@ww", MessageType::Bulletin, "resumed", &body).await;
+    post(&a, "tech@ww", MessageType::Bulletin, "deferred", b"later\r\n").await;
+    let mut t =
+        support::Script::new(format!("{}\r>\rFS !6500=\rFF\r", ferrite_mailbox::SID_B1).as_bytes());
+    let summary = a.call(&mut t, "Q2XYZ").await.unwrap();
+    assert_eq!(summary.sent, 1);
+    // What went out: one message block, from the start.
+    let start = t.written.iter().position(|&b| b == 0x01).expect("a message block");
+    let header = &t.written[start + 2..start + 2 + usize::from(t.written[start + 1])];
+    assert_eq!(header, b"resumed\x000\x00", "offset 0");
+    let mut sent = support::Script::new(&t.written[start..]);
+    let m = ferrite_fwd::fbb::read_message(&mut sent).await.unwrap().unwrap();
+    let text = String::from_utf8_lossy(&m.text);
+    assert!(
+        text.ends_with(&*String::from_utf8_lossy(&body)),
+        "the whole body: {} bytes",
+        m.text.len()
+    );
+    let q = a.store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap();
+    assert_eq!(q.len(), 1, "only the deferred one is left");
+    assert_eq!(q[0].subject.as_deref(), Some("deferred"));
+}
+
 /// F15: the peer accepts two messages and the connection drops right after
 /// the last block goes out. Nothing confirmed their arrival, so both stay
 /// queued, to be offered again.

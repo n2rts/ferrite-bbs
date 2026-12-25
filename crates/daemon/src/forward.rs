@@ -587,6 +587,9 @@ async fn call(
 ) -> std::io::Result<ferrite_fwd::Summary> {
     let mut t = TelnetTerminal::new(stream, format!("forward {addr}"));
     log_in(&mut t, login).await?;
+    for line in &p.after_login {
+        t.write_text(&format!("{line}\n")).await?;
+    }
     if p.b1_over_telnet {
         t.allow_binary();
     }
@@ -618,10 +621,11 @@ async fn call_raw(
 /// Answers the partner's login prompts. JNOS asks `Password [6b2aaf5b] : `,
 /// a challenge in brackets that a plain password also answers (observed
 /// against JNOS 2.0r-rc); FBB asks `Callsign : ` and `Password : `, a space
-/// before each colon (LinFBB 7.04 and 7.0.15); ferrite asks `Password: `.
+/// before each colon (LinFBB 7.04 and 7.0.15); LinBPQ's telnet port asks
+/// `user:` and `password:` (6.0.26.1); ferrite asks `Password: `.
 async fn log_in(t: &mut TelnetTerminal<TcpStream>, login: &ForwardLogin) -> std::io::Result<()> {
     let closed = || std::io::Error::other("closed during login");
-    prompt(t, &["login:", "callsign:", "callsign :"]).await?.ok_or_else(closed)?;
+    prompt(t, &["login:", "callsign:", "callsign :", "user:"]).await?.ok_or_else(closed)?;
     t.write_text(&format!("{}\n", login.login)).await?;
     if let Some(pw) = &login.password {
         let which =
@@ -1242,6 +1246,56 @@ mod tests {
             .unwrap();
         let (call, pw) = fbb.await.unwrap();
         assert_eq!((call.trim(), pw.trim()), ("Q1ABC", "FWDFROMFERRI"));
+    }
+
+    /// LinBPQ 6.0.26.1's telnet port, byte for byte as seen: it offers to
+    /// echo, asks `user:` then `password:`, and lands at its node prompt
+    /// unless the account names the BBS; `after_login` then reaches the
+    /// mailbox, as on its FBB port.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn logs_in_to_linbpq_over_telnet() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        async fn line(r: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> String {
+            let mut v = Vec::new();
+            r.read_until(b'\n', &mut v).await.unwrap();
+            // Telnet answers to the option offers may come first (IAC, a
+            // verb, then options 3 and 1, all outside printable ASCII).
+            let v: Vec<u8> = v.into_iter().filter(|b| (0x20..0x7f).contains(b)).collect();
+            String::from_utf8_lossy(&v).trim().to_string()
+        }
+        let bpq = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r);
+            w.write_all(b"\xff\xfb\x03\xff\xfb\x01user:").await.unwrap();
+            let user = line(&mut r).await;
+            w.write_all(b"password:").await.unwrap();
+            let pw = line(&mut r).await;
+            w.write_all(b"Q3DEF-7 QDEF test node\r\n").await.unwrap();
+            let after = line(&mut r).await;
+            // Then the mailbox, with its SID; our SID answers it.
+            w.write_all(b"[BPQ-6.0.26.1-IHJM$]\r\nde Q3DEF>\r\n").await.unwrap();
+            let sid = line(&mut r).await;
+            (user, pw, after, sid)
+        });
+        let near = forwarder("Q1ABC", &[("Q3DEF", &format!("telnet {addr}"))]);
+        let mut p = near.routes.get().partner[0].clone();
+        p.after_login = vec!["BBS".into()];
+        let login =
+            ferrite_config::ForwardLogin { login: "q1abc".into(), password: Some("pw".into()) };
+        let addr = addr.to_string();
+        let stream = super::open(&addr, None).await.unwrap();
+        // The fake hangs up after our SID; only the login matters here.
+        let call = super::call(&near, &p, stream, &addr, &login);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), call).await;
+        let (user, pw, after, sid) = tokio::time::timeout(std::time::Duration::from_secs(1), bpq)
+            .await
+            .expect("answers LinBPQ's prompts")
+            .unwrap();
+        assert_eq!((user.as_str(), pw.as_str(), after.as_str()), ("q1abc", "pw", "BBS"));
+        assert!(sid.starts_with("[FERRITE-"), "then our SID: {sid}");
     }
 
     /// The login JNOS 2.0r-rc asks for over telnet, byte for byte as seen:
