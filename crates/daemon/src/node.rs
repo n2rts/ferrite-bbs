@@ -377,8 +377,10 @@ pub async fn start(
         .filter_map(|c| Address::parse(&c))
         .filter(|c| *c != call)
         .collect();
+    let mut node = Node::new(call.clone(), &nr.alias, params);
+    node.start_ids_at(first_circuit_id());
     let mut driver = Driver {
-        node: Node::new(call.clone(), &nr.alias, params),
+        node,
         neighbors: Vec::new(),
         ports: Vec::new(),
         port_of: HashMap::new(),
@@ -524,6 +526,18 @@ pub async fn start(
     registry.set_broadcast(bc_tx);
     tokio::spawn(driver.run(cmd_rx, frame_rx, bc_rx, every, stop));
     Some(NodeHandle { cmd: cmd_tx, call })
+}
+
+/// A first NET/ROM circuit ID (1 to 255) that differs from run to run, so a
+/// restarted node doesn't repeat the circuits a peer may still hold open
+/// from the last run (`Node::start_ids_at`). `RandomState` is seeded afresh
+/// in each process; the clock is mixed in as well.
+fn first_circuit_id() -> u8 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    h.write_u128(now.map(|d| d.as_nanos()).unwrap_or(0));
+    (h.finish() % 255) as u8 + 1
 }
 
 /// Resolves once `stop` turns true; the borrow guard stays inside, so the
@@ -1209,6 +1223,15 @@ impl Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// First circuit IDs are never 0 and vary: a restart doesn't begin
+    /// where the last run did (20 draws all alike: about 1 in 10^46).
+    #[test]
+    fn first_circuit_ids_vary() {
+        let ids: HashSet<u8> = (0..20).map(|_| first_circuit_id()).collect();
+        assert!(!ids.contains(&0));
+        assert!(ids.len() > 1, "{ids:?}");
+    }
 
     /// A terminal for circuit 7 (generation 1) with `parts` already
     /// received, and the command queue (of `slots`) it writes to.

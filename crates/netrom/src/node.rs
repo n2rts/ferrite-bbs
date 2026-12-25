@@ -163,6 +163,16 @@ impl Node {
         }
     }
 
+    /// Where circuit IDs start (1 to 255; 0 is taken as 1). A node started
+    /// again should start somewhere else: a peer may still hold a circuit
+    /// from the last run, and takes a connect request with that circuit's
+    /// index and ID as a repeat of it, answering for the old session
+    /// (LinBPQ 6.0.26.1 does, seen 2026-12-25). The daemon picks a random
+    /// start; a new node starts at 1.
+    pub fn start_ids_at(&mut self, id: u8) {
+        self.next_id = id.max(1);
+    }
+
     pub fn table(&self) -> &BTreeMap<Address, Destination> {
         &self.table
     }
@@ -1149,6 +1159,33 @@ mod tests {
         run(x, y, outs, true, now, &mut |_| false);
         assert!(x.circuits[&c].state == CState::Connected);
         c
+    }
+
+    /// A node started again with another first ID doesn't repeat the last
+    /// run's circuit index and ID: LinBPQ 6.0.26.1 answered such a repeat
+    /// for the old session, still open there after ferrite was killed
+    /// (2026-12-25). IDs run on from the start, wrap past 255, and skip 0.
+    #[test]
+    fn circuit_ids_start_where_told() {
+        let now = Instant::now();
+        let first_id = |start: Option<u8>| {
+            let mut x = Node::new(a("Q1ABC-7"), "QABC", Params::default());
+            x.add_neighbor(&a("Q3DEF-7"), "QDEF");
+            if let Some(s) = start {
+                x.start_ids_at(s);
+            }
+            let ids: Vec<(u8, u8)> = (0..3)
+                .map(|_| {
+                    let (_, outs) = x.connect(&a("Q1ABC"), &a("Q3DEF-7"), now).unwrap();
+                    let p = first_packet(&outs);
+                    (p.index, p.id)
+                })
+                .collect();
+            ids
+        };
+        assert_eq!(first_id(None), [(0, 1), (1, 2), (2, 3)], "a new node starts at 1");
+        assert_eq!(first_id(Some(254)), [(0, 254), (1, 255), (2, 1)], "wraps past 255, skips 0");
+        assert_eq!(first_id(Some(0))[0], (0, 1), "0 is taken as 1");
     }
 
     /// A circuit to a BBS application call on a LinBPQ node (seen with
