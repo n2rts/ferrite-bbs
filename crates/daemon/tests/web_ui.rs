@@ -288,6 +288,28 @@ async fn the_forward_queue_shows_its_messages() {
     let (_, r) = op.get(&format!("/sysop/queue/{passing}")).await;
     assert!(r.contains("only passing through") && r.contains("2 m at 8 pm"), "{r}");
     assert_eq!(op.get("/sysop/queue/9999").await.0, 404);
+    assert!(!r.contains("a partner declined"), "{r}");
+
+    // Declined by the partner: the personal one is listed apart, the
+    // bulletin isn't.
+    store
+        .call(move |s| {
+            s.transaction(|tx| {
+                tx.set_offer_state(bulletin, "Q2XYZ", "declined")?;
+                tx.set_offer_state(passing, "Q2XYZ", "declined")
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, r) = op.get("/sysop/queue").await;
+    let (_, declined) = r.split_once("a partner declined").expect("a declined section");
+    assert!(
+        declined.contains(&format!("/sysop/queue/{passing}\">Sked &lt;Tuesday&gt;</a>")),
+        "{r}"
+    );
+    assert!(!declined.contains("Ohms law"), "bulletins aren't listed: {r}");
+    assert!(declined.contains("forward requeue"), "{r}");
 
     let me = Http::login(addr, "q3def").await;
     assert_eq!(me.get(&format!("/sysop/queue/{passing}")).await.0, 303, "sysops only");

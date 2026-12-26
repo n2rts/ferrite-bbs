@@ -516,6 +516,7 @@ each forwarding partner's session logs, per message:
 |---|---|
 | `forwarding: offered` | The proposal, exactly as sent |
 | `forwarding: answered` | The partner's answer: accepted, duplicate (it has it), rejected, or deferred |
+| `forwarding: declined` | A warning, for personal mail and NTS traffic only: the partner said no (B1 `-`, MBL `NO`), which means it has the message or won't take it (too large, say) without saying which. The delivery is recorded as `declined`, not sent, and isn't offered again; the web forward queue lists these, and `ferrite-bbs forward requeue N --queue PARTNER` offers one again. A declined bulletin is only counted, in the session's `declined_by_partner` |
 | `forwarding: transmitted` | The message went out |
 | `forwarding: confirmed` | The partner has it: the queue records it as sent |
 | `forwarding: unconfirmed` | The session ended first (an error, an abort, or its time limit): the message stays queued, to be offered again |

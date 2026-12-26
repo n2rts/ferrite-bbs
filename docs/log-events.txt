@@ -81,6 +81,7 @@ forwarding.calling
 forwarding.confirmed
 forwarding.connect_failed
 forwarding.connected
+forwarding.declined
 forwarding.delivered_held_meanwhile
 forwarding.delivered_not_recorded
 forwarding.duplicate_on_arrival

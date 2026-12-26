@@ -217,6 +217,66 @@ async fn b1_exchange_both_ways_in_batches() {
     assert_eq!((caller.declined_by_partner, answerer.declined_by_us), (1, 1));
     assert!(lines(&aw).contains(&"FS -".to_string()));
     assert_eq!(b.store.call(|s| s.count(Table::Messages)).await.unwrap().unwrap(), 8);
+    // Declined, not sent: B1's `-` doesn't say it arrived.
+    let state = a.store.call(move |s| s.offer_state(id, "Q2XYZ")).await.unwrap().unwrap();
+    assert_eq!(state.as_deref(), Some("declined"));
+}
+
+/// A partner's `-` is "have it or won't take it": LinBPQ 6.0.26.1 answers a
+/// bulletin over its size limit that way (seen 2026-12-25), and it had been
+/// recorded as sent. Now both are `declined`: not offered again, and, for
+/// personal mail and traffic, a warning and a place in the sysop's list. A
+/// declined bulletin is only counted. A sysop's requeue offers one again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declined_offer_is_recorded_as_declined() {
+    let logs = support::capture_logs();
+    let a = station("Q1ABC", "Q2XYZ");
+    let personal =
+        post(&a, "q3def@q3def.#nyc.ny.usa.noam", MessageType::Personal, "Hi", b"Hello.\r\n").await;
+    let bulletin = post(&a, "tech@ww", MessageType::Bulletin, "Big", b"Large.\r\n").await;
+    let mut t =
+        support::Script::new(format!("{}\r>\rFS --\rFF\r", ferrite_mailbox::SID_B1).as_bytes());
+    let summary = a.call(&mut t, "Q2XYZ").await.unwrap();
+    assert_eq!((summary.sent, summary.declined_by_partner), (0, 2), "{summary:?}");
+
+    let q = a.store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap();
+    assert!(q.is_empty(), "neither is offered again: {q:?}");
+    let ids: Vec<i64> = a
+        .store
+        .call(|s| s.corpus().map(|c| c.iter().map(|m| m.id).collect()))
+        .await
+        .unwrap()
+        .unwrap();
+    for id in &ids {
+        let id = *id;
+        let state = a.store.call(move |s| s.offer_state(id, "Q2XYZ")).await.unwrap().unwrap();
+        assert_eq!(state.as_deref(), Some("declined"), "message {id}");
+    }
+    let listed = a.store.call(|s| s.forward_declined(10)).await.unwrap().unwrap();
+    let bids: Vec<_> = listed.iter().filter_map(|l| l.bid.clone()).collect();
+    assert_eq!(bids, std::slice::from_ref(&personal), "only the personal one is listed");
+    assert!(
+        logs.has(&["forwarding: declined", "partner=Q2XYZ", &personal, "kind=P"]),
+        "{}",
+        logs.text()
+    );
+    assert!(!logs.has(&["forwarding: declined", &bulletin]), "{}", logs.text());
+
+    // A sysop's requeue puts it back.
+    let id = listed[0].message_id;
+    let back = a
+        .store
+        .call(move |s| {
+            s.transaction(|tx| {
+                tx.requeue_deliveries(id, "Q2XYZ", ferrite_store::Requeue::Uncertain)
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(back[0].requeued && back[0].was == "declined", "{back:?}");
+    let q = a.store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap();
+    assert_eq!(q.len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

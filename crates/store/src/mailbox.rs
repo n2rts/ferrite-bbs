@@ -282,7 +282,7 @@ pub struct StorageReport {
     /// and their raw bytes: kept, but nobody can read them in an area.
     pub retained_messages: i64,
     pub retained_bytes: i64,
-    /// Delivery rows finished (sent or rejected), kept as history.
+    /// Delivery rows finished (sent, rejected, or declined), kept as history.
     pub finished_deliveries: i64,
     /// BIDs remembered for refusing duplicates (never purged).
     pub bid_history: i64,
@@ -314,7 +314,7 @@ const PURGEABLE: &str = "
            AND m.origin NOT LIKE 'imap:%'
            OR EXISTS (SELECT 1 FROM sent_hidden h WHERE h.message_id = m.id))
       AND NOT EXISTS (SELECT 1 FROM forward_queue q WHERE q.message_id = m.id
-                      AND (q.state NOT IN ('sent', 'rejected')
+                      AND (q.state NOT IN ('sent', 'rejected', 'declined')
                            OR (q.unconfirmed IS NOT NULL AND q.state <> 'sent')))
       AND NOT EXISTS (SELECT 1 FROM wp_pending w WHERE w.message_id = m.id)";
 
@@ -752,7 +752,8 @@ impl Store {
                 (SELECT COALESCE(SUM(LENGTH(raw)), 0) FROM messages m WHERE NOT EXISTS
                     (SELECT 1 FROM message_areas ma
                      WHERE ma.message_id = m.id AND ma.killed_at IS NULL)),
-                (SELECT COUNT(*) FROM forward_queue WHERE state IN ('sent', 'rejected')),
+                (SELECT COUNT(*) FROM forward_queue
+                 WHERE state IN ('sent', 'rejected', 'declined')),
                 (SELECT COUNT(*) FROM bid_history)",
             [],
             |r| {
@@ -815,6 +816,22 @@ impl Store {
              LIMIT ?2"
         ))?;
         let rows = stmt.query_map(params![partner, limit], queue_listing)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Personal mail and NTS traffic a BBS partner declined (it has them or
+    /// won't take them, and didn't say which), most recent first: each one
+    /// is a message that may not have reached anyone. Bulletins aren't
+    /// listed: a flood offers each one to every partner, and most of those
+    /// have it already.
+    pub fn forward_declined(&self, limit: i64) -> Result<Vec<QueueListing>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{LISTING}
+             WHERE q.state = 'declined' AND m.kind IN ('P', 'T')
+             ORDER BY q.updated_at DESC, q.message_id DESC
+             LIMIT ?1"
+        ))?;
+        let rows = stmt.query_map([limit], queue_listing)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -1485,7 +1502,8 @@ impl Tx<'_> {
             })?;
             rows.collect::<rusqlite::Result<_>>()?
         };
-        let retryable = |state: &str| matches!(state, "offered" | "rejected" | "deferred");
+        let retryable =
+            |state: &str| matches!(state, "offered" | "rejected" | "declined" | "deferred");
         let uncertain = rows.iter().filter(|(_, _, s)| s == "offered").count();
         let single = rows.len() == 1;
         let chosen = |address: &str, state: &str| match which {
@@ -1607,7 +1625,7 @@ impl Tx<'_> {
     }
 
     /// Records how a message's offer to a BBS partner went: `sent`,
-    /// `rejected` (final), or `deferred` (counts an attempt). A BBS partner
+    /// `rejected` or `declined` (final), or `deferred` (counts an attempt). A BBS partner
     /// gets each message once, so this is its one delivery; SMTP deliveries
     /// are per recipient and set with
     /// [`set_delivery_state`](Self::set_delivery_state), so SMTP is refused

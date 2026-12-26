@@ -457,7 +457,7 @@ impl Forwarder {
                 Answer::Accept => "accepted",
                 Answer::Reject => "rejected or duplicate",
                 Answer::Defer => "deferred",
-                Answer::Resume(_) => "resume asked; sent whole",
+                Answer::Resume(_) => "resume asked",
             };
             tracing::info!(
                 event = "forwarding.answered", %partner, message_id = m.message_id,
@@ -481,10 +481,12 @@ impl Forwarder {
                     );
                     unconfirmed.push((m.message_id, offer.bid.clone()));
                 }
-                // They have it or won't take it: either way, done with it.
+                // They have it or won't take it: either way, not offered
+                // again unless a sysop requeues it.
                 Answer::Reject => {
                     summary.declined_by_partner += 1;
-                    states.push((m.message_id, "sent"));
+                    crate::proto::log_declined(partner, m, &offer.bid);
+                    states.push((m.message_id, "declined"));
                 }
                 Answer::Defer => states.push((m.message_id, "deferred")),
             }

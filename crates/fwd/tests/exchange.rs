@@ -166,6 +166,10 @@ async fn two_way_exchange() {
     let (caller, answerer) = session(&a, &b).await;
     assert_eq!((caller.declined_by_partner, answerer.declined_by_us), (1, 1));
     assert_eq!(b.store.call(|s| s.count(Table::Messages)).await.unwrap().unwrap(), 2);
+    // `NO` doesn't say it arrived: declined, not sent, and not offered again.
+    let state = a.store.call(move |s| s.offer_state(id, "Q2XYZ")).await.unwrap().unwrap();
+    assert_eq!(state.as_deref(), Some("declined"));
+    assert!(a.store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

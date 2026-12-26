@@ -113,13 +113,14 @@ pub(crate) async fn queue(State(web): State<Web>, headers: HeaderMap) -> Respons
     let Some(me) = web.session(&headers).await.filter(|m| m.sysop) else {
         return Redirect::to("/").into_response();
     };
-    let (counts, listing, held, unresolved) = match web
+    let (counts, listing, held, unresolved, declined) = match web
         .read_store(|s| {
             Ok((
                 s.forward_counts()?,
                 s.forward_listing(None, LISTED)?,
                 s.held_messages()?.len(),
                 s.forward_unresolved(ferrite_routing::SMTP_QUEUE)?,
+                s.forward_declined(DECLINED_LISTED)?,
             ))
         })
         .await
@@ -143,6 +144,31 @@ pub(crate) async fn queue(State(web): State<Web>, headers: HeaderMap) -> Respons
         }
     }
     let _ = write!(body, "<p><a href=\"/sysop/held\">{held} held</a> for review.</p>");
+    // Personal mail and traffic a partner said no to: it has them, or won't
+    // take them, and B1 doesn't say which. Bulletins aren't listed.
+    if !declined.is_empty() {
+        body.push_str(
+            "<h2>Personal mail and traffic a partner declined</h2>             <table><tr><th>Partner</th><th>#</th><th>Type</th><th>To</th><th>From</th>             <th>Subject</th><th>BID</th><th>Declined</th></tr>",
+        );
+        for l in &declined {
+            let subject = l.subject.as_deref().filter(|s| !s.is_empty()).unwrap_or("(no subject)");
+            let _ = write!(
+                body,
+                "<tr><td>{}</td><td>{id}</td><td>{}</td><td>{}</td><td>{}</td>                 <td><a href=\"/sysop/queue/{id}\">{}</a></td><td>{}</td><td>{}</td></tr>",
+                esc(&l.partner),
+                l.kind.map(String::from).unwrap_or_default(),
+                esc(l.to()),
+                esc(l.from_addr.as_deref().unwrap_or("")),
+                esc(subject),
+                esc(l.bid.as_deref().unwrap_or("")),
+                when(Some(l.updated_at)),
+                id = l.message_id,
+            );
+        }
+        body.push_str(
+            "</table><p>The partner may have these already, or refused them (too large,              say). To offer one again:              <code>ferrite-bbs forward requeue N --queue PARTNER</code>.</p>",
+        );
+    }
     // Internet mail whose outcome nobody confirmed (F120): kept apart from
     // what a peer refused, since the far end may have these.
     if !unresolved.is_empty() {
@@ -175,6 +201,9 @@ pub(crate) async fn queue(State(web): State<Web>, headers: HeaderMap) -> Respons
 
 /// How many waiting deliveries the queue page lists.
 const LISTED: i64 = 500;
+
+/// How many declined deliveries it lists, most recent first.
+const DECLINED_LISTED: i64 = 100;
 
 fn when(t: Option<i64>) -> String {
     t.and_then(|t| jiff::Timestamp::from_second(t).ok())

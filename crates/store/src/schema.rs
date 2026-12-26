@@ -273,4 +273,33 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         note       TEXT
     );
     "#,
+    // 15: `declined`, a BBS partner's no (B1 `-`, MBL `NO`): it has the
+    // message or won't take it, and doesn't say which. Final, as `sent` is,
+    // but kept apart from it, so a refusal isn't taken for a delivery.
+    r#"
+    CREATE TABLE forward_queue_15 (
+        message_id      INTEGER NOT NULL REFERENCES messages (id),
+        partner         TEXT NOT NULL,
+        recipient       TEXT NOT NULL DEFAULT '',
+        state           TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (state IN ('held', 'pending', 'offered', 'sent', 'rejected',
+                                         'deferred', 'declined')),
+        attempts        INTEGER NOT NULL DEFAULT 0,
+        updated_at      INTEGER NOT NULL,
+        next_attempt_at INTEGER,
+        unconfirmed     TEXT,
+        unconfirmed_at  INTEGER,
+        eligible_at     INTEGER,
+        PRIMARY KEY (message_id, partner, recipient)
+    );
+    INSERT INTO forward_queue_15 (message_id, partner, recipient, state, attempts, updated_at,
+                                  next_attempt_at, unconfirmed, unconfirmed_at, eligible_at)
+        SELECT message_id, partner, recipient, state, attempts, updated_at,
+               next_attempt_at, unconfirmed, unconfirmed_at, eligible_at
+        FROM forward_queue;
+    DROP TABLE forward_queue;
+    ALTER TABLE forward_queue_15 RENAME TO forward_queue;
+    CREATE INDEX forward_queue_partner ON forward_queue (partner, state);
+    CREATE INDEX forward_queue_due ON forward_queue (partner, state, next_attempt_at);
+    "#,
 ];

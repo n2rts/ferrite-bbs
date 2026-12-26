@@ -142,9 +142,9 @@ of value gets a row here first.
 | `filed` | list | The areas a message was filed in |
 | `queued` | list | The forward queues a message is ready to go in |
 | `waiting` | list | The forward queues a message waits in, until it's released |
-| `state` | string | A delivery's state in its queue: `pending`, `sent`, `held`, ... |
+| `state` | string | A delivery's state in its queue: `pending`, `sent`, `declined`, `held`, ... |
 | `proposal` | string | A forwarding proposal, exactly as sent or received |
-| `answer` | string | What was said to a proposal. The partner's: `accepted`, `duplicate`, `rejected`, `deferred`, or in B1 `rejected or duplicate` (it doesn't say which). Ours: `accepted`, `declined`, `deferred` |
+| `answer` | string | What was said to a proposal. The partner's: `accepted`, `duplicate`, `rejected`, `deferred`, or in B1 `rejected or duplicate` (it doesn't say which) and `resume asked` (the whole message is sent). Ours: `accepted`, `declined`, `deferred` |
 | `reply` | string | A reply from the far end, as received |
 | `bytes` | number | A size in bytes |
 | `compressed` | number | A size in bytes, compressed |

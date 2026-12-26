@@ -213,3 +213,42 @@ fn a_failed_upgrade_changes_nothing() {
     assert_eq!(s.schema_version().unwrap(), version_now());
     assert_eq!(s.list_area(1, 1).unwrap().len(), 2);
 }
+
+/// Migration 15 rebuilds the forward queue to allow `declined`: every
+/// delivery a station at 14 had keeps all its columns, and a BBS partner's
+/// delivery can then be declined.
+#[test]
+fn the_queue_rebuild_keeps_every_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ferrite.db");
+    old_station(&path, 14);
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO forward_queue (message_id, partner, recipient, state, attempts,
+                 updated_at, next_attempt_at, unconfirmed, unconfirmed_at, eligible_at)
+                 VALUES (2, 'Q2XYZ', '', 'deferred', 3, 7, 900, 'peer Q2XYZ, after data', 8, 6);",
+        )
+        .unwrap();
+    let mut s = Store::open(&path).unwrap();
+    assert_eq!(s.schema_version().unwrap(), version_now());
+    // Every column, as text, from the file itself.
+    let row: String = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT concat_ws('|', state, attempts, updated_at, next_attempt_at, unconfirmed,
+                              unconfirmed_at, eligible_at)
+             FROM forward_queue WHERE message_id = 2 AND partner = 'Q2XYZ'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(row, "deferred|3|7|900|peer Q2XYZ, after data|8|6");
+    assert_eq!(
+        s.delivery_state(&QueueKey::new(1, "SMTP", Some("pat@example.org"))).unwrap().as_deref(),
+        Some("pending"),
+        "the other delivery too"
+    );
+    assert_eq!(s.transaction(|tx| tx.set_offer_state(2, "Q2XYZ", "declined")).unwrap(), 1);
+    assert_eq!(s.offer_state(2, "Q2XYZ").unwrap().as_deref(), Some("declined"));
+}
