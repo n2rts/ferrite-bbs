@@ -620,3 +620,55 @@ async fn b1_a_record_after_the_cutoff_is_logged_when_it_commits() {
 async fn ascii_a_record_after_the_cutoff_is_logged_when_it_commits() {
     acknowledged_in_flight(false, true, "Q9ABC").await;
 }
+
+/// The entire FS line is a reply, even if a later payload write fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_b1_decline_survives_a_broken_write_in_the_same_batch() {
+    let a = station("Q1ABC", "Q2XYZ");
+    let bid =
+        post(&a, "q3def@q3def.#nyc.ny.usa.noam", MessageType::Personal, "First", b"Hi.\r\n").await;
+    post(&a, "tech@ww", MessageType::Bulletin, "Second", b"Next.\r\n").await;
+    let (x, y) = tokio::io::duplex(8192);
+    let mut local = Pipe::new(x);
+    let peer = async {
+        let mut remote = Pipe::new(y);
+        remote.write_text(&format!("{}\n>\n", ferrite_mailbox::SID_B1)).await.unwrap();
+        let mut offers = Vec::new();
+        loop {
+            let line = remote.read_line().await.unwrap().unwrap();
+            if line.starts_with("FA ") {
+                offers.push(line);
+            } else if line == "F>" {
+                break;
+            }
+        }
+        assert_eq!(offers.len(), 2);
+        assert!(offers[0].contains(&bid));
+        remote.write_text("FS -+\n").await.unwrap();
+        // Drop the peer before it reads the accepted message.
+    };
+    let (result, ()) = tokio::join!(a.call(&mut local, "Q2XYZ"), peer);
+    assert!(result.is_err());
+    assert!(local.written.contains(&1), "attempted the message block");
+    let q = a.store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap();
+    assert_eq!(q.len(), 1, "only the interrupted transfer should be offered again");
+    assert_eq!(q[0].subject.as_deref(), Some("Second"));
+    let declined = a.store.call(|s| s.forward_declined(10)).await.unwrap().unwrap();
+    assert_eq!(declined.len(), 1);
+}
+
+/// A complete negative reply needs no follow-up prompt to settle the offer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_decline_survives_disconnect_before_the_next_prompt() {
+    let a = station("Q1ABC", "Q2XYZ");
+    let bid =
+        post(&a, "q3def@q3def.#nyc.ny.usa.noam", MessageType::Personal, "First", b"Hi.\r\n").await;
+    let mut t =
+        support::Script::new(format!("{}\r>\r>\rNO\r", ferrite_fwd::sid::ours()).as_bytes());
+    assert!(a.call(&mut t, "Q2XYZ").await.is_err());
+    assert!(String::from_utf8_lossy(&t.written).contains(&bid), "sent the offer");
+    let q = a.store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap();
+    assert!(q.is_empty(), "the partner already said NO");
+    let declined = a.store.call(|s| s.forward_declined(10)).await.unwrap().unwrap();
+    assert_eq!(declined.len(), 1);
+}

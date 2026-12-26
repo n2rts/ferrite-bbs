@@ -450,7 +450,11 @@ impl Forwarder {
                 _ => return Err(io::Error::other(format!("unexpected answer {line:?}"))),
             }
         };
+        // Every answer is recorded before anything is transmitted: a
+        // transmission that fails must not lose the batch's declines and
+        // deferrals.
         let mut states = Vec::new();
+        let mut accepted = Vec::new();
         for ((m, a), offer) in batch.iter().zip(&answers).zip(&offers) {
             // B1's `-` doesn't say which: a duplicate (they have it) or refused.
             let answer = match a {
@@ -464,23 +468,7 @@ impl Forwarder {
                 bid = %offer.bid, %answer, "forwarding: answered",
             );
             match a {
-                Answer::Accept | Answer::Resume(_) => {
-                    let text = self.outgoing_text(m, partner);
-                    let subject = m
-                        .subject
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or("(no subject)");
-                    let block = encode_message(subject, &text);
-                    t.write_bytes(&block).await?;
-                    // Not yet received: the partner's next turn confirms it.
-                    tracing::info!(
-                        event = "forwarding.transmitted", %partner, message_id = m.message_id,
-                        bid = %offer.bid, bytes = text.len(), compressed = block.len(),
-                        "forwarding: transmitted",
-                    );
-                    unconfirmed.push((m.message_id, offer.bid.clone()));
-                }
+                Answer::Accept | Answer::Resume(_) => accepted.push((m, offer)),
                 // They have it or won't take it: either way, not offered
                 // again unless a sysop requeues it.
                 Answer::Reject => {
@@ -504,6 +492,20 @@ impl Forwarder {
             .await
             .map_err(io::Error::other)?
             .map_err(io::Error::other)?;
+        for (m, offer) in accepted {
+            let text = self.outgoing_text(m, partner);
+            let subject =
+                m.subject.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("(no subject)");
+            let block = encode_message(subject, &text);
+            t.write_bytes(&block).await?;
+            // Not yet received: the partner's next turn confirms it.
+            tracing::info!(
+                event = "forwarding.transmitted", %partner, message_id = m.message_id,
+                bid = %offer.bid, bytes = text.len(), compressed = block.len(),
+                "forwarding: transmitted",
+            );
+            unconfirmed.push((m.message_id, offer.bid.clone()));
+        }
         Ok(true)
     }
 

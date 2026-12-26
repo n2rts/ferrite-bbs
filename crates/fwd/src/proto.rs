@@ -317,30 +317,31 @@ impl Forwarder {
                 summary.sent += n;
                 continue;
             }
-            let state = if reply_up.starts_with("NO") || reply_up.starts_with("REJ") {
-                // They have it or don't want it: either way, not offered
-                // again unless a sysop requeues it. `NO` doesn't say which.
-                let rejected = reply_up.starts_with("REJ");
-                answer(if rejected { "rejected" } else { "duplicate" });
-                wait_prompt(t).await?;
-                summary.declined_by_partner += 1;
-                if !rejected {
-                    log_declined(partner, &m, &bid);
-                }
-                if rejected { "rejected" } else { "declined" }
-            } else {
+            if !(reply_up.starts_with("NO") || reply_up.starts_with("REJ")) {
                 tracing::warn!(
                     event = "forwarding.unexpected_reply", %partner, message_id = m.message_id,
                     %bid, reply = %reply.trim(), "forwarding: unexpected reply; stopping",
                 );
                 return Err(io::Error::other(format!("unexpected reply {:?}", reply.trim())));
-            };
+            }
+            // They have it or don't want it: either way, not offered again
+            // unless a sysop requeues it. `NO` doesn't say which. Recorded
+            // before waiting for the prompt: the answer stands even if the
+            // partner hangs up before sending one.
+            let rejected = reply_up.starts_with("REJ");
+            answer(if rejected { "rejected" } else { "declined" });
+            summary.declined_by_partner += 1;
+            if !rejected {
+                log_declined(partner, &m, &bid);
+            }
+            let state = if rejected { "rejected" } else { "declined" };
             let (id, p) = (m.message_id, partner.to_string());
             self.store
                 .call(move |s| s.transaction(|tx| tx.set_offer_state(id, &p, state)))
                 .await
                 .map_err(io::Error::other)?
                 .map_err(io::Error::other)?;
+            wait_prompt(t).await?;
         }
         Ok(sent)
     }
