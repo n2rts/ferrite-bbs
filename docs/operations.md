@@ -44,6 +44,8 @@ The first run:
 
 It doesn't start anything. The service runs as `ferrite` with only two
 capabilities: low ports (SMTP on 25) and the raw socket AXIP needs.
+AX.25 and NET/ROM are ferrite's own, so the kernel's AX.25 support (its
+modules, `kissattach`, ax25-tools) isn't needed, and any kernel will do.
 
 ## 3. Configure
 

@@ -23,6 +23,9 @@ already on the network, JNOS, LinBPQ, and FBB among them, unmodified.
   scheduler that calls each partner on its own, a few at a time.
 - **The node.** AX.25 connected mode, AXIP (IP protocol 93) and AXUDP ports,
   NET/ROM routing (NODES broadcasts, quality, obsolescence) and circuits.
+  All of it in ferrite itself, none of it the Linux kernel's: no AX.25
+  modules, `kissattach`, or ax25-tools, on any kernel. AXIP needs only a raw
+  IP socket (`CAP_NET_RAW`); AXUDP, an ordinary UDP one.
 - **Mail and news clients.** SMTP in and out (MX lookup or a smarthost),
   POP3, IMAP (areas as folders, read state shared with the BBS), NNTP
   (public areas as newsgroups), and Atom feeds. STARTTLS and implicit TLS,
