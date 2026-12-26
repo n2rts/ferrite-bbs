@@ -251,12 +251,12 @@ pub async fn stopped(mut stop: watch::Receiver<bool>) {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/ports.rs"]
+mod ports;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    // `tests/support/ports.rs` (relative to `src/listen/tests/`).
-    #[path = "../../../tests/support/ports.rs"]
-    mod ports;
 
     fn registry() -> Arc<Registry> {
         let config: ferrite_config::Config =
