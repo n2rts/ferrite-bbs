@@ -378,7 +378,8 @@ pub async fn start(
         .filter(|c| *c != call)
         .collect();
     let mut node = Node::new(call.clone(), &nr.alias, params);
-    node.start_ids_at(first_circuit_id());
+    let (index, id) = first_circuit();
+    node.start_circuits_at(index, id);
     let mut driver = Driver {
         node,
         neighbors: Vec::new(),
@@ -528,16 +529,18 @@ pub async fn start(
     Some(NodeHandle { cmd: cmd_tx, call })
 }
 
-/// A first NET/ROM circuit ID (1 to 255) that differs from run to run, so a
-/// restarted node doesn't repeat the circuits a peer may still hold open
-/// from the last run (`Node::start_ids_at`). `RandomState` is seeded afresh
-/// in each process; the clock is mixed in as well.
-fn first_circuit_id() -> u8 {
+/// The first NET/ROM circuit's index (0 to 255) and ID (1 to 255), which
+/// differ from run to run, so a restarted node doesn't repeat the circuits a
+/// peer may still hold open from the last run (`Node::start_circuits_at`).
+/// `RandomState` is seeded afresh in each process; the clock is mixed in as
+/// well.
+fn first_circuit() -> (u8, u8) {
     use std::hash::{BuildHasher, Hasher};
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     h.write_u128(now.map(|d| d.as_nanos()).unwrap_or(0));
-    (h.finish() % 255) as u8 + 1
+    let r = h.finish();
+    ((r >> 8) as u8, (r % 255) as u8 + 1)
 }
 
 /// Resolves once `stop` turns true; the borrow guard stays inside, so the
@@ -1224,13 +1227,16 @@ impl Driver {
 mod tests {
     use super::*;
 
-    /// First circuit IDs are never 0 and vary: a restart doesn't begin
-    /// where the last run did (20 draws all alike: about 1 in 10^46).
+    /// First circuit numbers vary, index and ID alike, and an ID is never 0:
+    /// a restart doesn't begin where the last run did (20 draws all alike,
+    /// in either: about 1 in 10^45).
     #[test]
-    fn first_circuit_ids_vary() {
-        let ids: HashSet<u8> = (0..20).map(|_| first_circuit_id()).collect();
+    fn first_circuits_vary() {
+        let draws: Vec<(u8, u8)> = (0..20).map(|_| first_circuit()).collect();
+        let indexes: HashSet<u8> = draws.iter().map(|d| d.0).collect();
+        let ids: HashSet<u8> = draws.iter().map(|d| d.1).collect();
         assert!(!ids.contains(&0));
-        assert!(ids.len() > 1, "{ids:?}");
+        assert!(indexes.len() > 1 && ids.len() > 1, "{draws:?}");
     }
 
     /// A terminal for circuit 7 (generation 1) with `parts` already

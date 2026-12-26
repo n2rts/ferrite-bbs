@@ -146,6 +146,9 @@ pub struct Node {
     params: Params,
     table: BTreeMap<Address, Destination>,
     circuits: HashMap<u8, Circ>,
+    /// Where the search for a free circuit index starts: just past the last
+    /// one given, so an index isn't reused as soon as its circuit closes.
+    next_index: u8,
     next_id: u8,
     gone: Vec<Gone>,
 }
@@ -158,18 +161,22 @@ impl Node {
             params,
             table: BTreeMap::new(),
             circuits: HashMap::new(),
+            next_index: 0,
             next_id: 1,
             gone: Vec::new(),
         }
     }
 
-    /// Where circuit IDs start (1 to 255; 0 is taken as 1). A node started
-    /// again should start somewhere else: a peer may still hold a circuit
-    /// from the last run, and takes a connect request with that circuit's
-    /// index and ID as a repeat of it, answering for the old session
-    /// (LinBPQ 6.0.26.1 does, seen 2026-12-25). The daemon picks a random
-    /// start; a new node starts at 1.
-    pub fn start_ids_at(&mut self, id: u8) {
+    /// Where circuit numbers start: the index (0 to 255) and the ID (1 to
+    /// 255; 0 is taken as 1). A node started again should start somewhere
+    /// else: a peer may still hold a circuit from the last run, and takes a
+    /// connect request with that circuit's index and ID as a repeat of it,
+    /// answering for the old session (LinBPQ 6.0.26.1 does, seen
+    /// 2026-12-25). Both count on from there, so a random start for both
+    /// makes a repeat about 1 in 65,000, where the ID alone made it 1 in
+    /// 255. The daemon picks a random start; a new node starts at (0, 1).
+    pub fn start_circuits_at(&mut self, index: u8, id: u8) {
+        self.next_index = index;
         self.next_id = id.max(1);
     }
 
@@ -315,7 +322,10 @@ impl Node {
     }
 
     fn alloc(&mut self) -> Option<(u8, u8)> {
-        let index = (0..=255u8).find(|i| !self.circuits.contains_key(i))?;
+        let index = (0..=255u8)
+            .map(|i| self.next_index.wrapping_add(i))
+            .find(|i| !self.circuits.contains_key(i))?;
+        self.next_index = index.wrapping_add(1);
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
         Some((index, id))
@@ -1168,11 +1178,11 @@ mod tests {
     #[test]
     fn circuit_ids_start_where_told() {
         let now = Instant::now();
-        let first_id = |start: Option<u8>| {
+        let first_id = |start: Option<(u8, u8)>| {
             let mut x = Node::new(a("Q1ABC-7"), "QABC", Params::default());
             x.add_neighbor(&a("Q3DEF-7"), "QDEF");
-            if let Some(s) = start {
-                x.start_ids_at(s);
+            if let Some((index, id)) = start {
+                x.start_circuits_at(index, id);
             }
             let ids: Vec<(u8, u8)> = (0..3)
                 .map(|_| {
@@ -1183,9 +1193,43 @@ mod tests {
                 .collect();
             ids
         };
-        assert_eq!(first_id(None), [(0, 1), (1, 2), (2, 3)], "a new node starts at 1");
-        assert_eq!(first_id(Some(254)), [(0, 254), (1, 255), (2, 1)], "wraps past 255, skips 0");
-        assert_eq!(first_id(Some(0))[0], (0, 1), "0 is taken as 1");
+        assert_eq!(first_id(None), [(0, 1), (1, 2), (2, 3)], "a new node starts at (0, 1)");
+        assert_eq!(
+            first_id(Some((255, 254))),
+            [(255, 254), (0, 255), (1, 1)],
+            "both wrap past 255; an ID skips 0"
+        );
+        assert_eq!(first_id(Some((7, 0)))[0], (7, 1), "ID 0 is taken as 1");
+    }
+
+    /// An index isn't given again as soon as its circuit closes: the search
+    /// starts past the last one given (the lowest free one would be 0).
+    #[test]
+    fn a_freed_circuit_index_isnt_given_again_at_once() {
+        let now = Instant::now();
+        let mut x = Node::new(a("Q1ABC-7"), "QABC", Params::default());
+        let node = a("Q3DEF-7");
+        x.add_neighbor(&node, "QDEF");
+        let open = |x: &mut Node| first_packet(&x.connect(&a("Q1ABC"), &node, now).unwrap().1);
+        let first = open(&mut x);
+        assert_eq!((first.index, open(&mut x).index), (0, 1));
+        // The peer refuses the first: its index is free at once.
+        let refused = Packet {
+            origin: node.clone(),
+            dest: a("Q1ABC-7"),
+            ttl: 25,
+            index: first.index,
+            id: first.id,
+            tx: 0,
+            rx: 0,
+            opcode: Opcode::ConnectAck,
+            flags: CHOKE,
+            payload: vec![4],
+        };
+        let outs = x.receive(&node, &refused.encode(), now);
+        assert!(outs.contains(&Out::Closed { circuit: 0, reason: "refused" }), "{outs:?}");
+        // But the search goes on past it.
+        assert_eq!(open(&mut x).index, 2);
     }
 
     /// A circuit to a BBS application call on a LinBPQ node (seen with
