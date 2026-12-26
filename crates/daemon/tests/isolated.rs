@@ -8,6 +8,10 @@ use std::time::Duration;
 use ferrite_daemon::admin::{self, Request, Response};
 use tokio::net::TcpListener;
 
+#[path = "support/ports.rs"]
+mod ports;
+use ports::free_port;
+
 fn pipe(name: &str, dir: &tempfile::TempDir) -> PathBuf {
     if cfg!(windows) {
         PathBuf::from(format!(r"\\.\pipe\ferrite-bbs-test-{}-{name}", std::process::id()))
@@ -136,9 +140,7 @@ async fn gateway_reaches_out(isolated: bool) -> bool {
             let _ = c.write_all(b"Sunny, 20 C\r\n").await;
         }
     });
-    let telnet = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let telnet_addr = telnet.local_addr().unwrap();
-    drop(telnet);
+    let telnet_addr = free_port();
     let ep = pipe(if isolated { "gateway-isolated" } else { "gateway-connected" }, &dir);
     let write_config = |description: &str| {
         let config = format!(

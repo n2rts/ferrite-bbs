@@ -254,6 +254,10 @@ pub async fn stopped(mut stop: watch::Receiver<bool>) {
 mod tests {
     use super::*;
 
+    // `tests/support/ports.rs` (relative to `src/listen/tests/`).
+    #[path = "../../../tests/support/ports.rs"]
+    mod ports;
+
     fn registry() -> Arc<Registry> {
         let config: ferrite_config::Config =
             toml::from_str("[station]\ncallsign = 'Q1ABC'").unwrap();
@@ -338,7 +342,7 @@ mod tests {
             log
         });
 
-        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let addr = ports::free_port();
         let (_tx, stop) = watch::channel(false);
         let permit = ferrite_core::Live::new(vec!["127.0.0.0/8".parse::<Cidr>().unwrap()]);
         // A byte `x` ends normally; anything else fails.

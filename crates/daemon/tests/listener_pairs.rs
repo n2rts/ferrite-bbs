@@ -12,6 +12,10 @@ use ferrite_daemon::admin::{self, Request, Response};
 use ferrite_daemon::registry::{ListenerState, StatusReport};
 use tokio::io::AsyncReadExt;
 
+#[path = "support/ports.rs"]
+mod ports;
+use ports::free_port;
+
 const PAIRS: [(&str, &str, &str); 5] = [
     ("smtp", "smtp", "smtps"),
     ("imap", "imap", "imaps"),
@@ -19,10 +23,6 @@ const PAIRS: [(&str, &str, &str); 5] = [
     ("irc", "irc", "ircs"),
     ("pop3", "pop3", "pop3s"),
 ];
-
-fn free() -> SocketAddr {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap()
-}
 
 fn pipe(dir: &tempfile::TempDir) -> PathBuf {
     if cfg!(windows) {
@@ -63,7 +63,8 @@ async fn paired_listeners_keep_their_names_places_and_permits() {
 
     // One address of each listener; nntps's is taken already, so its bind
     // fails, and it alone.
-    let addrs: Vec<(SocketAddr, SocketAddr)> = PAIRS.iter().map(|_| (free(), free())).collect();
+    let addrs: Vec<(SocketAddr, SocketAddr)> =
+        PAIRS.iter().map(|_| (free_port(), free_port())).collect();
     let taken = std::net::TcpListener::bind(addrs[2].1).unwrap();
     let write = |imap_permit: &str| {
         let mut cfg = format!(

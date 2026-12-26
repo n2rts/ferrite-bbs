@@ -7,6 +7,10 @@ use std::time::Duration;
 use ferrite_daemon::admin::{self, Request, Response};
 use tokio::io::AsyncReadExt;
 
+#[path = "support/ports.rs"]
+mod ports;
+use ports::free_port;
+
 fn endpoint(dir: &tempfile::TempDir) -> PathBuf {
     if cfg!(windows) {
         PathBuf::from(format!(r"\\.\pipe\ferrite-bbs-test-{}-reload", std::process::id()))
@@ -37,9 +41,7 @@ async fn let_in(addr: std::net::SocketAddr) -> bool {
 async fn reload_applies_live_settings_and_reports_the_rest() {
     let dir = tempfile::tempdir().unwrap();
     let ep = endpoint(&dir);
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let telnet = l.local_addr().unwrap();
-    drop(l);
+    let telnet = free_port();
     let path = dir.path().join("ferrite.toml");
     std::fs::write(&path, config(&dir, &ep, telnet, "")).unwrap();
     std::fs::write(dir.path().join("routes.toml"), "").unwrap();

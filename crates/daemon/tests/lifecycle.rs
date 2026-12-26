@@ -12,6 +12,10 @@ use ferrite_daemon::registry::StatusReport;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
+#[path = "support/ports.rs"]
+mod ports;
+use ports::free_port;
+
 fn bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_ferrite-bbs"))
 }
@@ -66,11 +70,6 @@ fn preflight_loads_the_tls_files() {
     );
     assert!(!ok, "{text}");
     assert!(text.contains("[tls]"), "{text}");
-}
-
-/// A free loopback port (bound and released).
-fn free_port() -> SocketAddr {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap()
 }
 
 /// A daemon in the test: its files, its admin endpoint, and how to stop it.

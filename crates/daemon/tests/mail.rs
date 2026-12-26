@@ -10,6 +10,10 @@ use ferrite_store::{AreaKind, Store, StoreHandle, Table, UserRecord};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
+#[path = "support/ports.rs"]
+mod ports;
+use ports::free_port;
+
 const ROUTES: &str = r#"
 [local]
 hosts = ["q1abc.example.org"]
@@ -433,7 +437,7 @@ async fn a_late_deferral_keeps_its_retry_time() {
     let dir = tempfile::tempdir().unwrap();
     let (store, path) = disk_store(&dir);
     // Nobody listens here: every attempt is a temporary failure.
-    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let closed = free_port();
     let client = ferrite_smtp::Client {
         store: store.clone(),
         hostname: "q1abc.example.org".into(),

@@ -12,6 +12,10 @@ use ferrite_store::{Store, StoreHandle};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 
+#[path = "support/ports.rs"]
+mod ports;
+use ports::free_port;
+
 fn web() -> ferrite_web::Web {
     let cx = Arc::new(ferrite_mailbox::Context::new(
         StoreHandle::spawn(Store::open_in_memory().unwrap()),
@@ -119,9 +123,7 @@ async fn banner(c: &mut TcpStream) -> bool {
 async fn a_service_is_limited_and_status_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let ep = pipe(&dir);
-    let telnet = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = telnet.local_addr().unwrap();
-    drop(telnet);
+    let addr = free_port();
     let config = format!(
         "[station]\ncallsign = 'Q1ABC'\nisolated = true\n[paths]\ndata_dir = '{}'\n\
          [admin]\nsocket = '{}'\n[telnet]\nlisten = ['{addr}']\n\

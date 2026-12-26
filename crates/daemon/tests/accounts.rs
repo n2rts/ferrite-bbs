@@ -16,6 +16,10 @@ use ferrite_store::{AreaKind, NewMessage, Store, UserRecord};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
+#[path = "support/ports.rs"]
+mod ports;
+use ports::free_port;
+
 const WAIT: Duration = Duration::from_secs(10);
 
 struct Station {
@@ -28,11 +32,6 @@ struct Station {
     smtps: SocketAddr,
     smtp: SocketAddr,
     daemon: tokio::task::JoinHandle<anyhow::Result<()>>,
-}
-
-fn free() -> SocketAddr {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap()
 }
 
 fn pipe(dir: &tempfile::TempDir, name: &str) -> PathBuf {
@@ -86,7 +85,7 @@ async fn station(name: &str) -> Station {
         .unwrap();
     }
     let (telnet, imaps, nntps, pop3, smtps, smtp) =
-        (free(), free(), free(), free(), free(), free());
+        (free_port(), free_port(), free_port(), free_port(), free_port(), free_port());
     let ep = pipe(&dir, name);
     let config = format!(
         "[station]\ncallsign = 'Q1ABC'\nisolated = true\n\
