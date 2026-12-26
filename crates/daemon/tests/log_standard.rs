@@ -13,9 +13,15 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+/// A file as LF text, however the checkout ended its lines (Git on Windows
+/// may write CRLF).
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap().replace("\r\n", "\n")
+}
+
 /// The page's components, and its fields with their value column.
 fn standard() -> (Vec<String>, BTreeMap<String, String>) {
-    let doc = std::fs::read_to_string(root().join("docs/logging.md")).unwrap();
+    let doc = read(&root().join("docs/logging.md"));
     let start = doc.find("Components: ").expect("the components list") + "Components: ".len();
     let end = start + doc[start..].find("\n\n").unwrap();
     let components = doc[start..end]
@@ -158,13 +164,13 @@ fn field(arg: &str) -> Option<(String, bool)> {
 #[test]
 fn every_log_line_follows_the_standard() {
     let (components, fields) = standard();
-    let doc = std::fs::read_to_string(root().join("docs/logging.md")).unwrap();
+    let doc = read(&root().join("docs/logging.md"));
     let mut used = BTreeSet::new();
     let mut wrong = Vec::new();
     // Each event's message, and each message's event, wherever they're logged.
     let (mut by_event, mut by_message) = (BTreeMap::new(), BTreeMap::new());
     for path in sources() {
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = read(&path);
         let rel = path.strip_prefix(root()).unwrap_or(&path).display().to_string();
         for call in calls(&text) {
             let at = format!("{rel}:{}", call.line);
@@ -259,7 +265,7 @@ fn every_log_line_follows_the_standard() {
     }
     // The catalog: every event in the source is in it, active, and every
     // active one is in the source. A retired event stays listed.
-    let catalog = std::fs::read_to_string(root().join("docs/log-events.txt")).unwrap();
+    let catalog = read(&root().join("docs/log-events.txt"));
     let (mut active, mut retired) = (BTreeSet::new(), BTreeSet::new());
     let mut last = String::new();
     for line in catalog.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
