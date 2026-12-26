@@ -1475,6 +1475,17 @@ impl Tx<'_> {
         )?)
     }
 
+    /// Raises a counter to at least `value`, so [`Tx::next_counter`] hands
+    /// out only numbers above it. Never lowers one.
+    pub fn raise_counter(&self, name: &str, value: i64) -> Result<()> {
+        self.tx.execute(
+            "INSERT INTO counters (name, value) VALUES (?1, ?2)
+             ON CONFLICT (name) DO UPDATE SET value = max(value, excluded.value)",
+            params![name, value],
+        )?;
+        Ok(())
+    }
+
     pub fn set_password_hash(&self, user_id: i64, hash: &str) -> Result<()> {
         self.tx
             .execute("UPDATE users SET password_hash = ?2 WHERE id = ?1", params![user_id, hash])?;
@@ -1890,6 +1901,12 @@ mod tests {
         s.transaction(|tx| {
             assert_eq!(tx.next_counter("bid")?, 1);
             assert_eq!(tx.next_counter("bid")?, 2);
+            tx.raise_counter("bid", 40)?;
+            assert_eq!(tx.next_counter("bid")?, 41);
+            tx.raise_counter("bid", 10)?;
+            assert_eq!(tx.next_counter("bid")?, 42, "never lowered");
+            tx.raise_counter("other", 7)?;
+            assert_eq!(tx.next_counter("other")?, 8, "a counter not yet used");
             tx.set_roles(u, "user,sysop")?;
             tx.update_profile(u, Some("Pat"), Some("Q1ABC.#NYC.NY.USA.NOAM"), None, Some(true))?;
             Ok(())

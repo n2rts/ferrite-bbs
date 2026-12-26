@@ -130,6 +130,45 @@ fn imports_a_jnos_directory() {
     assert_eq!((tech.messages, tech.held, tech.listed), (3, 1, true));
 }
 
+/// JNOS gives mail entered at the station a BID from its message counter
+/// when forwarding it, and records that BID nowhere: ferrite's numbering
+/// continues after the counter, so it can't repeat one a partner remembers.
+#[test]
+fn own_bids_continue_after_jnos_s_counter() {
+    let d = fixture();
+    write(d.path(), "mqueue/sequence.seq", b"32\n");
+    let mut store = Store::open_in_memory().unwrap();
+    let report = import_jnos(d.path(), &mut store, &Options::default()).unwrap();
+    assert_eq!(report.jnos_sequence, Some(32));
+    assert!(report.to_string().contains("own BIDs      numbered from 33"), "{report}");
+    assert!(!report.warnings.iter().any(|w| w.contains("sequence.seq")), "{report}");
+    let next = store.transaction(|tx| tx.next_counter("bid")).unwrap();
+    assert_eq!(next, 33);
+
+    // Without the counter, the report says what that risks.
+    let d = fixture();
+    let mut store = Store::open_in_memory().unwrap();
+    let report = import_jnos(d.path(), &mut store, &Options::default()).unwrap();
+    assert_eq!(report.jnos_sequence, None);
+    assert!(report.to_string().contains("numbered from 1  <- no JNOS counter"), "{report}");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("no mqueue/sequence.seq") && w.contains("duplicates")),
+        "{report}"
+    );
+    assert_eq!(store.transaction(|tx| tx.next_counter("bid")).unwrap(), 1);
+
+    // A counter that isn't a number is no counter.
+    let d = fixture();
+    write(d.path(), "spool/mqueue/sequence.seq", b"x\n");
+    let mut store = Store::open_in_memory().unwrap();
+    let report = import_jnos(d.path(), &mut store, &Options::default()).unwrap();
+    assert_eq!(report.jnos_sequence, None);
+    assert!(report.warnings.iter().any(|w| w.contains("isn't a number")), "{report}");
+}
+
 #[test]
 fn a_failed_import_changes_nothing() {
     let d = tempfile::tempdir().unwrap();

@@ -314,6 +314,18 @@ where JNOS put it. Fix
 the rules and replay again until there are no differences you can't explain.
 Keep the original JNOS spool until well after the station has moved.
 
+Import from a copy that includes `spool/mqueue`. JNOS gives mail entered at
+the station a BID only when it forwards it, numbered from its message counter
+(`mqueue/sequence.seq`), and records that BID nowhere the import can read.
+Ferrite numbers its own BIDs the same way, so the import starts ferrite's
+numbering after JNOS's counter (the report's `own BIDs` line). Without the
+counter, ferrite starts at 1, repeats BIDs a partner still remembers, and
+the partner declines that mail as a duplicate. The same goes the other way:
+before JNOS runs again after a rollback, write ferrite's counter into JNOS's
+`mqueue/sequence.seq` if it's higher, so JNOS doesn't repeat ferrite's BIDs.
+Read it from a stopped copy of the database:
+`sqlite3 -readonly copy.db "SELECT value FROM counters WHERE name = 'bid'"`.
+
 Before the cutover, `outstanding-jnos` reports what JNOS still owes. It only
 reads, and creates no deliveries anywhere. Run it three times, each to a new
 file: before the first drain attempt (JNOS can lose a recipient during it,

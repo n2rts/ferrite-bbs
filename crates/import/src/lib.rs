@@ -93,6 +93,12 @@ pub struct Report {
     /// kept out of bulletin expiry.
     pub undated: usize,
     pub history_entries: usize,
+    /// JNOS's message counter (`mqueue/sequence.seq`), which ferrite's own
+    /// BID numbering now continues after. JNOS gives mail entered there a
+    /// BID from it when forwarding and records that BID nowhere, so
+    /// starting over at 1 would repeat BIDs a partner remembers. `None`
+    /// if there was none to read (see `warnings`).
+    pub jnos_sequence: Option<i64>,
     pub users: usize,
     /// Accounts from `ftpusers`, and how many got a password.
     pub accounts: usize,
@@ -178,6 +184,7 @@ pub fn import_jnos(dir: &Path, store: &mut Store, opts: &Options) -> Result<Repo
     let ftpusers = text("ftpusers")?;
     let wp_users = text("wp/wpages")?;
     let wp_bbs = text("wp/wpagebbs")?;
+    report.jnos_sequence = jnos_sequence(dir, &mut read_files, &mut report.warnings)?;
     report.newest_file = newest(dir, &read_files);
 
     // Which records are one message, and the BID each keeps (identity.rs,
@@ -251,6 +258,9 @@ pub fn import_jnos(dir: &Path, store: &mut Store, opts: &Options) -> Result<Repo
             }
         } else {
             report.warnings.push("no history file; BID history starts empty".into());
+        }
+        if let Some(n) = report.jnos_sequence {
+            tx.raise_counter("bid", n)?;
         }
 
         let mut user_ids = Vec::new();
@@ -575,6 +585,36 @@ pub struct JnosDirectory {
     pub wp_bbs: std::collections::HashMap<String, String>,
 }
 
+/// JNOS's message counter, from `mqueue/sequence.seq` (where its own binary
+/// was seen to keep it, 2026-12-23). It numbers mail entered at the station,
+/// and the BIDs JNOS gives that mail when forwarding it are base 36 of
+/// numbers no higher (seen 2026-12-26): BIDs in no file the import reads.
+/// Ferrite's numbering, also base 36, has to start above it. `None`, with a
+/// warning, if it can't be read.
+fn jnos_sequence(
+    dir: &Path,
+    read_files: &mut Vec<PathBuf>,
+    warnings: &mut Vec<String>,
+) -> Result<Option<i64>, ImportError> {
+    const REPEATS: &str = "ferrite's own BIDs start at 1 and can repeat ones JNOS gave mail \
+                           entered here when forwarding it, which a partner refuses as \
+                           duplicates: import a copy with JNOS's spool/mqueue";
+    let Some(path) = find(dir, "mqueue").map(|q| q.join("sequence.seq")).filter(|p| p.is_file())
+    else {
+        warnings.push(format!("no mqueue/sequence.seq: {REPEATS}"));
+        return Ok(None);
+    };
+    let text = read_text(&path)?;
+    read_files.push(path);
+    match text.trim().parse::<i64>() {
+        Ok(n) if n >= 0 => Ok(Some(n)),
+        _ => {
+            warnings.push(format!("mqueue/sequence.seq isn't a number: {REPEATS}"));
+            Ok(None)
+        }
+    }
+}
+
 /// A file in the JNOS directory: at the top level, or under `spool/`. Where
 /// both exist, the top level's (callers refuse that first: see
 /// [`ambiguous`]).
@@ -706,6 +746,14 @@ impl fmt::Display for Report {
         writeln!(f, "BID conflicts {}", self.bid_conflicts)?;
         writeln!(f, "undated       {} (never expired automatically)", self.undated)?;
         writeln!(f, "BID history   {} entries", self.history_entries)?;
+        match self.jnos_sequence {
+            Some(n) => {
+                writeln!(f, "own BIDs      numbered from {} (after mqueue/sequence.seq)", n + 1)?
+            }
+            None => {
+                writeln!(f, "own BIDs      numbered from 1  <- no JNOS counter read: see warnings")?
+            }
+        }
         writeln!(f, "users         {}", self.users)?;
         writeln!(f, "accounts      {} ({} with passwords, hashed)", self.accounts, self.passwords)?;
         if !self.sysops.is_empty() {
