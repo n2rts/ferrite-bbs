@@ -114,7 +114,8 @@ struct Seen {
     mailbox_calls: Vec<String>,
     nr_alias: Option<String>,
     nr: Vec<(&'static str, String, String)>,
-    axip: Vec<(String, String, Option<String>)>,
+    /// Name, peer, the call on the attach line, and the line number.
+    axip: Vec<(String, String, Option<String>, usize)>,
     ax25: Vec<(&'static str, String, String)>,
     aprs_server: Option<String>,
     aprs_call: Option<String>,
@@ -281,7 +282,7 @@ pub fn convert_with_secrets(autoexec: &str, secrets_file: &str) -> Conversion {
                 }
             }
             ("attach", "axip") => {
-                s.axip.push((arg(2), arg(4), w.get(5).map(|c| c.to_ascii_uppercase())))
+                s.axip.push((arg(2), arg(4), w.get(5).map(|c| c.to_ascii_uppercase()), n))
             }
             ("attach", "tun") => {
                 note(n, "the tun interface goes away: ferrite uses the host's network stack")
@@ -393,6 +394,24 @@ pub fn convert_with_secrets(autoexec: &str, secrets_file: &str) -> Conversion {
                     w.iter().take(2).cloned().collect::<Vec<_>>().join(" ")
                 ),
             ),
+        }
+    }
+
+    // JNOS takes the call on the attach line as the port's own link address,
+    // which stations set either way: the partner's node call (as seen on a
+    // live station) or the station's own call. The station's own can't be
+    // the neighbor.
+    let own = s.callsign.as_deref().map(|c| c.split('-').next().unwrap_or(c).to_string());
+    for (name, _, neighbor, n) in &mut s.axip {
+        let base = neighbor.as_deref().map(|c| c.split('-').next().unwrap_or(c));
+        if base.is_some() && base == own.as_deref() {
+            notes.push(format!(
+                "line {n}: attach axip {}: {} is this station's own call, not the neighbor: \
+                 set [[axip]] neighbor to the partner's node call",
+                printable(name),
+                printable(neighbor.as_deref().unwrap_or_default())
+            ));
+            *neighbor = None;
         }
     }
 
@@ -512,7 +531,7 @@ pub fn convert_with_secrets(autoexec: &str, secrets_file: &str) -> Conversion {
             }
         }
     }
-    for (name, peer, neighbor) in &s.axip {
+    for (name, peer, neighbor, _) in &s.axip {
         let _ = writeln!(
             c,
             "\n[[axip]]   # attach axip {name}\nname = {}\nkind = \"ip\"\npeer = {}",
@@ -528,7 +547,10 @@ pub fn convert_with_secrets(autoexec: &str, secrets_file: &str) -> Conversion {
                 let _ = writeln!(c, "neighbor = {}", q(nb));
             }
             None => {
-                let _ = writeln!(c, "neighbor = \"Q2XYZ-7\"   # FIXME: no call on the attach line");
+                let _ = writeln!(
+                    c,
+                    "neighbor = \"Q2XYZ-7\"   # FIXME: the partner's node call (not on the attach line)"
+                );
             }
         }
         for (k, v, from) in &s.ax25 {
@@ -711,6 +733,27 @@ at now+0001 "MBOX KICK+"
     /// Every line is converted, set aside on purpose, or noted: none is
     /// skipped without a word (that's how a feature goes missing). A note
     /// quoting a control character still makes a config that loads.
+    /// The call on `attach axip` is the port's own link address to JNOS: a
+    /// station can put its own call there, and that's never the neighbor.
+    #[test]
+    fn the_station_s_own_call_on_attach_axip_isnt_the_neighbor() {
+        let conv = convert(
+            "ax25 mycall Q1ABC\nip address 44.0.0.10\nattach axip TO-Q2 1024 44.0.0.1 Q1ABC\n",
+        );
+        let cfg: ferrite_config::Config =
+            toml::from_str(&conv.config).unwrap_or_else(|e| panic!("{e}\n{}", conv.config));
+        assert!(conv.config.contains("FIXME: the partner's node call"), "{}", conv.config);
+        assert_eq!(cfg.axip[0].neighbor.as_str(), "Q2XYZ-7", "the placeholder");
+        assert!(
+            conv.notes.iter().any(|n| n.starts_with("line 3:") && n.contains("own call")),
+            "{:?}",
+            conv.notes
+        );
+        // Another SSID of the station's call is still its own.
+        let conv = convert("ax25 mycall Q1ABC\nattach axip TO-Q2 1024 44.0.0.1 Q1ABC-7\n");
+        assert!(conv.notes.iter().any(|n| n.contains("own call")), "{:?}", conv.notes);
+    }
+
     #[test]
     fn nothing_is_skipped_silently() {
         let conv = convert(&format!("{AUTOEXEC}frobnicate on\nescape \u{1b}\nwidget mode fast\n"));
