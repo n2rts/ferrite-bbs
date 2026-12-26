@@ -71,6 +71,12 @@ fn our_users_go_to_each_destination() {
             home_bbs: Some("Q1ABC.#NYC.NY.USA.NOAM".into()),
             ..Default::default()
         })?;
+        // Registered here by the bare call: sent with the full address.
+        tx.upsert_user(&UserRecord {
+            login: "Q6MNO".into(),
+            home_bbs: Some("q1abc".into()),
+            ..Default::default()
+        })?;
         // Not registered: not sent.
         tx.upsert_user(&UserRecord { login: "Q4GHI".into(), ..Default::default() })?;
         // A BBS partner account: not sent.
@@ -99,6 +105,7 @@ fn our_users_go_to_each_destination() {
     assert_eq!(q.len(), 1);
     let text = String::from_utf8_lossy(&q[0].raw);
     assert!(text.contains("Q3DEF/U @ Q1ABC.#NYC.NY.USA.NOAM zip ? Pat ?"), "{text}");
+    assert!(text.contains("Q6MNO/U @ Q1ABC.#NYC.NY.USA.NOAM zip"), "{text}");
     assert!(!text.contains("Q4GHI") && !text.contains("Q2XYZ/U"), "{text}");
     assert_eq!(q[0].to_addr.as_deref(), Some("wp@q2xyz"));
     assert_eq!(s.count(Table::WpUsers).unwrap(), 0, "the old entry aged out");

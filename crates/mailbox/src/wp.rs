@@ -144,13 +144,14 @@ pub fn send_updates(
 ) -> Result<Sent, crate::PostError> {
     let now = jiff::Timestamp::now();
     let date = now.strftime("%y%m%d").to_string();
+    let own_call = station.callsign.base().to_string();
     let lines: Vec<String> = store
         .users()?
         .into_iter()
         .filter(|u| !u.has_role("bbs") && !u.has_role("disabled"))
         .filter(|u| ferrite_core::Callsign::looks_like(&u.login))
         .filter_map(|u| {
-            let home = u.home_bbs.clone()?.to_ascii_uppercase();
+            let home = full_home(&u.home_bbs?, &own_call, hierarchy);
             Some(format_line(&Entry {
                 date: date.clone(),
                 call: u.login.to_ascii_uppercase(),
@@ -201,6 +202,23 @@ pub fn send_updates(
     Ok(out)
 }
 
+/// A user's home BBS as an update gives it: this station's full
+/// hierarchical address when the user registered this station by its bare
+/// call (`Q1ABC` becomes `Q1ABC.#NYC.NY.USA.NOAM`), as JNOS's updates and
+/// FBB's documented form have it; any other home as registered; the bare
+/// call when no hierarchy is configured.
+fn full_home(home: &str, own_call: &str, hierarchy: Option<&str>) -> String {
+    let home = home.trim().to_ascii_uppercase();
+    match hierarchy {
+        Some(h)
+            if home.eq_ignore_ascii_case(own_call) && bbs_of(h).eq_ignore_ascii_case(own_call) =>
+        {
+            h.trim().to_ascii_uppercase()
+        }
+        _ => home,
+    }
+}
+
 /// The home BBS call (the first component of the home address).
 pub fn bbs_of(home: &str) -> &str {
     home.split('.').next().unwrap_or(home)
@@ -209,6 +227,19 @@ pub fn bbs_of(home: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_home_here_gets_the_full_address() {
+        let h = Some("Q1ABC.#NYC.NY.USA.NOAM");
+        assert_eq!(full_home("q1abc", "Q1ABC", h), "Q1ABC.#NYC.NY.USA.NOAM");
+        assert_eq!(full_home("Q1ABC.#NYC.NY.USA.NOAM", "Q1ABC", h), "Q1ABC.#NYC.NY.USA.NOAM");
+        // Someone else's home stays as registered.
+        assert_eq!(full_home("q2xyz", "Q1ABC", h), "Q2XYZ");
+        assert_eq!(full_home("Q2XYZ.#RICH.NY.USA.NOAM", "Q1ABC", h), "Q2XYZ.#RICH.NY.USA.NOAM");
+        // No hierarchy, or one that isn't this station's: the bare call.
+        assert_eq!(full_home("Q1ABC", "Q1ABC", None), "Q1ABC");
+        assert_eq!(full_home("Q1ABC", "Q1ABC", Some("Q9ZZZ.#X.NY.USA.NOAM")), "Q1ABC");
+    }
 
     #[test]
     fn parses_the_sample_form() {
