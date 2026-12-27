@@ -11,13 +11,15 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, RwLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use rustls::ServerConfig;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub use tokio_rustls::TlsAcceptor;
 pub use tokio_rustls::server::TlsStream;
@@ -177,7 +179,54 @@ impl Tls {
         let s = tokio::time::timeout(Duration::from_secs(30), self.acceptor().accept(stream))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"))??;
-        Ok(Box::new(s))
+        Ok(Box::new(HangUp(s)))
+    }
+}
+
+/// A stream after its handshake, where a client that hangs up without TLS's
+/// `close_notify` reads as an ordinary end of stream, not an error. Mail
+/// clients often do, between commands. Every protocol served here marks the
+/// end of its own data (a line, SMTP's `.`, an IMAP literal's length, HTTP's
+/// framing), so a message cut short is still seen as incomplete: the case in
+/// which rustls's manual says `UnexpectedEof` can be ignored.
+struct HangUp<S>(TlsStream<S>);
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for HangUp<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match Pin::new(&mut self.0).poll_read(cx, buf) {
+            Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => Poll::Ready(Ok(())),
+            other => other,
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for HangUp<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write_vectored(cx, bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
     }
 }
 
@@ -230,6 +279,40 @@ mod tests {
         let (s, c) = tokio::join!(server, client);
         let (s, c) = (s?, c?);
         Ok(format!("{}/{}", String::from_utf8_lossy(&s), String::from_utf8_lossy(&c)))
+    }
+
+    /// A client that hangs up without `close_notify` (as mail clients do)
+    /// ends the stream like any other: what it sent is read, then the end.
+    #[tokio::test]
+    async fn a_hang_up_without_close_notify_is_an_ordinary_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key, root) = self_signed(dir.path(), "a");
+        let tls = Tls::load(&cert, &key).unwrap();
+        let (a, b) = tokio::io::duplex(16 * 1024);
+        let server = async {
+            let mut s = tls.accept(b).await?;
+            s.write_all(b"* OK\r\n").await?;
+            s.flush().await?;
+            let mut got = Vec::new();
+            s.read_to_end(&mut got).await?;
+            Ok::<_, io::Error>(got)
+        };
+        let client = async {
+            let name = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+            let mut c = client(root).connect(name, a).await?;
+            // The greeting (and the session tickets before it) read, as a
+            // client does.
+            let mut greeting = [0u8; 6];
+            c.read_exact(&mut greeting).await?;
+            c.write_all(b"A1 NOOP\r\n").await?;
+            c.flush().await?;
+            // The connection goes, with no close_notify first.
+            drop(c.into_inner().0);
+            Ok::<_, io::Error>(())
+        };
+        let (s, c) = tokio::join!(server, client);
+        assert!(c.is_ok(), "client: {c:?}, server: {s:?}");
+        assert_eq!(s.unwrap(), b"A1 NOOP\r\n");
     }
 
     #[tokio::test]
