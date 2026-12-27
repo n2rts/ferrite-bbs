@@ -43,6 +43,11 @@ Components: `admin`, `aprs-is`, `ax25`, `axip`, `config`, `convers`,
 | `info` | What an operator may want later, in normal running: sessions, logins, each step of a message's trail, every change anyone makes. |
 | `debug` | Detail for chasing a problem: per packet, per line, per refused connection. |
 
+Libraries that log for themselves (rustls) are kept to their errors:
+ferrite reports what matters of theirs in its own lines, and rustls warns
+at every handshake from a client that names an IP address. `RUST_LOG`,
+which replaces `[log]` entirely, lets them through for debugging.
+
 ## Values
 
 - Strings, addresses, and errors by `Display` (`%`); numbers and booleans

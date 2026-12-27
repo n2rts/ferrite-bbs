@@ -12,9 +12,20 @@ use tracing_subscriber::Layer as _;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
-/// The filter directives for a `[log]` section, for example `info,ferrite_fwd=debug`.
+/// Libraries that log for themselves, in their own words and without an
+/// `event`, kept to their errors: ferrite says what matters of theirs in
+/// its own lines (a failed TLS handshake is `daemon.connection_closed`).
+/// rustls warns at every handshake from a client that names an IP address,
+/// and a client retrying in a loop floods the log. `RUST_LOG` lifts this.
+const QUIET: &[&str] = &["rustls"];
+
+/// The filter directives for a `[log]` section, for example
+/// `info,rustls=error,ferrite_fwd=debug`.
 pub fn directives(log: &Log) -> String {
     let mut d = log.level.as_str().to_string();
+    for target in QUIET {
+        d.push_str(&format!(",{target}=error"));
+    }
     for (subsystem, level) in &log.subsystems {
         d.push_str(&format!(",{}={}", subsystem.target(), level));
     }
@@ -54,7 +65,7 @@ mod tests {
         let log: Log =
             toml::from_str("level = \"warn\"\n[subsystems]\nfwd = \"debug\"\naprs = \"trace\"\n")
                 .unwrap();
-        assert_eq!(directives(&log), "warn,ferrite_aprs=trace,ferrite_fwd=debug");
+        assert_eq!(directives(&log), "warn,rustls=error,ferrite_aprs=trace,ferrite_fwd=debug");
         EnvFilter::try_new(directives(&log)).unwrap();
     }
 }
