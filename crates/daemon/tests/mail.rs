@@ -156,7 +156,9 @@ async fn smtp_in_out_and_pop3() {
     // smarthost, which treats elsewhere.example.org as itself.
     let (far_cx, far_store) =
         mailbox("Q2XYZ", "elsewhere.example.org", "[local]\nhosts = [\"elsewhere.example.org\"]\n");
-    let far = smtp_server(far_cx, "elsewhere.example.org", &[]).await;
+    // The smarthost takes our mail as a relay-listed neighbor: pat has no
+    // account there, which a stranger couldn't send to.
+    let far = smtp_server(far_cx, "elsewhere.example.org", &["127.0.0.0/8"]).await;
     let client = ferrite_smtp::Client {
         store: store.clone(),
         hostname: "q1abc.example.org".into(),
@@ -303,7 +305,9 @@ async fn the_outbound_queue_finds_whats_due_and_never_resends() {
     let _ = cx;
     let (far_cx, _) =
         mailbox("Q2XYZ", "elsewhere.example.org", "[local]\nhosts = [\"elsewhere.example.org\"]\n");
-    let far = smtp_server(far_cx, "elsewhere.example.org", &[]).await;
+    // The smarthost takes our mail as a relay-listed neighbor: pat has no
+    // account there, which a stranger couldn't send to.
+    let far = smtp_server(far_cx, "elsewhere.example.org", &["127.0.0.0/8"]).await;
     let client = ferrite_smtp::Client {
         store: store.clone(),
         hostname: "q1abc.example.org".into(),
@@ -389,7 +393,9 @@ async fn an_unrecorded_delivery_survives_a_restart() {
     let (store, path) = disk_store(&dir);
     let (far_cx, far_store) =
         mailbox("Q2XYZ", "elsewhere.example.org", "[local]\nhosts = [\"elsewhere.example.org\"]\n");
-    let far = smtp_server(far_cx, "elsewhere.example.org", &[]).await;
+    // The smarthost takes our mail as a relay-listed neighbor: pat has no
+    // account there, which a stranger couldn't send to.
+    let far = smtp_server(far_cx, "elsewhere.example.org", &["127.0.0.0/8"]).await;
     let client = || ferrite_smtp::Client {
         store: store.clone(),
         hostname: "q1abc.example.org".into(),
@@ -700,4 +706,53 @@ async fn held_mail_waits_for_release() {
         .unwrap();
     assert_eq!(client.run_once().await, 1);
     assert_eq!(*seen.lock().unwrap(), ["pat@slow.example.org"]);
+}
+
+/// A client neither logged in nor on the relay list reaches this station's
+/// users' own mailboxes and nothing further: not the % form, not a public
+/// area, not a local address the rules send on. Logged in, it may.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_login_only_this_station_s_users() {
+    let routes = format!("{ROUTES}\n[alias]\nteam = [\"pat@elsewhere.example.org\"]\n");
+    let (cx, store) = mailbox("Q1ABC", "q1abc.example.org", &routes);
+    let open = smtp_server(cx, "q1abc.example.org", &[]).await;
+    let to = |rcpt: &'static str| async move {
+        let mut c = Line::connect(open).await;
+        c.reply().await;
+        c.cmd("EHLO client.example.org").await;
+        c.cmd("MAIL FROM:<x@client.example.org>").await;
+        c.cmd(&format!("RCPT TO:<{rcpt}>")).await
+    };
+    assert!(to("q3def@q1abc.example.org").await.starts_with("250"), "a user's mailbox");
+    for rcpt in [
+        "tech%ww@q1abc.example.org", // a bulletin, which floods to partners
+        "tech@q1abc.example.org",    // a public area
+        "team@q1abc.example.org",    // an alias that goes out by SMTP
+        "pat@elsewhere.example.org", // another domain
+    ] {
+        let r = to(rcpt).await;
+        assert!(r.starts_with("550 5.7.1 relaying denied: log in"), "{rcpt}: {r}");
+    }
+
+    // Logged in, the same client may post the bulletin.
+    let r = send_authenticated(open, "tech%ww@q1abc.example.org").await;
+    assert!(r.iter().any(|l| l.starts_with("250 2.0.0 OK queued")), "{r:?}");
+    let tech = store.call(|s| s.list_area(s.area_id("tech")?.unwrap(), 0)).await.unwrap().unwrap();
+    assert_eq!(tech.len(), 1);
+}
+
+async fn send_authenticated(addr: SocketAddr, to: &str) -> Vec<String> {
+    let mut c = Line::connect(addr).await;
+    let mut out = vec![c.reply().await];
+    out.push(c.cmd("EHLO client.example.org").await);
+    let creds = ferrite_core::base64::encode(b"\0Q3DEF\0pop-pass");
+    out.push(c.cmd(&format!("AUTH PLAIN {creds}")).await);
+    out.push(c.cmd("MAIL FROM:<q3def@q1abc.example.org>").await);
+    out.push(c.cmd(&format!("RCPT TO:<{to}>")).await);
+    out.push(c.cmd("DATA").await);
+    c.send(&format!("From: q3def@q1abc.example.org\r\nTo: {to}\r\nSubject: test\r\n\r\nbody\r\n."))
+        .await;
+    out.push(c.reply().await);
+    out.push(c.cmd("QUIT").await);
+    out
 }

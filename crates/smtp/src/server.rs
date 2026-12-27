@@ -2,9 +2,12 @@
 //!
 //! Mail for this station is delivered locally: `user@host` to a user's mailbox,
 //! and `tech%ww@host` (the old source-route form) to the packet address
-//! `tech@ww`. Mail for other domains is relayed only for clients on the relay
-//! list. Each recipient is routed when it's given, so a refused address gets a
-//! 550 then, not a bounce later.
+//! `tech@ww`. Anything that leaves the station is relayed only for clients on
+//! the relay list, or logged in: other domains, the `%` form, and local
+//! addresses the rules send on (a partner, a public area, internet mail).
+//! Anyone else may only reach this station's users' own mailboxes. Each
+//! recipient is routed when it's given, so a refused address gets a 550 then,
+//! not a bounce later.
 //!
 //! Every message goes through `ferrite_mailbox::post`, the same path as the BBS,
 //! and is stored exactly as received with a `Received:` line added.
@@ -18,6 +21,10 @@ use ferrite_core::{Address, Classifier, MessageType};
 use ferrite_mailbox::Post;
 use ferrite_routing::{Input, Outcome, Router};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+
+/// A recipient this client may not send to without logging in.
+const RELAY_DENIED: &str =
+    "550 5.7.1 relaying denied: log in (AUTH) to send beyond this station's users";
 
 /// What the server needs from the rest of the station.
 #[derive(Debug)]
@@ -71,16 +78,20 @@ impl Server {
         authenticated: bool,
     ) -> Result<Recipient, String> {
         let (local, domain) = addr.rsplit_once('@').ok_or("553 5.1.3 address needs a domain")?;
+        // Neither logged in nor on the relay list: only this station's
+        // users' own mailboxes, nothing that goes on from here.
+        let open = !authenticated && !ferrite_config::permits(&self.relay, peer.ip());
         let dest = if self.is_local(domain) {
             // `tech%ww@us` -> `tech@ww`; `pat@us` -> `pat`.
             match local.rsplit_once('%') {
+                Some(_) if open => return Err(RELAY_DENIED.into()),
                 Some((u, h)) => format!("{u}@{h}"),
                 None => local.to_string(),
             }
-        } else if authenticated || ferrite_config::permits(&self.relay, peer.ip()) {
+        } else if !open {
             addr.to_string()
         } else {
-            return Err("550 5.7.1 relaying denied".into());
+            return Err(RELAY_DENIED.into());
         };
         let dest = dest.to_ascii_lowercase();
         let kind = match Classifier::default().classify(&dest, None).map(|c| c.address) {
@@ -96,13 +107,14 @@ impl Server {
             dest.clone(),
             sender.to_string(),
         );
-        let outcome = self
+        let (outcome, users) = self
             .mailbox
             .store
             .read(move |store| {
                 let dir = ferrite_mailbox::deliver::directory(store)?;
+                let users = dir.users.clone();
                 let router = Router::new((*routes).clone(), station, dir);
-                Ok::<_, ferrite_store::StoreError>(
+                Ok::<_, ferrite_store::StoreError>((
                     router
                         .route(&Input {
                             to: &d,
@@ -111,12 +123,23 @@ impl Server {
                             received_from: None,
                         })
                         .outcome,
-                )
+                    users,
+                ))
             })
             .await
             .map_err(|_| "451 4.3.0 store unavailable".to_string())?
             .map_err(|_| "451 4.3.0 store error".to_string())?;
         match outcome {
+            Outcome::Delivered { filings, forward, .. }
+                if open
+                    && (kind != MessageType::Personal
+                        || !forward.is_empty()
+                        || filings
+                            .iter()
+                            .any(|f| !users.contains(&f.area.to_ascii_lowercase()))) =>
+            {
+                Err(RELAY_DENIED.into())
+            }
             Outcome::Delivered { .. } => Ok(Recipient { dest, kind }),
             Outcome::Refused { .. } => Err("550 5.7.1 refused by this station's rules".into()),
             Outcome::Failed { reason } => Err(format!("550 5.1.1 can't route: {reason}")),

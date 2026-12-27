@@ -74,8 +74,10 @@ guest_login = true
 # target = "dxcluster.example.org:7300"
 
 [smtp]
-# Mail in. Mail for this station is delivered locally (`tech%ww@host` posts a
-# bulletin to tech@ww); other domains are relayed only for the relay list.
+# Mail in. Clients on the relay list, or logged in, may send anywhere: other
+# domains, `tech%ww@host` (a bulletin to tech@ww), and local addresses the
+# rules send on. Anyone else reaches only this station's users' own
+# mailboxes, so `permit` can be opened to the internet for your mail apps.
 # listen = ["0.0.0.0:25", "0.0.0.0:2525"]
 # Logged-in BBS users may relay from anywhere (e.g. a phone's mail app on
 # port 587). Passwords follow one rule for SMTP, POP3, IMAP, and NNTP: with
