@@ -87,7 +87,7 @@ fn our_users_go_to_each_destination() {
         })?;
         tx.set_roles(id, "user,bbs")?;
         // An old entry to age out.
-        tx.upsert_wp_user("Q5JKL", "Q5JKL", 1_000, "old")
+        tx.upsert_wp_user("Q5JKL", "Q5JKL", 1_000, "old").map(|_| ())
     })
     .unwrap();
     let routes = Routes::parse("t", ROUTES).unwrap();
@@ -238,7 +238,7 @@ fn expiry_needs_no_updates() {
     let now = jiff::Timestamp::now().as_second();
     s.transaction(|tx| {
         tx.upsert_wp_user("Q4GHI", "Q4GHI", now - 400 * 86_400, "old")?;
-        tx.upsert_wp_user("Q5JKL", "Q5JKL", now - 86_400, "new")
+        tx.upsert_wp_user("Q5JKL", "Q5JKL", now - 86_400, "new").map(|_| ())
     })
     .unwrap();
     assert_eq!(wp::expire(&mut s, std::time::Duration::from_secs(180 * 86_400)).unwrap(), 1);

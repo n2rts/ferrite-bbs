@@ -225,4 +225,5 @@ white_pages.expired
 white_pages.expiry_failed
 white_pages.update_failed
 white_pages.update_not_sent
+white_pages.update_read
 white_pages.updates_queued

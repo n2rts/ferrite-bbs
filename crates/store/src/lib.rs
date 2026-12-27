@@ -659,8 +659,20 @@ impl Tx<'_> {
     /// and on the same date the later arrival (F49). A record inferred from a
     /// message's sender (`source` "message") only fills in: it never replaces
     /// one a WP update or the import gave, and they always replace it.
-    pub fn upsert_wp_user(&self, call: &str, home_bbs: &str, at: i64, source: &str) -> Result<()> {
-        self.tx.execute(
+    /// Returns whether the directory now says something it didn't: a call
+    /// it didn't know, or a different home BBS (not just a later date).
+    pub fn upsert_wp_user(
+        &self,
+        call: &str,
+        home_bbs: &str,
+        at: i64,
+        source: &str,
+    ) -> Result<bool> {
+        let before: Option<String> = self
+            .tx
+            .query_row("SELECT home_bbs FROM wp_users WHERE callsign = ?1", [call], |r| r.get(0))
+            .optional()?;
+        let written = self.tx.execute(
             "INSERT INTO wp_users (callsign, home_bbs, updated_at, source) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (callsign) DO UPDATE SET home_bbs = excluded.home_bbs,
                  updated_at = excluded.updated_at, source = excluded.source
@@ -671,7 +683,7 @@ impl Tx<'_> {
              END",
             params![call, home_bbs, at, source],
         )?;
-        Ok(())
+        Ok(written > 0 && before.as_deref() != Some(home_bbs))
     }
 
     /// Keeps what a held message would teach White Pages until it's released
@@ -750,8 +762,19 @@ impl Tx<'_> {
         Ok(users + bbs)
     }
 
-    pub fn upsert_wp_bbs(&self, call: &str, hierarchy: &str, at: i64, source: &str) -> Result<()> {
-        self.tx.execute(
+    /// As [`upsert_wp_user`](Self::upsert_wp_user), for a BBS's hierarchy.
+    pub fn upsert_wp_bbs(
+        &self,
+        call: &str,
+        hierarchy: &str,
+        at: i64,
+        source: &str,
+    ) -> Result<bool> {
+        let before: Option<String> = self
+            .tx
+            .query_row("SELECT hierarchy FROM wp_bbs WHERE callsign = ?1", [call], |r| r.get(0))
+            .optional()?;
+        let written = self.tx.execute(
             "INSERT INTO wp_bbs (callsign, hierarchy, updated_at, source) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (callsign) DO UPDATE SET hierarchy = excluded.hierarchy,
                  updated_at = excluded.updated_at, source = excluded.source
@@ -762,7 +785,7 @@ impl Tx<'_> {
              END",
             params![call, hierarchy, at, source],
         )?;
-        Ok(())
+        Ok(written > 0 && before.as_deref() != Some(hierarchy))
     }
 }
 
@@ -1080,6 +1103,27 @@ mod tests {
     /// The sysop's queue listing: waiting deliveries only, by partner, with
     /// where each is filed (if anywhere live); one message's deliveries in
     /// every state.
+    /// A White Pages update says whether it changed the directory: a new
+    /// call or a new home does; the same home again, or an older update,
+    /// doesn't.
+    #[test]
+    fn white_pages_upserts_say_what_changed() {
+        let mut s = Store::open_in_memory().unwrap();
+        let said = s
+            .transaction(|tx| {
+                Ok([
+                    tx.upsert_wp_user("Q3DEF", "Q4GHI", 1000, "wp-update")?,
+                    tx.upsert_wp_user("Q3DEF", "Q4GHI", 2000, "wp-update")?,
+                    tx.upsert_wp_user("Q3DEF", "Q2XYZ", 3000, "wp-update")?,
+                    tx.upsert_wp_user("Q3DEF", "Q5JKL", 100, "wp-update")?,
+                    tx.upsert_wp_bbs("Q2XYZ", "Q2XYZ.#NYC.NY.USA.NOAM", 1000, "wp-update")?,
+                    tx.upsert_wp_bbs("Q2XYZ", "Q2XYZ.#NYC.NY.USA.NOAM", 2000, "wp-update")?,
+                ])
+            })
+            .unwrap();
+        assert_eq!(said, [true, false, true, false, true, false]);
+    }
+
     /// Held filings by reason: how many, and the earliest arrival; killed
     /// ones and released ones aren't counted.
     #[test]

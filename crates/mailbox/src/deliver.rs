@@ -471,21 +471,31 @@ fn commit(
     // What it teaches White Pages. A held message teaches nothing until it's
     // released; killed, it never does (F50).
     let held = filings.iter().any(|f| f.hold.is_some());
+    // Whether it changed the directory (kept for a release: not yet).
     let learn = |kind: &str, call: &str, value: &str, at: i64, source: &str| match (held, kind) {
         (false, "user") => tx.upsert_wp_user(call, value, at, source),
         (false, _) => tx.upsert_wp_bbs(call, value, at, source),
-        (true, "user") => tx.defer_wp_user(id, call, value, at, source),
-        (true, _) => tx.defer_wp_bbs(id, call, value, at, source),
+        (true, "user") => tx.defer_wp_user(id, call, value, at, source).map(|()| false),
+        (true, _) => tx.defer_wp_bbs(id, call, value, at, source).map(|()| false),
     };
     // Each update line is as of its own date, so one that arrives late
     // can't undo a newer one (F49).
+    let (entries, mut changed) = (wp_updates.len(), 0usize);
     for e in wp_updates {
         let Some(at) = crate::wp::entry_time(&e.date, now.as_second()) else { continue };
         let bbs = crate::wp::bbs_of(&e.home);
-        learn("user", &e.call, bbs, at, "wp-update")?;
+        let mut moved = learn("user", &e.call, bbs, at, "wp-update")?;
         if e.home.contains('.') {
-            learn("bbs", bbs, &e.home, at, "wp-update")?;
+            moved |= learn("bbs", bbs, &e.home, at, "wp-update")?;
         }
+        changed += usize::from(moved);
+    }
+    // A held update is read on release; the hold is logged already.
+    if entries > 0 && !held {
+        tracing::info!(
+            event = "white_pages.update_read", from = %p.from, entries, updates = changed,
+            "white pages: update read",
+        );
     }
     // Forwarded mail says where its sender lives: user@BBS.HIERARCHY, as of
     // when it was sent. This only fills in what WP updates haven't said.
