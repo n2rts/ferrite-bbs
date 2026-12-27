@@ -131,8 +131,9 @@ pub fn expire(
     store.transaction(|tx| tx.expire_wp(cutoff))
 }
 
-/// Sends this station's users (those who registered a home BBS; BBS partner
-/// accounts excluded) to each destination as a `WP Update` message. One
+/// Sends this station's users (those who registered a home BBS that
+/// [`home_address`] accepts: one saved before it checked may not be; BBS
+/// partner accounts excluded) to each destination as a `WP Update` message. One
 /// destination that can't be sent to doesn't stop the others: each one's
 /// result is in the answer (F51). Runs on the store thread.
 pub fn send_updates(
@@ -151,7 +152,7 @@ pub fn send_updates(
         .filter(|u| !u.has_role("bbs") && !u.has_role("disabled"))
         .filter(|u| ferrite_core::Callsign::looks_like(&u.login))
         .filter_map(|u| {
-            let home = full_home(&u.home_bbs?, &own_call, hierarchy);
+            let home = full_home(&home_address(u.home_bbs.as_deref()?)?, &own_call, hierarchy);
             Some(format_line(&Entry {
                 date: date.clone(),
                 call: u.login.to_ascii_uppercase(),
@@ -219,6 +220,29 @@ fn full_home(home: &str, own_call: &str, hierarchy: Option<&str>) -> String {
     }
 }
 
+/// A home BBS as a user gives it (`NH`, the web settings), upper-cased: one
+/// word, the BBS's call, then its hierarchical address if they know it
+/// (`Q2XYZ` or `Q2XYZ.#NJ.USA.NOAM`). `None` for anything else. An update
+/// line can't carry a space, and the network reads the first part as a call.
+pub fn home_address(input: &str) -> Option<String> {
+    let home = input.trim().to_ascii_uppercase();
+    let mut parts = home.split('.');
+    let call = parts.next()?;
+    let part = |p: &str| {
+        let p = p.strip_prefix('#').unwrap_or(p);
+        !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric())
+    };
+    (home.len() <= 64
+        && !call.contains('-')
+        && ferrite_core::Callsign::looks_like(call)
+        && parts.all(part))
+    .then_some(home)
+}
+
+/// What to tell a user who gives a home BBS [`home_address`] refuses.
+pub const HOME_HELP: &str =
+    "A home BBS is one word: its call, then its address if you know it (Q2XYZ.#NJ.USA.NOAM).";
+
 /// The home BBS call (the first component of the home address).
 pub fn bbs_of(home: &str) -> &str {
     home.split('.').next().unwrap_or(home)
@@ -239,6 +263,17 @@ mod tests {
         // No hierarchy, or one that isn't this station's: the bare call.
         assert_eq!(full_home("Q1ABC", "Q1ABC", None), "Q1ABC");
         assert_eq!(full_home("Q1ABC", "Q1ABC", Some("Q9ZZZ.#X.NY.USA.NOAM")), "Q1ABC");
+    }
+
+    #[test]
+    fn a_home_is_a_call_then_its_address() {
+        assert_eq!(home_address(" q2xyz ").as_deref(), Some("Q2XYZ"));
+        assert_eq!(home_address("q2xyz.#nj.usa.noam").as_deref(), Some("Q2XYZ.#NJ.USA.NOAM"));
+        for bad in
+            ["", "my home", "Q2XYZ #NJ", "Q2XYZ-1", "QNODE", "Q2XYZ..NOAM", "Q2XYZ.", "@Q2XYZ"]
+        {
+            assert_eq!(home_address(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

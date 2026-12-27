@@ -130,7 +130,9 @@ a network namespace with no route out). **Unverified on the air.**
 - **Accounts and the BBS:** `ferrite-bbs user add|passwd|roles|list` (and
   `user key`, `user totp`); the mailbox over telnet (character mode for
   people), SSH, plain TCP, and radio, with access control by source network;
-  White Pages exchange (`mailbox/src/wp.rs`); the `NODES` command.
+  White Pages exchange (`mailbox/src/wp.rs`: what a user registered, `/U`,
+  outranks a guess, `/G` or `/I`; a known home BBS is offered at login,
+  never saved for the user); the `NODES` command.
 - **Mail and news:** SMTP in and out (the `!smtp` routing target, MX or a
   smarthost, `user@hostname` senders), POP3, IMAP, NNTP, Atom feeds.
 - **Forwarding:** MBL/RLI ASCII and FBB B1 both directions. Partners call in

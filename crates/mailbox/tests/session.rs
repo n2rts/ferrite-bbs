@@ -1121,3 +1121,61 @@ async fn connect_is_refused_when_it_should_be() {
     assert!(out.contains("Connecting out is off while this station is isolated."), "{out}");
     assert!(node.asked.lock().unwrap().is_empty());
 }
+
+/// A new user is asked for what they haven't registered. A home BBS White
+/// Pages knows is offered to confirm, not saved for them, and `NH` takes
+/// only an address the network can read.
+#[tokio::test]
+async fn registration_asks_and_white_pages_only_suggests() {
+    let (cx, store) = context(vec![]);
+    store
+        .call(|s| {
+            s.transaction(|tx| {
+                tx.upsert_wp_user("Q5JKL", "Q2XYZ", 100, "wp-update")?;
+                tx.upsert_wp_bbs("Q2XYZ", "Q2XYZ.#NJ.USA.NOAM", 100, "wp-update").map(|_| ())
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    // A first visit, as a guest: both asked for, and White Pages' answer offered.
+    let (_, out) = session(&cx, &["q5jkl", "NH", "B"]).await;
+    assert!(out.contains("Please register: NAME <your name>, then NH <your home BBS>."), "{out}");
+    assert!(
+        out.contains(
+            "White Pages lists your home BBS as Q2XYZ.#NJ.USA.NOAM. If that's right: NH Q2XYZ.#NJ.USA.NOAM"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("Home BBS: -"), "not saved for them: {out}");
+
+    // NH refuses what isn't a BBS address, and saves what is.
+    let (_, out) = session(&cx, &["q5jkl", "NH my home", "NH Q2XYZ-1", "NH", "B"]).await;
+    assert_eq!(out.matches("Not saved:").count(), 2, "{out}");
+    assert!(out.contains("A home BBS is one word"), "{out}");
+    assert!(out.contains("Home BBS: -"), "{out}");
+    let (_, out) = session(&cx, &["q5jkl", "NH q2xyz.#nj.usa.noam", "NH", "B"]).await;
+    assert!(out.contains("Home BBS: Q2XYZ.#NJ.USA.NOAM"), "{out}");
+
+    // Then only the name is asked for, and White Pages isn't mentioned.
+    let (_, out) = session(&cx, &["q5jkl", "NAME Sam", "B"]).await;
+    assert!(out.contains("Please register your name: NAME <your name>."), "{out}");
+    assert!(!out.contains("White Pages lists"), "{out}");
+    // And with both, nothing.
+    let (_, out) = session(&cx, &["q5jkl", "B"]).await;
+    assert!(out.contains("Hello Sam.") && !out.contains("Please register"), "{out}");
+
+    // A home saved before NH checked is pointed out, and asked for again.
+    store
+        .call(|s| {
+            let id = s.user_by_login("Q5JKL")?.unwrap().id;
+            s.transaction(|tx| tx.update_profile(id, None, Some("MY HOME"), None, None))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, out) = session(&cx, &["q5jkl", "B"]).await;
+    assert!(out.contains("Your home BBS, MY HOME, isn't a BBS address."), "{out}");
+    assert!(out.contains("Please register your home BBS: NH <its call>."), "{out}");
+    assert!(out.contains("White Pages lists your home BBS as Q2XYZ.#NJ.USA.NOAM"), "{out}");
+}

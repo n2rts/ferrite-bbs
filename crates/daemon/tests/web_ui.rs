@@ -487,3 +487,48 @@ async fn the_web_parses_roles_like_everyone_else() {
         assert_eq!(roles().await, after, "{form}");
     }
 }
+
+/// Registration on the web: a blank field clears it rather than saving it
+/// empty, a home BBS has to be an address the network can read, and one
+/// White Pages knows is shown beside the field, not filled in.
+#[tokio::test(flavor = "multi_thread")]
+async fn registration_on_the_web() {
+    let (addr, store) = server().await;
+    store
+        .call(|s| {
+            s.transaction(|tx| {
+                tx.upsert_wp_user("Q3DEF", "Q2XYZ", 100, "wp-update")?;
+                tx.upsert_wp_bbs("Q2XYZ", "Q2XYZ.#NJ.USA.NOAM", 100, "wp-update").map(|_| ())
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let me = Http::login(addr, "q3def").await;
+    let (_, r) = me.get("/settings").await;
+    assert!(r.contains("White Pages lists yours as <code>Q2XYZ.#NJ.USA.NOAM</code>"), "{r}");
+    assert!(r.contains("name=\"home_bbs\" value=\"\""), "shown, not filled in: {r}");
+
+    let user = || {
+        let s = store.clone();
+        async move { s.call(|s| s.user_by_login("Q3DEF")).await.unwrap().unwrap().unwrap() }
+    };
+    // Only a name: the home BBS stays unset, not empty text.
+    assert_eq!(me.post("/settings/profile", "name=Pat&home_bbs=").await.0, 303);
+    let u = user().await;
+    assert_eq!((u.name.as_deref(), u.home_bbs), (Some("Pat"), None));
+    // Not an address: nothing saved, and the page says why.
+    let (_, r) = me.post("/settings/profile", "name=Sam&home_bbs=my+home").await;
+    assert!(r.contains("done=home-bad"), "{r}");
+    assert_eq!(user().await.name.as_deref(), Some("Pat"), "nothing saved");
+    let (_, r) = me.get("/settings?done=home-bad").await;
+    assert!(r.contains("A home BBS is one word"), "{r}");
+    // Saved, the hint goes; cleared, the field is unset again.
+    assert_eq!(me.post("/settings/profile", "name=Pat&home_bbs=q2xyz").await.0, 303);
+    assert_eq!(user().await.home_bbs.as_deref(), Some("Q2XYZ"));
+    let (_, r) = me.get("/settings").await;
+    assert!(!r.contains("White Pages lists"), "{r}");
+    assert_eq!(me.post("/settings/profile", "name=&home_bbs=").await.0, 303);
+    let u = user().await;
+    assert_eq!((u.name, u.home_bbs), (None, None));
+}

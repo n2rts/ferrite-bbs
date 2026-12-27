@@ -479,14 +479,16 @@ fn commit(
         (true, _) => tx.defer_wp_bbs(id, call, value, at, source).map(|()| false),
     };
     // Each update line is as of its own date, so one that arrives late
-    // can't undo a newer one (F49).
+    // can't undo a newer one (F49). Only a `/U` line is what the user
+    // registered; the rest are guesses, which never replace it.
     let (entries, mut changed) = (wp_updates.len(), 0usize);
     for e in wp_updates {
         let Some(at) = crate::wp::entry_time(&e.date, now.as_second()) else { continue };
         let bbs = crate::wp::bbs_of(&e.home);
-        let mut moved = learn("user", &e.call, bbs, at, "wp-update")?;
+        let source = if e.source == 'U' { "wp-update" } else { "wp-guess" };
+        let mut moved = learn("user", &e.call, bbs, at, source)?;
         if e.home.contains('.') {
-            moved |= learn("bbs", bbs, &e.home, at, "wp-update")?;
+            moved |= learn("bbs", bbs, &e.home, at, source)?;
         }
         changed += usize::from(moved);
     }

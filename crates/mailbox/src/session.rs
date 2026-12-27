@@ -583,8 +583,42 @@ impl<'a> Session<'a> {
             )
             .await?;
         }
-        if self.user.name.is_none() || self.user.home_bbs.is_none() {
-            t.write_text("Please register: NAME <your name>, then NH <your home BBS>.\n").await?;
+        self.ask_to_register(t).await
+    }
+
+    /// What a user hasn't registered, and how. A home BBS White Pages knows
+    /// is offered to confirm, never saved for them: saved, it would go out in
+    /// our updates as theirs.
+    async fn ask_to_register<T: Terminal>(&self, t: &mut T) -> io::Result<()> {
+        let home = self.user.home_bbs.as_deref();
+        let usable = home.and_then(crate::wp::home_address);
+        let named = self.user.name.is_some();
+        if let (Some(h), None) = (home, &usable) {
+            t.write_text(&format!(
+                "Your home BBS, {h}, isn't a BBS address. {}\n",
+                crate::wp::HOME_HELP
+            ))
+            .await?;
+        }
+        let ask = match (named, usable.is_some()) {
+            (true, true) => return Ok(()),
+            (false, true) => "Please register your name: NAME <your name>.",
+            (true, false) => "Please register your home BBS: NH <its call>.",
+            (false, false) => "Please register: NAME <your name>, then NH <your home BBS>.",
+        };
+        t.write_text(&format!("{ask}\n")).await?;
+        if usable.is_some() || !ferrite_core::Callsign::looks_like(&self.user.login) {
+            return Ok(());
+        }
+        let call = self.user.login.clone();
+        // White Pages is a hint here: without it the reminder above stands.
+        if let Ok(Some(wp)) = self.read_store(move |s| s.wp_home(&call)).await
+            && let Some(wp) = crate::wp::home_address(&wp)
+        {
+            t.write_text(&format!(
+                "White Pages lists your home BBS as {wp}. If that's right: NH {wp}\n"
+            ))
+            .await?;
         }
         Ok(())
     }
@@ -1397,8 +1431,16 @@ impl<'a> Session<'a> {
         email: Option<&str>,
     ) -> io::Result<()> {
         let clean = |v: Option<&str>| v.map(str::trim).filter(|v| !v.is_empty()).map(String::from);
-        let (name, home, email) =
-            (clean(name), clean(home).map(|h| h.to_ascii_uppercase()), clean(email));
+        let (name, home, email) = (clean(name), clean(home), clean(email));
+        let home = match home.as_deref().map(|h| (h, crate::wp::home_address(h))) {
+            Some((_, Some(h))) => Some(h),
+            Some((given, None)) => {
+                return t
+                    .write_text(&format!("Not saved: {given}. {}\n", crate::wp::HOME_HELP))
+                    .await;
+            }
+            None => None,
+        };
         if name.is_none() && home.is_none() && email.is_none() {
             return t
                 .write_text(&format!(

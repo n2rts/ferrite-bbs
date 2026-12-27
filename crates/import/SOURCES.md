@@ -15,7 +15,7 @@ source code.
 | `areas` | Observed file | `name description` lines, plus `-` separator and `#` comment lines. |
 | `history` | Observed file | `BID epoch-seconds` per line. |
 | `users.dat` | Observed file | Login, last login (epoch seconds), flags, then `-n` name, `-h` home BBS, `-e` email, and a trailing token. Only those named fields are interpreted. The full line is kept verbatim. No read pointers were found in it. |
-| `wp/wpages`, `wp/wpagebbs` | Observed files | `call@bbs epoch` (one entry used `%` instead of `@`), and `HIERARCHY epoch`. |
+| `wp/wpages`, `wp/wpagebbs` | Observed files | `call@bbs epoch` (one entry used `%` instead of `@`), and `HIERARCHY epoch`. `wpages` doesn't say which entries a user registered and which JNOS guessed from mail, so its entries import as guesses (`jnos:wpages`): a `/U` update replaces them. |
 | Dates | RFC 2822 sections 3.3 and 4.3 (obsolete syntax: two-digit years, zone names) | |
 | mbox | Common mbox convention | No escaping of `>From` lines was observed or assumed. |
 | SMTP queue (`spool/mqueue`) | The station's JNOS binary, run in the isolated test network (2026-12-23), as a black box | `NNN.wrk`: the host it goes to, the envelope sender, then one recipient a line (a bare name is a local user, qualified with the station's host when sent). `NNN.txt`: the message. `sequence.seq`: the counter. A job is tried at once when queued. Once any recipient is accepted the job is deleted: a recipient deferred (450) in that session wasn't kept or bounced, and the log names only the first recipient. Lock files weren't seen; the report treats any other file as unknown. The station's own snapshot had no `mqueue` to compare with. |

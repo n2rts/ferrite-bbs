@@ -15,6 +15,7 @@ use crate::{Https, Web, esc, page};
 fn notice(code: &str) -> &'static str {
     match code {
         "profile" => "Registration saved.",
+        "home-bad" => ferrite_mailbox::wp::HOME_HELP,
         "password" => "Password changed.",
         "wrong" => "That isn't your current password.",
         "short" => "Use at least 6 characters.",
@@ -46,14 +47,15 @@ pub(crate) async fn settings(
     let https = https.is_some_and(|Extension(Https(h))| h);
     let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
     let login = me.login.clone();
-    let (user, keys, totp) = match web
+    let (user, keys, totp, wp) = match web
         .read_store(move |s| {
             let u = s.user_by_login(&login)?;
             let (keys, totp) = match &u {
                 Some(u) => (s.ssh_keys(u.id)?, s.totp(u.id)?),
                 None => (Vec::new(), None),
             };
-            Ok((u, keys, totp))
+            let wp = s.wp_home(&login)?;
+            Ok((u, keys, totp, wp))
         })
         .await
     {
@@ -66,11 +68,19 @@ pub(crate) async fn settings(
     if !n.is_empty() {
         let _ = write!(body, "<p class=\"notice\">{}</p>", esc(n));
     }
+    // A home BBS White Pages knows is shown, not filled in: saved, it would
+    // go out in this station's updates as the user's own.
+    let hint = match (&user.home_bbs, wp.as_deref().and_then(ferrite_mailbox::wp::home_address)) {
+        (None, Some(h)) => {
+            format!(" <small>White Pages lists yours as <code>{}</code>.</small>", esc(&h))
+        }
+        _ => String::new(),
+    };
     let _ = write!(
         body,
         "<h2>Registration</h2><form method=\"post\" action=\"/settings/profile\">\
          <p><label>Name <input name=\"name\" value=\"{}\" size=\"30\"></label></p>\
-         <p><label>Home BBS <input name=\"home_bbs\" value=\"{}\" size=\"40\" placeholder=\"Q2XYZ.#NJ.USA.NOAM\"></label></p>\
+         <p><label>Home BBS <input name=\"home_bbs\" value=\"{}\" size=\"40\" placeholder=\"Q2XYZ.#NJ.USA.NOAM\"></label>{hint}</p>\
          <p><label><input type=\"checkbox\" name=\"expert\" value=\"1\"{}> Expert mode at the BBS prompt (short prompts)</label></p>\
          <p><button>Save</button></p></form>",
         esc(user.name.as_deref().unwrap_or("")),
@@ -266,7 +276,16 @@ pub(crate) async fn profile(
     Form(f): Form<ProfileForm>,
 ) -> Response {
     let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
-    let (name, home) = (f.name.trim().to_string(), f.home_bbs.trim().to_ascii_uppercase());
+    // A field left blank clears it; a home BBS has to be one the network can
+    // read, or nothing is saved.
+    let name = f.name.trim().to_string();
+    let home = match f.home_bbs.trim() {
+        "" => String::new(),
+        h => match ferrite_mailbox::wp::home_address(h) {
+            Some(h) => h,
+            None => return Redirect::to("/settings?done=home-bad").into_response(),
+        },
+    };
     let expert = f.expert.is_some();
     let id = me.user_id;
     match web

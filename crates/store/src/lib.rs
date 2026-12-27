@@ -371,6 +371,25 @@ impl Store {
         })
     }
 
+    /// Where White Pages says `call` lives: the home BBS's full address when
+    /// the directory knows it (`Q2XYZ.#NJ.USA.NOAM`), or its call. `None` for a
+    /// call White Pages doesn't know.
+    pub fn wp_home(&self, call: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT upper(u.home_bbs), upper(b.hierarchy) FROM wp_users u
+                 LEFT JOIN wp_bbs b ON upper(b.callsign) = upper(u.home_bbs)
+                 WHERE upper(u.callsign) = upper(?1)",
+                [call],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?
+            .map(|(bbs, hierarchy)| {
+                hierarchy.filter(|h| h.split('.').next() == Some(bbs.as_str())).unwrap_or(bbs)
+            }))
+    }
+
     /// Every message routing placed somewhere, with the addressing fields it
     /// uses, the areas it's filed in, and the queues it went to, for replaying
     /// routing over stored mail. Mail that was only forwarded is included (with
@@ -655,10 +674,10 @@ impl Tx<'_> {
     }
 
     /// Records where a user lives, as of `at` (epoch seconds: when the
-    /// information is from, e.g. a WP update's date). The newer record wins,
-    /// and on the same date the later arrival (F49). A record inferred from a
-    /// message's sender (`source` "message") only fills in: it never replaces
-    /// one a WP update or the import gave, and they always replace it.
+    /// information is from, e.g. a WP update's date). Among entries of the
+    /// same rank the newer wins, and on the same date the later arrival
+    /// (F49). A guess ([`WP_GUESSES`]) only fills in: it never replaces what a
+    /// user registered, and that always replaces it.
     /// Returns whether the directory now says something it didn't: a call
     /// it didn't know, or a different home BBS (not just a later date).
     pub fn upsert_wp_user(
@@ -668,22 +687,7 @@ impl Tx<'_> {
         at: i64,
         source: &str,
     ) -> Result<bool> {
-        let before: Option<String> = self
-            .tx
-            .query_row("SELECT home_bbs FROM wp_users WHERE callsign = ?1", [call], |r| r.get(0))
-            .optional()?;
-        let written = self.tx.execute(
-            "INSERT INTO wp_users (callsign, home_bbs, updated_at, source) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (callsign) DO UPDATE SET home_bbs = excluded.home_bbs,
-                 updated_at = excluded.updated_at, source = excluded.source
-             WHERE CASE
-                 WHEN excluded.source <> 'message' AND wp_users.source = 'message' THEN 1
-                 WHEN excluded.source = 'message' AND wp_users.source <> 'message' THEN 0
-                 ELSE excluded.updated_at >= wp_users.updated_at
-             END",
-            params![call, home_bbs, at, source],
-        )?;
-        Ok(written > 0 && before.as_deref() != Some(home_bbs))
+        self.upsert_wp("wp_users", "home_bbs", call, home_bbs, at, source)
     }
 
     /// Keeps what a held message would teach White Pages until it's released
@@ -770,24 +774,51 @@ impl Tx<'_> {
         at: i64,
         source: &str,
     ) -> Result<bool> {
+        self.upsert_wp("wp_bbs", "hierarchy", call, hierarchy, at, source)
+    }
+
+    fn upsert_wp(
+        &self,
+        table: &str,
+        column: &str,
+        call: &str,
+        value: &str,
+        at: i64,
+        source: &str,
+    ) -> Result<bool> {
+        let guesses = WP_GUESSES.iter().map(|g| format!("'{g}'")).collect::<Vec<_>>().join(", ");
         let before: Option<String> = self
             .tx
-            .query_row("SELECT hierarchy FROM wp_bbs WHERE callsign = ?1", [call], |r| r.get(0))
+            .query_row(&format!("SELECT {column} FROM {table} WHERE callsign = ?1"), [call], |r| {
+                r.get(0)
+            })
             .optional()?;
         let written = self.tx.execute(
-            "INSERT INTO wp_bbs (callsign, hierarchy, updated_at, source) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (callsign) DO UPDATE SET hierarchy = excluded.hierarchy,
-                 updated_at = excluded.updated_at, source = excluded.source
-             WHERE CASE
-                 WHEN excluded.source <> 'message' AND wp_bbs.source = 'message' THEN 1
-                 WHEN excluded.source = 'message' AND wp_bbs.source <> 'message' THEN 0
-                 ELSE excluded.updated_at >= wp_bbs.updated_at
-             END",
-            params![call, hierarchy, at, source],
+            &format!(
+                "INSERT INTO {table} (callsign, {column}, updated_at, source) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (callsign) DO UPDATE SET {column} = excluded.{column},
+                     updated_at = excluded.updated_at, source = excluded.source
+                 WHERE CASE
+                     WHEN coalesce({table}.source IN ({guesses}), 0)
+                          AND NOT coalesce(excluded.source IN ({guesses}), 0) THEN 1
+                     WHEN coalesce(excluded.source IN ({guesses}), 0)
+                          AND NOT coalesce({table}.source IN ({guesses}), 0) THEN 0
+                     ELSE excluded.updated_at >= {table}.updated_at
+                 END"
+            ),
+            params![call, value, at, source],
         )?;
-        Ok(written > 0 && before.as_deref() != Some(hierarchy))
+        Ok(written > 0 && before.as_deref() != Some(value))
     }
 }
+
+/// White Pages sources that are guesses, not what a user registered: a home
+/// inferred from a forwarded message's sender (`message`), another station's
+/// update lines marked other than `/U` (`/G` guessed from a header, `/I`
+/// about a forwarding BBS: `wp-guess`), and JNOS's own directory as imported
+/// (`jnos:wpages`), which keeps its guesses and its users' registrations
+/// alike. FBB's White Pages ranks them the same way.
+pub const WP_GUESSES: &[&str] = &["message", "wp-guess", "jnos:wpages"];
 
 /// Gives every message stored before migration 10 its Message-ID column,
 /// once (in batches, so a large spool isn't held in memory).
@@ -1391,6 +1422,79 @@ mod tests {
         let hw: i64 =
             s.conn.query_row("SELECT high_water_uid FROM read_marks", [], |r| r.get(0)).unwrap();
         assert_eq!(hw, 1);
+    }
+
+    /// A blank registration field is no field: saved blank it clears, and
+    /// one an older version saved blank reads as unset.
+    #[test]
+    fn a_blank_profile_field_is_unset() {
+        let mut s = Store::open_in_memory().unwrap();
+        let id = s
+            .transaction(|tx| {
+                let id = tx.upsert_user(&UserRecord {
+                    login: "Q3DEF".into(),
+                    name: Some("Pat".into()),
+                    home_bbs: Some("Q2XYZ".into()),
+                    ..Default::default()
+                })?;
+                tx.update_profile(id, Some(" "), Some(""), None, None)?;
+                Ok(id)
+            })
+            .unwrap();
+        let u = s.user_by_login("Q3DEF").unwrap().unwrap();
+        assert_eq!((u.name, u.home_bbs), (None, None));
+        let stored: Option<String> =
+            s.conn.query_row("SELECT home_bbs FROM users", [], |r| r.get(0)).unwrap();
+        assert_eq!(stored, None, "cleared, not saved as empty text");
+        s.conn.execute("UPDATE users SET home_bbs = '', name = 'Pat' WHERE id = ?1", [id]).unwrap();
+        let u = s.user_by_login("Q3DEF").unwrap().unwrap();
+        assert_eq!((u.name.as_deref(), u.home_bbs), (Some("Pat"), None));
+        // None leaves a field as it is.
+        s.transaction(|tx| tx.update_profile(id, None, Some("Q4GHI"), None, None)).unwrap();
+        let u = s.user_by_login("Q3DEF").unwrap().unwrap();
+        assert_eq!((u.name.as_deref(), u.home_bbs.as_deref()), (Some("Pat"), Some("Q4GHI")));
+    }
+
+    #[test]
+    fn wp_home_gives_the_full_address_it_knows() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.transaction(|tx| {
+            tx.upsert_wp_user("Q3DEF", "Q2XYZ", 100, "wp-update")?;
+            tx.upsert_wp_bbs("Q2XYZ", "Q2XYZ.#NJ.USA.NOAM", 100, "wp-update")?;
+            tx.upsert_wp_user("Q4GHI", "Q5JKL", 100, "message").map(|_| ())
+        })
+        .unwrap();
+        assert_eq!(s.wp_home("q3def").unwrap().as_deref(), Some("Q2XYZ.#NJ.USA.NOAM"));
+        assert_eq!(s.wp_home("Q4GHI").unwrap().as_deref(), Some("Q5JKL"));
+        assert_eq!(s.wp_home("Q6MNO").unwrap(), None);
+    }
+
+    /// A guess never replaces what a user registered; between two of a kind
+    /// the newer wins.
+    #[test]
+    fn wp_ranks_guesses_below_registrations() {
+        let mut s = Store::open_in_memory().unwrap();
+        let home = |s: &Store| -> String {
+            s.conn.query_row("SELECT home_bbs FROM wp_users", [], |r| r.get(0)).unwrap()
+        };
+        s.transaction(|tx| tx.upsert_wp_user("Q3DEF", "Q2XYZ", 100, "wp-update").map(|_| ()))
+            .unwrap();
+        for guess in WP_GUESSES {
+            let changed =
+                s.transaction(|tx| tx.upsert_wp_user("Q3DEF", "Q4GHI", 900, guess)).unwrap();
+            assert!(!changed, "{guess}");
+            assert_eq!(home(&s), "Q2XYZ", "{guess}");
+        }
+        s.transaction(|tx| tx.upsert_wp_user("Q3DEF", "Q5JKL", 50, "wp-update").map(|_| ()))
+            .unwrap();
+        assert_eq!(home(&s), "Q2XYZ", "an older registration loses to a newer one");
+        let mut s = Store::open_in_memory().unwrap();
+        s.transaction(|tx| {
+            tx.upsert_wp_user("Q3DEF", "Q4GHI", 900, "wp-guess")?;
+            tx.upsert_wp_user("Q3DEF", "Q2XYZ", 100, "wp-update").map(|_| ())
+        })
+        .unwrap();
+        assert_eq!(home(&s), "Q2XYZ", "a registration replaces a newer guess");
     }
 
     #[test]

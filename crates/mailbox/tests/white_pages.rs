@@ -245,3 +245,70 @@ fn expiry_needs_no_updates() {
     let left: Vec<String> = s.directory().unwrap().wp_users.into_iter().map(|(c, _)| c).collect();
     assert_eq!(left, ["q5jkl"]);
 }
+
+/// Only a `/U` line is what the user registered. A `/G` (guessed from a
+/// header) or `/I` line, however new, never replaces it, as FBB ranks them;
+/// a guess fills in a call nothing else covers, and a later guess replaces
+/// it. Then a `/U` replaces a guess, even an older one.
+#[test]
+fn a_guess_never_replaces_what_the_user_registered() {
+    let mut s = Store::open_in_memory().unwrap();
+    update(
+        &mut s,
+        "WP1_Q2XYZ",
+        b"On 261220 Q3DEF/U @ Q4GHI.#NYC.NY.USA.NOAM zip ? Pat ?\r\n",
+        None,
+    );
+    update(&mut s, "WP2_Q2XYZ", b"On 261226 Q3DEF/G @ Q1ABC.#NYC.NY.USA.NOAM zip ? ? ?\r\n", None);
+    update(&mut s, "WP3_Q2XYZ", b"On 261226 Q3DEF/I @ Q5JKL.#NYC.NY.USA.NOAM zip ? ? ?\r\n", None);
+    assert_eq!(home(&s).as_deref(), Some("q4ghi"), "the user's own registration stands");
+
+    let mut s = Store::open_in_memory().unwrap();
+    update(&mut s, "WP1_Q2XYZ", b"On 261220 Q3DEF/G @ Q1ABC.#NYC.NY.USA.NOAM zip ? ? ?\r\n", None);
+    assert_eq!(home(&s).as_deref(), Some("q1abc"), "a guess fills in");
+    update(&mut s, "WP2_Q2XYZ", b"On 261222 Q3DEF/G @ Q5JKL.#NYC.NY.USA.NOAM zip ? ? ?\r\n", None);
+    assert_eq!(home(&s).as_deref(), Some("q5jkl"), "a newer guess replaces a guess");
+    update(
+        &mut s,
+        "WP3_Q2XYZ",
+        b"On 261201 Q3DEF/U @ Q4GHI.#NYC.NY.USA.NOAM zip ? Pat ?\r\n",
+        None,
+    );
+    assert_eq!(home(&s).as_deref(), Some("q4ghi"), "the user's word replaces a guess");
+    // And JNOS's directory, imported, is a guess too: it can't tell its own.
+    s.transaction(|tx| tx.upsert_wp_user("Q5JKL", "Q2XYZ", 1_000, "jnos:wpages").map(|_| ()))
+        .unwrap();
+    update(
+        &mut s,
+        "WP4_Q2XYZ",
+        b"On 261201 Q5JKL/U @ Q5JKL.#NYC.NY.USA.NOAM zip ? Sam ?\r\n",
+        None,
+    );
+    let d = s.directory().unwrap();
+    assert!(d.wp_users.contains(&("q5jkl".into(), "q5jkl".into())), "{:?}", d.wp_users);
+}
+
+/// A home BBS that isn't one the network can read (saved before `NH`
+/// checked) stays out of our updates: the line would be misread.
+#[test]
+fn an_unusable_home_isnt_sent() {
+    let mut s = Store::open_in_memory().unwrap();
+    s.transaction(|tx| {
+        for (login, home) in [("Q3DEF", "MY HOME"), ("Q4GHI", "  "), ("Q5JKL", "Q2XYZ")] {
+            tx.upsert_user(&UserRecord {
+                login: login.into(),
+                home_bbs: Some(home.into()),
+                ..Default::default()
+            })?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let routes = Routes::parse("t", ROUTES).unwrap();
+    let sent = wp::send_updates(&mut s, &routes, &station(), None, &["Q2XYZ".into()]).unwrap();
+    assert_eq!(sent.sent, 1);
+    let q = s.forward_queue("Q2XYZ", 10).unwrap();
+    let text = String::from_utf8_lossy(&q[0].raw);
+    assert!(text.contains("Q5JKL/U @ Q2XYZ zip"), "{text}");
+    assert!(!text.contains("Q3DEF") && !text.contains("Q4GHI"), "{text}");
+}

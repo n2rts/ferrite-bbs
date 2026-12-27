@@ -128,13 +128,18 @@ fn list_entry(r: &Row<'_>) -> rusqlite::Result<ListEntry> {
 }
 
 fn user_row(r: &Row<'_>) -> rusqlite::Result<User> {
+    // A blank field is an unset one. Older versions saved the web form's
+    // empty fields as empty text.
+    let text = |i: usize| -> rusqlite::Result<Option<String>> {
+        Ok(r.get::<_, Option<String>>(i)?.filter(|v| !v.trim().is_empty()))
+    };
     Ok(User {
         id: r.get(0)?,
         login: r.get(1)?,
         callsign: r.get(2)?,
-        name: r.get(3)?,
-        home_bbs: r.get(4)?,
-        email: r.get(5)?,
+        name: text(3)?,
+        home_bbs: text(4)?,
+        email: text(5)?,
         password_hash: r.get(6)?,
         roles: r.get(7)?,
         expert: r.get(8)?,
@@ -1578,7 +1583,8 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// Updates the fields a user registers. `None` leaves a field unchanged.
+    /// Updates the fields a user registers. `None` leaves a field unchanged;
+    /// a blank one clears it.
     pub fn update_profile(
         &self,
         user_id: i64,
@@ -1587,11 +1593,15 @@ impl Tx<'_> {
         email: Option<&str>,
         expert: Option<bool>,
     ) -> Result<()> {
+        let set = |v: Option<&str>| v.map(|v| v.trim().to_string());
         self.tx.execute(
-            "UPDATE users SET name = COALESCE(?2, name), home_bbs = COALESCE(?3, home_bbs),
-                              email = COALESCE(?4, email), expert = COALESCE(?5, expert)
+            "UPDATE users SET
+                 name = CASE WHEN ?2 IS NULL THEN name ELSE NULLIF(?2, '') END,
+                 home_bbs = CASE WHEN ?3 IS NULL THEN home_bbs ELSE NULLIF(?3, '') END,
+                 email = CASE WHEN ?4 IS NULL THEN email ELSE NULLIF(?4, '') END,
+                 expert = COALESCE(?5, expert)
              WHERE id = ?1",
-            params![user_id, name, home_bbs, email, expert],
+            params![user_id, set(name), set(home_bbs), set(email), expert],
         )?;
         Ok(())
     }
