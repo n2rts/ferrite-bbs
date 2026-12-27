@@ -309,6 +309,75 @@ async fn starttls_before_login() {
     assert_eq!(c.ok("LIST \"\" %").await.len(), 5);
 }
 
+/// A mail client that logs in and then just closes the connection, without
+/// TLS's close_notify (seen in production: six of seven IMAP sessions). The
+/// session ends normally, on the implicit-TLS port as the daemon serves it
+/// and after STARTTLS: its result is what the listener logs as the
+/// connection's `outcome`, `ok` for `Ok`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hang_up_without_close_notify_ends_the_session_normally() {
+    let dir = tempfile::tempdir().unwrap();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let (cp, kp) = (dir.path().join("c.pem"), dir.path().join("k.pem"));
+    std::fs::write(&cp, cert.cert.pem()).unwrap();
+    std::fs::write(&kp, cert.signing_key.serialize_pem()).unwrap();
+    let tls = ferrite_tls::Tls::load(&cp, &kp).unwrap();
+    let server = Arc::new(ferrite_imap::Server {
+        plaintext_auth: false,
+        store: store(),
+        hostname: "q1abc.example.org".into(),
+        tls: Some(tls.clone()),
+        poll: Duration::from_millis(100),
+    });
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.cert.der().clone()).unwrap();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(
+        rustls::ClientConfig::builder_with_provider(ferrite_tls::provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ));
+    let name = || rustls_pki_types::ServerName::try_from("localhost").unwrap();
+
+    for implicit in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (server, tls) = (server.clone(), tls.clone());
+        // As the daemon serves imaps (listen::serve_pair) and imap.
+        let session = tokio::spawn(async move {
+            let (s, peer) = listener.accept().await.unwrap();
+            if implicit {
+                let s = tls.accept(s).await?;
+                server.session_tls(s, peer).await
+            } else {
+                server.session(s, peer).await
+            }
+        });
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let tcp = if implicit {
+            tcp
+        } else {
+            let mut c = Client { io: BufReader::new(tcp), n: 0 };
+            c.line().await;
+            c.ok("STARTTLS").await;
+            c.io.into_inner()
+        };
+        let mut c =
+            Client { io: BufReader::new(connector.connect(name(), tcp).await.unwrap()), n: 0 };
+        if implicit {
+            let greeting = c.line().await;
+            assert!(greeting.starts_with("* OK"), "{greeting}");
+        }
+        c.ok("LOGIN q3def imap-pass").await;
+        c.ok("SELECT INBOX").await;
+        // Gone, with no close_notify and no LOGOUT.
+        drop(c.io.into_inner().into_inner().0);
+        let ended = tokio::time::timeout(Duration::from_secs(10), session).await.unwrap().unwrap();
+        assert!(ended.is_ok(), "implicit TLS {implicit}: {ended:?}");
+    }
+}
+
 /// Sent, Drafts, Trash, and COPY/MOVE: the user's own folders, and refiling
 /// between areas for a sysop.
 #[tokio::test(flavor = "multi_thread")]
