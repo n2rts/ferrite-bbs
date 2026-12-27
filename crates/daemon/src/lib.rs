@@ -245,9 +245,53 @@ pub async fn run_until(
             loaded.secrets.aprs_passcode.unwrap_or_else(|| ferrite_aprs::passcode(&call));
         let status = ferrite_aprs::Status::default();
         registry.set_aprs(status.clone(), config.aprs.server.clone().unwrap_or_default());
+        // Messages to the APRS call: filed as personal mail to the station.
+        let (inbox, mut received) = tokio::sync::mpsc::channel::<ferrite_aprs::Received>(32);
+        let cx = mailbox.clone();
+        workers.spawn("aprs-is messages", async move {
+            while let Some(m) = received.recv().await {
+                let (rules, own) =
+                    (cx.post_rules(), cx.station.callsign.base().to_ascii_lowercase());
+                let (from, subject, origin) = (
+                    m.from.to_ascii_lowercase(),
+                    format!("APRS message from {}", m.from.to_ascii_uppercase()),
+                    format!("aprs:{}", m.from.to_ascii_uppercase()),
+                );
+                let body = format!("{}\r\n", m.text);
+                let _ = cx
+                    .store
+                    .call(move |s| {
+                        rules.post(
+                            s,
+                            &ferrite_mailbox::Post {
+                                kind: ferrite_core::MessageType::Personal,
+                                to: &own,
+                                from: &from,
+                                subject: &subject,
+                                body: body.as_bytes(),
+                                bid: None,
+                                origin: &origin,
+                                received_from: None,
+                                raw: None,
+                                received: None,
+                                force_hold: None,
+                                date_sent: None,
+                            },
+                        )
+                    })
+                    .await;
+            }
+        });
         workers.spawn(
             "aprs-is",
-            ferrite_aprs::run(config.aprs.clone(), call, passcode, status, stop_rx.clone()),
+            ferrite_aprs::run_with_inbox(
+                config.aprs.clone(),
+                call,
+                passcode,
+                status,
+                stop_rx.clone(),
+                inbox,
+            ),
         );
     }
 

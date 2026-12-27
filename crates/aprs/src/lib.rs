@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 /// The `[aprs]` settings live in `ferrite-config` with the rest of the
 /// configuration.
@@ -196,6 +196,80 @@ const TIMING: Timing = Timing {
     stable: Duration::from_secs(60),
 };
 
+/// A message to this station's APRS call, for whoever files it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Received {
+    /// The sender's call, as it came.
+    pub from: String,
+    pub text: String,
+}
+
+/// Messages and queries to this station's call (APRS Protocol Reference
+/// 1.0.1, chapters 14 and 15): a message with an id is acknowledged, each
+/// copy, and passed on once; `?APRST` and `?PING?` are answered with the
+/// query's header as it arrived, `?APRSP` and `?APRSS` with the beacon's
+/// position and status. Replies need a verified login, and a sender gets
+/// at most one a [`REPLY_EVERY`].
+#[derive(Debug, Default)]
+struct Messaging {
+    inbox: Option<mpsc::Sender<Received>>,
+    /// Messages passed on lately, by sender and id (or text, without one):
+    /// a sender repeats a message until it's acknowledged.
+    passed: std::collections::HashMap<String, tokio::time::Instant>,
+    /// When each sender was last answered.
+    replied: std::collections::HashMap<String, tokio::time::Instant>,
+}
+
+/// The longest a message is remembered as passed on.
+const REMEMBER: Duration = Duration::from_secs(2 * 3600);
+/// A sender's replies come no closer together than this.
+const REPLY_EVERY: Duration = Duration::from_secs(30);
+
+/// A message or query to `call` in an APRS-IS line: the sender, the header
+/// (`SRC>DEST,PATH`), the text, and the message id if it has one.
+fn addressed_to<'a>(
+    line: &'a str,
+    call: &str,
+) -> Option<(&'a str, &'a str, &'a str, Option<&'a str>)> {
+    let (header, info) = line.split_once(':')?;
+    let from = header.split('>').next()?;
+    let rest = info.strip_prefix(':')?;
+    if rest.len() < 10 || rest.as_bytes()[9] != b':' {
+        return None;
+    }
+    if !rest[..9].trim().eq_ignore_ascii_case(call) {
+        return None;
+    }
+    let body = &rest[10..];
+    // `{id`, or `{id}ack` (the reply-ack form): the id alone.
+    match body.rsplit_once('{') {
+        Some((text, tail)) => {
+            let id = tail.split('}').next().unwrap_or("");
+            let ok = (1..=5).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric());
+            Some((from, header, text, ok.then_some(id)))
+        }
+        None => Some((from, header, body, None)),
+    }
+}
+
+/// The login filter, with a group-message filter for this station's own
+/// call (`g/CALL`, APRS-IS server-side filters) added unless it's there: a
+/// range filter alone may not pass the messages addressed to it.
+fn with_messages(filter: Option<&str>, call: &str) -> String {
+    let own = format!("g/{call}");
+    match filter.map(str::trim).filter(|f| !f.is_empty()) {
+        Some(f) if f.split_whitespace().any(|p| p.eq_ignore_ascii_case(&own)) => f.to_string(),
+        Some(f) => format!("{f} {own}"),
+        None => own,
+    }
+}
+
+/// An APRS message to `to`: the addressee padded to nine characters.
+fn message(call: &str, to: &str, text: &str) -> String {
+    let to: String = to.chars().take(9).collect();
+    packet(call, &format!(":{to:<9}:{text}"))
+}
+
 /// Runs the client until `stop`, keeping `status` current. `passcode` -1
 /// logs in receive-only.
 pub async fn run(
@@ -205,7 +279,19 @@ pub async fn run(
     status: Status,
     stop: watch::Receiver<bool>,
 ) {
-    run_timed(cfg, call, passcode, status, stop, TIMING).await;
+    run_timed(cfg, call, passcode, status, stop, TIMING, None).await;
+}
+
+/// [`run`], passing messages to this station's call to `inbox`.
+pub async fn run_with_inbox(
+    cfg: Config,
+    call: String,
+    passcode: i32,
+    status: Status,
+    stop: watch::Receiver<bool>,
+    inbox: mpsc::Sender<Received>,
+) {
+    run_timed(cfg, call, passcode, status, stop, TIMING, Some(inbox)).await;
 }
 
 async fn run_timed(
@@ -215,10 +301,12 @@ async fn run_timed(
     status: Status,
     mut stop: watch::Receiver<bool>,
     timing: Timing,
+    inbox: Option<mpsc::Sender<Received>>,
 ) {
     let Some(server) = cfg.server.clone() else { return };
     let mut backoff = timing.first_backoff;
     let mut log = PacketLog::new(cfg.log.clone(), cfg.log_max_bytes);
+    let mut messaging = Messaging { inbox, ..Default::default() };
     loop {
         let started = tokio::time::Instant::now();
         let session = connect_and_serve(
@@ -230,6 +318,7 @@ async fn run_timed(
             stop.clone(),
             &mut log,
             timing,
+            &mut messaging,
         );
         let result = tokio::select! {
             result = session => result,
@@ -274,6 +363,7 @@ async fn connect_and_serve(
     mut stop: watch::Receiver<bool>,
     log: &mut PacketLog,
     timing: Timing,
+    messaging: &mut Messaging,
 ) -> std::io::Result<()> {
     let stream =
         tokio::time::timeout(Duration::from_secs(30), ferrite_net::connect(server, cfg.source))
@@ -284,8 +374,14 @@ async fn connect_and_serve(
     status.connected();
     let (r, mut w) = stream.into_split();
     let mut r = BufReader::new(r);
-    w.write_all(format!("{}\r\n", login_line(call, passcode, cfg.filter.as_deref())).as_bytes())
-        .await?;
+    w.write_all(
+        format!(
+            "{}\r\n",
+            login_line(call, passcode, Some(&with_messages(cfg.filter.as_deref(), call)))
+        )
+        .as_bytes(),
+    )
+    .await?;
     tracing::info!(event = "aprs_is.login_sent", target = %server, %call, "aprs-is: login sent");
     let (mut heard, mut said) = (tokio::time::Instant::now(), tokio::time::Instant::now());
 
@@ -339,6 +435,11 @@ async fn connect_and_serve(
                     }
                 } else if !text.is_empty() {
                     log.write(&text).await;
+                    let can_reply = verified && passcode >= 0;
+                    for reply in messaging.heard(&text, call, &cfg.beacon, can_reply) {
+                        w.write_all(format!("{reply}\r\n").as_bytes()).await?;
+                        said = tokio::time::Instant::now();
+                    }
                 }
             }
             () = tokio::time::sleep_until(next_beacon), if wants_beacons && verified => {
@@ -378,6 +479,59 @@ fn logresp(comment: &str, call: &str) -> Option<bool> {
     match w.next()?.trim_end_matches(',').to_ascii_lowercase().as_str() {
         "verified" => Some(true),
         _ => Some(false),
+    }
+}
+
+impl Messaging {
+    /// What `line` asks of this station, if it's addressed to `call`: the
+    /// packets to send back. A message is passed on to the inbox once.
+    fn heard(&mut self, line: &str, call: &str, beacon: &Beacon, can_reply: bool) -> Vec<String> {
+        let Some((from, header, text, id)) = addressed_to(line, call) else { return vec![] };
+        let now = tokio::time::Instant::now();
+        let mut out = Vec::new();
+        // An acknowledgement (or rejection) of something sent: nothing here
+        // sends messages that want one.
+        if (text.starts_with("ack") || text.starts_with("rej")) && id.is_none() {
+            return out;
+        }
+        if let Some(query) = text.strip_prefix('?') {
+            self.replied.retain(|_, t| now.duration_since(*t) < REPLY_EVERY);
+            if !can_reply || self.replied.contains_key(from) {
+                return out;
+            }
+            let query = query.split_whitespace().next().unwrap_or("");
+            match query {
+                "APRST" | "PING?" => out.push(message(call, from, header)),
+                "APRSP" => out.extend(position_report(beacon).map(|p| packet(call, &p))),
+                "APRSS" => {
+                    out.extend(beacon.status.as_ref().map(|s| packet(call, &format!(">{s}"))))
+                }
+                _ => {}
+            }
+            if !out.is_empty() {
+                self.replied.insert(from.to_string(), now);
+                tracing::debug!(
+                    event = "aprs_is.query_answered", from = %from, command = %query,
+                    "aprs-is: query answered",
+                );
+            }
+            return out;
+        }
+        if let (Some(id), true) = (id, can_reply) {
+            out.push(message(call, from, &format!("ack{id}")));
+        }
+        self.passed.retain(|_, t| now.duration_since(*t) < REMEMBER);
+        let key = format!("{} {}", from.to_ascii_uppercase(), id.unwrap_or(text));
+        if self.passed.insert(key, now).is_none() {
+            tracing::info!(
+                event = "aprs_is.message_received", from = %from,
+                "aprs-is: message received",
+            );
+            if let Some(inbox) = &self.inbox {
+                let _ = inbox.try_send(Received { from: from.to_string(), text: text.to_string() });
+            }
+        }
+        out
     }
 }
 
@@ -639,6 +793,91 @@ mod tests {
         assert!(logged.contains("Q3DEF>APRS,TCPIP*:>hello"), "{logged}");
     }
 
+    #[test]
+    fn the_filter_asks_for_messages_to_us() {
+        assert_eq!(with_messages(Some("r/41/-73/50"), "Q1ABC-4"), "r/41/-73/50 g/Q1ABC-4");
+        assert_eq!(
+            with_messages(Some("r/41/-73/50 g/q1abc-4"), "Q1ABC-4"),
+            "r/41/-73/50 g/q1abc-4"
+        );
+        assert_eq!(with_messages(None, "Q1ABC-4"), "g/Q1ABC-4");
+        assert_eq!(with_messages(Some("  "), "Q1ABC-4"), "g/Q1ABC-4");
+    }
+
+    /// Messages and queries to this station's call, as an APRS-IS line
+    /// brings them (APRS Protocol Reference 1.0.1, chapters 14 and 15).
+    #[test]
+    fn what_is_addressed_to_us() {
+        fn to_us(l: &str) -> Option<(&str, &str, &str, Option<&str>)> {
+            addressed_to(l, "Q1ABC-4")
+        }
+        assert_eq!(
+            to_us("Q3DEF-9>APRS,TCPIP*,qAC,T2X::Q1ABC-4  :Hello there{42"),
+            Some(("Q3DEF-9", "Q3DEF-9>APRS,TCPIP*,qAC,T2X", "Hello there", Some("42")))
+        );
+        // The reply-ack form: the id alone.
+        assert_eq!(to_us("Q3DEF>APRS::Q1ABC-4  :Hi{AB}CD").map(|m| m.3), Some(Some("AB")));
+        assert_eq!(to_us("Q3DEF>APRS::q1abc-4  :no id").map(|m| (m.2, m.3)), Some(("no id", None)));
+        assert_eq!(to_us("Q3DEF>APRS::Q5JKL    :not ours{1"), None);
+        assert_eq!(to_us("Q3DEF>APRS:!4103.  N/07348.  W-"), None, "a position");
+        assert_eq!(to_us("Q3DEF>APRS::Q1ABC-4:short"), None, "a malformed addressee");
+    }
+
+    #[tokio::test]
+    async fn messages_are_acknowledged_and_passed_on_once() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut m = Messaging { inbox: Some(tx), ..Default::default() };
+        let beacon = Beacon::default();
+        let line = "Q3DEF-9>APRS,TCPIP*::Q1ABC-4  :Sked at 8?{42";
+        let ack = "Q1ABC-4>APZFER,TCPIP*::Q3DEF-9  :ack42";
+        assert_eq!(m.heard(line, "Q1ABC-4", &beacon, true), [ack]);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Received { from: "Q3DEF-9".into(), text: "Sked at 8?".into() }
+        );
+        // Sent again (our ack was lost): acknowledged again, not passed on twice.
+        assert_eq!(m.heard(line, "Q1ABC-4", &beacon, true), [ack]);
+        assert!(rx.try_recv().is_err());
+        // Without an id: no ack, passed on once.
+        let plain = "Q4GHI>APRS::Q1ABC-4  :Thanks";
+        assert!(m.heard(plain, "Q1ABC-4", &beacon, true).is_empty());
+        assert_eq!(rx.try_recv().unwrap().text, "Thanks");
+        // An unverified login sends nothing, but the message is kept.
+        let other = "Q5JKL>APRS::Q1ABC-4  :Hi{7";
+        assert!(m.heard(other, "Q1ABC-4", &beacon, false).is_empty());
+        assert_eq!(rx.try_recv().unwrap().text, "Hi");
+        // An acknowledgement of ours: nothing to do.
+        assert!(m.heard("Q5JKL>APRS::Q1ABC-4  :ack7", "Q1ABC-4", &beacon, true).is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn queries_are_answered_once_in_a_while() {
+        let mut m = Messaging::default();
+        let beacon = Beacon {
+            position: Some("4103.  N/07348.  WB".into()),
+            status: Some("Q1ABC BBS".into()),
+            ..Default::default()
+        };
+        let q = |m: &mut Messaging, from: &str, text: &str| {
+            m.heard(
+                &format!("{from}>APRS,TCPIP*,qAC,T2X::Q1ABC-4  :{text}"),
+                "Q1ABC-4",
+                &beacon,
+                true,
+            )
+        };
+        assert_eq!(
+            q(&mut m, "Q3DEF", "?APRST"),
+            ["Q1ABC-4>APZFER,TCPIP*::Q3DEF    :Q3DEF>APRS,TCPIP*,qAC,T2X"]
+        );
+        assert!(q(&mut m, "Q3DEF", "?PING?").is_empty(), "not again so soon");
+        assert_eq!(q(&mut m, "Q4GHI", "?APRSP"), ["Q1ABC-4>APZFER,TCPIP*:!4103.  N/07348.  WB"]);
+        assert_eq!(q(&mut m, "Q5JKL", "?APRSS"), ["Q1ABC-4>APZFER,TCPIP*:>Q1ABC BBS"]);
+        assert!(q(&mut m, "Q2XYZ", "?APRSD").is_empty(), "not one answered here");
+        assert!(m.heard("Q2XYZ>APRS::Q1ABC-4  :?APRST", "Q1ABC-4", &beacon, false).is_empty());
+    }
+
     fn quick() -> Timing {
         Timing {
             silence: Duration::from_millis(600),
@@ -668,6 +907,7 @@ mod tests {
             status.clone(),
             stop_rx,
             quick(),
+            None,
         ));
         let (s, _) = listener.accept().await.unwrap();
         let (r, _w) = s.into_split();
@@ -708,6 +948,7 @@ mod tests {
             Status::default(),
             stop_rx,
             quick(),
+            None,
         ));
         let mut accepted = Vec::new();
         // Two dropped at once, one kept past `stable` (the server talking),

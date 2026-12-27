@@ -149,7 +149,7 @@ sending mail.` `XG` is refused there (`XG invalid.`), so it isn't listed.
 | NNTP | Implemented | ferrite's own reader |
 | Convers hub link | Implemented | Unverified against a real hub |
 | APRS-IS login, beacons, packet log | Implemented | |
-| APRS messaging | Missing | Answering `?PING?` and `?APRST`, acknowledging and keeping messages to the station's call, the `EMAIL` gateway. (`aprs listen` itself starts the APRS-IS client, which `[aprs]` is) |
+| APRS messaging | Partial | Messages to the station's APRS call are acknowledged (each copy) and filed once as personal mail to the station; `?APRST`, `?PING?`, `?APRSP`, `?APRSS` are answered. No `EMAIL` gateway, and messages can't be sent from the BBS. (`aprs listen` itself starts the APRS-IS client, which `[aprs]` is) |
 
 ## 7. Migration and rollback
 
