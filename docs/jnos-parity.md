@@ -144,7 +144,6 @@ sending mail.` `XG` is refused there (`XG invalid.`), so it isn't listed.
 | SMTP relay, MX or smarthost | Implemented | |
 | SMTP XLZW compression | Retired | Declined in EHLO; plain SMTP |
 | POP3 with `ftpusers` passwords | Implemented | |
-| POP3 `popusers` (separate POP3 passwords) | Missing | Not imported |
 | NNTP | Implemented | ferrite's own reader |
 | Convers hub link | Implemented | Unverified against a real hub |
 | APRS-IS login, beacons, packet log | Implemented | |
@@ -157,11 +156,8 @@ sending mail.` `XG` is refused there (`XG invalid.`), so it isn't listed.
 | Messages, byte for byte | Verified | `import-jnos` checks every area file |
 | BID history | Implemented | |
 | Accounts (`ftpusers`, `users.dat`) | Implemented | |
-| Read state | Missing | JNOS's per-user files aren't read |
-| Mail waiting to forward, or to go out by SMTP | Partial | Messages are imported, their pending deliveries aren't: drain JNOS's queues before cutover. `outstanding-jnos` reports what's left (the SMTP queue by recipient, `forward.bbs` obligations by partner, ferrite's extra candidates), read-only, and compares two runs. It never creates deliveries. A recipient JNOS deferred in a session where another was accepted is lost by JNOS itself: no queue entry, no log line |
 | BIDs of mail entered at JNOS | Host | JNOS makes them when it forwards and records them nowhere (its `Message-Id` is `<number@host>`), so they import without a BID. Copies that come back carry the station's R: line and are caught as loops; released held ones are set aside for the sysop |
 | Mail held in JNOS | Implemented | The import marks what JNOS held (not loops, not history); releasing its last held copy routes it once, leaving out the partners JNOS had forwarded it to and stations in its R: lines; no BID or no destination sets it aside for the sysop. A kill of the last held copy refuses it |
-| Rollback: what ferrite sent | Partial | A delivery marked sent can be a partner's refusal or duplicate; reconcile by BID before reposting anything to JNOS |
 
 ## 8. Running the station
 
