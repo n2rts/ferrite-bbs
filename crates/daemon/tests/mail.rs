@@ -729,6 +729,8 @@ async fn without_a_login_only_this_station_s_users() {
         "tech@q1abc.example.org",    // a public area
         "team@q1abc.example.org",    // an alias that goes out by SMTP
         "pat@elsewhere.example.org", // another domain
+        "10502@ntsny",               // NTS traffic, by its packet address
+        "10502%ntsny@q1abc.example.org",
     ] {
         let r = to(rcpt).await;
         assert!(r.starts_with("550 5.7.1 relaying denied: log in"), "{rcpt}: {r}");
