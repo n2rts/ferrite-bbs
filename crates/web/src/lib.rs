@@ -1085,12 +1085,17 @@ async fn read(
     };
     let _ = web.store(move |s| s.transaction(|tx| tx.mark_read(uid, id, n))).await;
     let text = ferrite_core::message::decode_text(&raw.raw);
+    // Every action a button, the ones that only go somewhere too (a GET
+    // form), so they look and work alike.
+    let go = |path: String, label: &str| {
+        format!("<form method=\"get\" action=\"{path}\"><button>{label}</button></form>")
+    };
     let mut actions = String::from("<div class=\"actions\">");
     if let Some(p) = prev {
-        let _ = write!(actions, "<a href=\"/area/{}/{p}\">&larr; Previous</a> ", seg(&name));
+        actions.push_str(&go(format!("/area/{}/{p}", seg(&name)), "&larr; Previous"));
     }
     if let Some(x) = next {
-        let _ = write!(actions, "<a href=\"/area/{}/{x}\">Next &rarr;</a> ", seg(&name));
+        actions.push_str(&go(format!("/area/{}/{x}", seg(&name)), "Next &rarr;"));
     }
     if me.can_send {
         let subject = e.subject.as_deref().unwrap_or("");
@@ -1107,9 +1112,21 @@ async fn read(
         };
         let _ = write!(
             actions,
-            "<a href=\"/post?kind={kind}&amp;to={}&amp;subject={}\">Reply</a> ",
-            seg(&to),
-            seg(&subject)
+            "<form method=\"get\" action=\"/post\"><input type=\"hidden\" name=\"kind\" value=\"{kind}\">\
+             <input type=\"hidden\" name=\"to\" value=\"{}\"><input type=\"hidden\" name=\"subject\" value=\"{}\">\
+             <button>Reply</button></form>",
+            esc(&to),
+            esc(&subject)
+        );
+    }
+    // A held message: released here as from the hold queue, then back to
+    // its area.
+    if e.held.is_some() && me.sysop {
+        let _ = write!(
+            actions,
+            "<form method=\"post\" action=\"/sysop/held\"><input type=\"hidden\" name=\"pick\" value=\"{id}:{n}\">\
+             <input type=\"hidden\" name=\"back\" value=\"{}\"><button name=\"action\" value=\"release\">Release</button></form>",
+            esc(&name)
         );
     }
     if may_kill(&me, &name, e.from_addr.as_deref()) {
@@ -1119,7 +1136,8 @@ async fn read(
             seg(&name)
         );
     }
-    let _ = write!(actions, "<a href=\"/area/{}\">Back to {}</a></div>", seg(&name), esc(&name));
+    actions.push_str(&go(format!("/area/{}", seg(&name)), &format!("Back to {}", esc(&name))));
+    actions.push_str("</div>");
     let body = format!(
         "{actions}<p>From: {}<br>To: {}<br>Date: {}<br>BID: {}{}</p><pre>{}</pre>",
         esc(e.from_addr.as_deref().unwrap_or("")),
@@ -1270,7 +1288,18 @@ async fn post_submit(
     page(&web, "Send a message", Some(&me), &msg).into_response()
 }
 
-async fn held(State(web): State<Web>, headers: HeaderMap) -> Response {
+#[derive(Deserialize, Default)]
+struct HeldView {
+    /// `all` ticks every box (the pages have no scripts to do it).
+    #[serde(default)]
+    select: String,
+}
+
+async fn held(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Query(view): Query<HeldView>,
+) -> Response {
     let Some(me) = web.session(&headers).await.filter(|m| m.sysop) else {
         return Redirect::to("/").into_response();
     };
@@ -1281,9 +1310,12 @@ async fn held(State(web): State<Web>, headers: HeaderMap) -> Response {
     if list.is_empty() {
         return page(&web, "Hold queue", Some(&me), "<p>Nothing is held.</p>").into_response();
     }
+    let checked = if view.select == "all" { " checked" } else { "" };
     let mut body = format!(
-        "<form method=\"post\" action=\"/sysop/held\"><p>{} held. Select some, then \
-         <button name=\"action\" value=\"release\">Release</button> or \
+        "<form method=\"post\" action=\"/sysop/held\"><p>{} held. \
+         <button formmethod=\"get\" formaction=\"/sysop/held\" name=\"select\" value=\"all\">Select all</button> \
+         <button formmethod=\"get\" formaction=\"/sysop/held\" name=\"select\" value=\"none\">Select none</button> \
+         Then <button name=\"action\" value=\"release\">Release</button> \
          <button name=\"action\" value=\"kill\">Kill</button></p>\
          <table><tr><th></th><th>Area</th><th>#</th><th>Reason</th><th>From</th><th>To</th><th>Subject</th></tr>",
         list.len()
@@ -1291,7 +1323,7 @@ async fn held(State(web): State<Web>, headers: HeaderMap) -> Response {
     for (area, area_id, e) in &list {
         let _ = write!(
             body,
-            "<tr><td><input type=\"checkbox\" name=\"pick\" value=\"{area_id}:{}\"></td><td>{}</td><td><a href=\"/area/{}/{}\">{}</a></td>\
+            "<tr><td><input type=\"checkbox\" name=\"pick\" value=\"{area_id}:{}\"{checked}></td><td>{}</td><td><a href=\"/area/{}/{}\">{}</a></td>\
              <td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             e.uid,
             esc(area),
@@ -1315,11 +1347,20 @@ async fn held_action(State(web): State<Web>, headers: HeaderMap, body: String) -
     // A repeated `pick` field doesn't fit a struct; parse the form by hand.
     let mut action = String::new();
     let mut picks = Vec::new();
+    // Where to go after: an area (from the message page), if it's a plain
+    // name, one a form sends as it is; the hold queue otherwise.
+    let mut back = None;
     for pair in body.split('&') {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         let v = v.replace("%3A", ":").replace("%3a", ":");
         match k {
             "action" => action = v,
+            "back" => {
+                back = Some(v.to_ascii_lowercase()).filter(|n| {
+                    !n.is_empty()
+                        && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                })
+            }
             "pick" => {
                 if let Some((a, u)) = v.split_once(':')
                     && let (Ok(a), Ok(u)) = (a.parse::<i64>(), u.parse::<i64>())
@@ -1386,7 +1427,10 @@ async fn held_action(State(web): State<Web>, headers: HeaderMap, body: String) -
                     ),
                 }
             }
-            Redirect::to("/sysop/held").into_response()
+            match back {
+                Some(area) => Redirect::to(&format!("/area/{}", seg(&area))).into_response(),
+                None => Redirect::to("/sysop/held").into_response(),
+            }
         }
         Err(r) => r,
     }

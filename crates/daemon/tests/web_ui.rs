@@ -131,10 +131,20 @@ async fn user_and_sysop_pages() {
     // The read page: neighbors, reply, and kill only where allowed.
     let (_, r) = me.get("/area/tech/2").await;
     assert!(
-        r.contains("/area/tech/1\">&larr; Previous") && r.contains("/area/tech/3\">Next"),
+        r.contains("action=\"/area/tech/1\"><button>&larr; Previous")
+            && r.contains("action=\"/area/tech/3\"><button>Next"),
         "{r}"
     );
-    assert!(r.contains("/post?kind=B&amp;to=TECH%40WW&amp;subject=Re%3A%20Feedline%20loss"), "{r}");
+    assert!(
+        r.contains("action=\"/post\"><input type=\"hidden\" name=\"kind\" value=\"B\">")
+            && r.contains("name=\"to\" value=\"TECH@WW\"")
+            && r.contains("name=\"subject\" value=\"Re: Feedline loss\""),
+        "{r}"
+    );
+    // Every action is a button: no links among them.
+    let actions = &r[r.find("<div class=\"actions\">").unwrap()..];
+    let actions = &actions[..actions.find("</div>").unwrap()];
+    assert!(!actions.contains("<a "), "{actions}");
     assert!(r.contains("/area/tech/2/kill"), "own message: {r}");
     let (_, r) = me.get("/area/tech/1").await;
     assert!(!r.contains("/kill"), "someone else's: {r}");
@@ -435,6 +445,45 @@ async fn the_hold_queue_releases_and_refuses() {
     assert_eq!(op.post("/sysop/held", &kill).await.0, 303);
     assert_eq!(waiting("Q2XYZ").await, 1, "released: it goes");
     assert_eq!(waiting("Q4GHI").await, 0, "killed: it doesn't");
+}
+
+/// The hold queue selects all or none without scripts, and a held message's
+/// own page releases it, then goes back to its area.
+#[tokio::test(flavor = "multi_thread")]
+async fn hold_queue_selection_and_release_from_the_message() {
+    let (addr, store) = server().await;
+    let op = Http::login(addr, "q1abc").await;
+    hold(&store, 1, Some(ferrite_store::Hold::Age)).await;
+    hold(&store, 2, Some(ferrite_store::Hold::Age)).await;
+    let (_, r) = op.get("/sysop/held").await;
+    assert!(r.contains(">Select all</button>") && r.contains(">Select none</button>"), "{r}");
+    assert_eq!(r.matches(" checked>").count(), 0, "{r}");
+    let (_, r) = op.get("/sysop/held?select=all").await;
+    assert_eq!(r.matches(" checked>").count(), 2, "{r}");
+    let (_, r) = op.get("/sysop/held?select=none").await;
+    assert_eq!(r.matches(" checked>").count(), 0, "{r}");
+
+    // The message page: Release, besides Kill.
+    let (_, r) = op.get("/area/tech/1").await;
+    assert!(
+        r.contains("value=\"release\">Release</button>") && r.contains(">Kill</button>"),
+        "{r}"
+    );
+    let area = store.call(|s| s.area_id("tech")).await.unwrap().unwrap().unwrap();
+    let (status, r) =
+        op.post("/sysop/held", &format!("action=release&pick={area}%3A1&back=tech")).await;
+    assert_eq!(status, 303, "{r}");
+    assert!(r.contains("location: /area/tech") || r.contains("Location: /area/tech"), "{r}");
+    let (_, r) = op.get("/sysop/held").await;
+    assert!(r.contains("1 held"), "the other stays held: {r}");
+    // Not a plain area name: back to the hold queue.
+    let (_, r) =
+        op.post("/sysop/held", &format!("action=kill&pick={area}%3A2&back=%2F%2Fevil")).await;
+    assert!(r.contains("/sysop/held"), "{r}");
+    // A message that isn't held has no Release.
+    let user = Http::login(addr, "q3def").await;
+    let (_, r) = user.get("/area/tech/3").await;
+    assert!(!r.contains("Release"), "{r}");
 }
 
 /// Sets Q3DEF's roles in the database, as `ferrite-bbs user roles` does.
