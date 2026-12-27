@@ -470,6 +470,20 @@ impl Node {
         }
     }
 
+    /// Disconnects every circuit at once, as the node stops: otherwise each
+    /// far end keeps a session this node has forgotten, and LinBPQ 6.0.26.1
+    /// takes the next connect from the same user as part of it (no Connect
+    /// Ack; its old data instead).
+    pub fn abort_all(&mut self, now: Instant) -> Vec<Out> {
+        let open: Vec<Circuit> = self
+            .circuits
+            .iter()
+            .filter(|(_, c)| !matches!(c.state, CState::Disconnecting))
+            .map(|(&i, _)| i)
+            .collect();
+        open.into_iter().flat_map(|c| self.abort(c, now)).collect()
+    }
+
     /// Disconnects a circuit at once, dropping anything not yet sent.
     pub fn abort(&mut self, circuit: Circuit, now: Instant) -> Vec<Out> {
         let timeout = self.params.timeout;
@@ -1169,6 +1183,31 @@ mod tests {
         run(x, y, outs, true, now, &mut |_| false);
         assert!(x.circuits[&c].state == CState::Connected);
         c
+    }
+
+    /// Stopping disconnects every open circuit: the far end closes each,
+    /// rather than keeping a session this node has forgotten.
+    #[test]
+    fn stopping_disconnects_every_circuit() {
+        let (mut x, mut y) = pair();
+        let now = Instant::now();
+        open(&mut x, &mut y, "Q3DEF", now);
+        open(&mut x, &mut y, "Q4GHI", now);
+        assert_eq!(y.circuits.len(), 2);
+        let outs = x.abort_all(now);
+        let requests = outs
+            .iter()
+            .filter(|o| {
+                matches!(o, Out::Send { packet, .. }
+                if Packet::decode(packet).is_some_and(|p| p.opcode == Opcode::DisconnectRequest))
+            })
+            .count();
+        assert_eq!(requests, 2);
+        let (_, _, ev) = run(&mut x, &mut y, outs, true, now, &mut |_| false);
+        let closed = ev.iter().filter(|e| matches!(e, Out::Closed { .. })).count();
+        assert!(closed >= 2, "{ev:?}");
+        assert!(y.circuits.is_empty(), "the far end has closed both");
+        assert!(x.abort_all(now).is_empty(), "nothing left to disconnect");
     }
 
     /// A node started again with another first ID doesn't repeat the last
