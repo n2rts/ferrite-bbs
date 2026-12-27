@@ -1226,3 +1226,31 @@ async fn ports_lists_the_node_s_ports() {
     );
     assert!(out.contains("C port call connects"), "{out}");
 }
+
+/// `SENT`: what the user sent, newest first, and where each went (one
+/// waiting for the partner, one with no route held for the sysop); `SENT
+/// n` reads one, and only one of theirs.
+#[tokio::test]
+async fn sent_lists_what_was_sent_and_where_it_went() {
+    let (cx, _) = context(vec![]);
+    let (_, out) = session(&cx, &["q3def", "secret-3", "SENT", "B"]).await;
+    assert!(out.contains("You haven't sent anything from here."), "{out}");
+    let send = ["SP q4ghi@q2xyz.ny.usa.noam", "Sked tonight", "80 m at 0100Z?", "/EX"];
+    let no_route = ["SP q5jkl@q9zzz", "Lost one", "Nowhere to go.", "/EX"];
+    let lines: Vec<&str> =
+        ["q3def", "secret-3"].into_iter().chain(send).chain(no_route).chain(["B"]).collect();
+    session(&cx, &lines).await;
+    let (_, out) = session(&cx, &["q3def", "secret-3", "SENT", "B"]).await;
+    let row = out.lines().find(|l| l.contains("Sked tonight")).unwrap_or_else(|| panic!("{out}"));
+    assert!(row.contains("q4ghi@q2xyz.ny.") && row.contains("waiting for Q2XYZ"), "{row}");
+    let held = out.lines().find(|l| l.contains("Lost one")).unwrap_or_else(|| panic!("{out}"));
+    assert!(held.contains("held for the sysop"), "{held}");
+    assert!(out.find("Lost one") < out.find("Sked tonight"), "newest first: {out}");
+    let n: i64 = row.split_whitespace().next().unwrap().parse().unwrap();
+    let (_, out) = session(&cx, &["q3def", "secret-3", &format!("SENT {n}"), "B"]).await;
+    assert!(out.contains(&format!("Sent #{n}")) && out.contains("80 m at 0100Z?"), "{out}");
+    assert!(out.contains("Where: waiting for Q2XYZ"), "{out}");
+    // Someone else's isn't theirs to read.
+    let (_, out) = session(&cx, &["q1abc", "sysop-pw", &format!("SENT {n}"), "B"]).await;
+    assert!(out.contains(&format!("You haven't sent a message {n}.")), "{out}");
+}

@@ -139,6 +139,35 @@ pub struct PortInfo {
     pub heard: Option<i64>,
 }
 
+/// Where a sent message went, in words: each delivery (forwarded to a
+/// partner, emailed, waiting, held, refused) and each area it's filed in.
+fn sent_where(login: &str, filed: &[String], deliveries: &[ferrite_store::DeliveryRow]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for d in deliveries {
+        let email = d.partner == ferrite_routing::SMTP_QUEUE;
+        let to = if email { "email".to_string() } else { d.partner.clone() };
+        out.push(match (d.state.as_str(), email) {
+            ("sent", true) => "emailed".to_string(),
+            ("sent", false) => format!("forwarded to {to}"),
+            ("held", _) => format!("held for {to}"),
+            ("declined", _) => format!("{to} had it"),
+            ("rejected", _) => format!("refused by {to}"),
+            _ => format!("waiting for {to}"),
+        });
+    }
+    for area in filed {
+        out.push(if area.eq_ignore_ascii_case(login) {
+            "in your mailbox".to_string()
+        } else if area.eq_ignore_ascii_case("hold") {
+            "held for the sysop".to_string()
+        } else {
+            format!("in {area}")
+        });
+    }
+    out.dedup();
+    if out.is_empty() { "kept here".to_string() } else { out.join("; ") }
+}
+
 /// How the user is identified.
 #[derive(Debug, Clone)]
 pub enum Identity {
@@ -726,6 +755,7 @@ impl<'a> Session<'a> {
             "C" | "CONNECT" => self.connect(t, rest).await?,
             "NR" | "NROUTE" => self.neighbors(t).await?,
             "P" | "PORTS" => self.ports(t).await?,
+            "SENT" => self.sent(t, rest).await?,
             "NAME" => self.register(t, Some(rest).filter(|r| !r.is_empty()), None, None).await?,
             "NH" => self.register(t, None, Some(rest), None).await?,
             "NE" => self.register(t, None, None, Some(rest)).await?,
@@ -800,7 +830,7 @@ impl<'a> Session<'a> {
              RM  VM          read the unread here (VM: with full headers)\n\
              SP call[@bbs]   send personal mail; SB cat@dist a bulletin; ST zip@ntsXX traffic\n\
              SC call         send, with copies (asks Cc:); SF call [n] send a copy on\n\
-             SR [n]          reply to a message\n\
+             SR [n]  SENT [n] reply to a message; what you sent, and where it went\n\
              K n...  KM  KA  kill messages / your read mail / all of your mailbox\n\
              KU n            undo a kill made this session\n\
              NAME name  NH bbs  NE email   register your name, home BBS, email\n\
@@ -1531,6 +1561,73 @@ impl<'a> Session<'a> {
 
     /// `NR`: the NET/ROM neighbors, with how many destinations each is
     /// the way to and its best quality.
+    /// `SENT`: what this user sent, from anywhere (the BBS, the web, NNTP,
+    /// email), newest first, and where each went; `SENT n` reads one. The
+    /// same messages IMAP's Sent shows.
+    async fn sent<T: Terminal>(&self, t: &mut T, rest: &str) -> io::Result<()> {
+        let (uid, login) = (self.user.id, self.user.login.clone());
+        let list = self.read_store(move |s| s.sent_by(uid, &login)).await?;
+        let want = rest.trim();
+        if !want.is_empty() {
+            let Some(n) = want.trim_start_matches('#').parse::<i64>().ok() else {
+                return t.write_text("Usage: SENT, or SENT n to read one\n").await;
+            };
+            let Some(e) = list.into_iter().find(|e| e.uid == n) else {
+                return t.write_text(&format!("You haven't sent a message {n}.\n")).await;
+            };
+            let found = self.read_store(move |s| Ok((s.message_raw(n)?, s.sent_where(n)?))).await?;
+            let (Some(raw), (filed, deliveries)) = found else {
+                return t.write_text(&format!("You haven't sent a message {n}.\n")).await;
+            };
+            let mut head = format!("Sent #{n}\n");
+            for (label, v) in [
+                ("Date", fmt_date(e.date_sent.or(e.received_at))),
+                ("From", e.from_addr.clone().unwrap_or_default()),
+                ("To", e.to_addr.clone().unwrap_or_default()),
+                ("Subject", e.subject.clone().unwrap_or_default()),
+                ("BID", e.bid.clone().unwrap_or_default()),
+                ("Where", sent_where(&self.user.login, &filed, &deliveries)),
+            ] {
+                let _ = writeln!(head, "{label}: {v}");
+            }
+            head.push('\n');
+            t.write_text(&head).await?;
+            t.write_raw(ferrite_core::message::body_of(&raw)).await?;
+            return t.write_text("\n").await;
+        }
+        if list.is_empty() {
+            return t.write_text("You haven't sent anything from here.\n").await;
+        }
+        // The latest 20, newest first, with where each went.
+        let latest: Vec<ListEntry> = list.into_iter().rev().take(20).collect();
+        let ids: Vec<i64> = latest.iter().map(|e| e.uid).collect();
+        let wheres = self
+            .read_store(move |s| {
+                ids.iter().map(|&id| s.sent_where(id)).collect::<Result<Vec<_>, _>>()
+            })
+            .await?;
+        let mut out =
+            String::from("     #  Date   To                    Subject              Where\n");
+        for (e, (filed, deliveries)) in latest.iter().zip(&wheres) {
+            let date = e
+                .date_sent
+                .or(e.received_at)
+                .and_then(|s| jiff::Timestamp::from_second(s).ok())
+                .map(|t| t.strftime("%m/%d").to_string())
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "{:>6}  {date:<5}  {:<20.20}  {:<19.19}  {}",
+                e.uid,
+                e.to_addr.as_deref().unwrap_or(""),
+                e.subject.as_deref().unwrap_or(""),
+                sent_where(&self.user.login, filed, deliveries)
+            );
+        }
+        out.push_str("SENT n reads one.\n");
+        t.write_text(&out).await
+    }
+
     /// `PORTS`: the node's AX.25 ports, the names `C port call` takes.
     async fn ports<T: Terminal>(&self, t: &mut T) -> io::Result<()> {
         let ports = lock(&self.cx.ports).clone();

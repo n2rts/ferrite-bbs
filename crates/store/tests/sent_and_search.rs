@@ -93,3 +93,38 @@ fn search_folds_accents_like_the_query() {
     let (hits, total) = s.search(0, &[area], false, "ÉCHO", 10).unwrap();
     assert_eq!((hits.len(), total), (2, 2), "across areas too");
 }
+
+/// Where a send went, for `SENT`: a message to two recipients is stored
+/// once for each, with the same bytes, and the status covers both copies,
+/// whichever one is asked about.
+#[test]
+fn where_a_send_to_two_went() {
+    let mut s = Store::open_in_memory().unwrap();
+    let raw = b"Message-ID: <x@q1abc>\r\nSubject: Net\r\n\r\nTonight at 8\r\n".to_vec();
+    let (a, b) = s
+        .transaction(|tx| {
+            let mailbox = tx.ensure_area("q4ghi", None, AreaKind::Private, false)?;
+            let mut ids = Vec::new();
+            for to in ["q4ghi", "q5jkl@q2xyz"] {
+                ids.push(tx.insert_message(&NewMessage {
+                    to_addr: Some(to.into()),
+                    origin: "smtp:Q3DEF".into(),
+                    raw: raw.clone(),
+                    ..Default::default()
+                })?);
+            }
+            tx.add_to_area(ids[0], mailbox, None)?;
+            tx.queue_delivery(ids[1], "Q2XYZ", None, false)?;
+            Ok((ids[0], ids[1]))
+        })
+        .unwrap();
+    for id in [a, b] {
+        let (filed, deliveries) = s.sent_where(id).unwrap();
+        assert_eq!(filed, ["q4ghi"]);
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(
+            (deliveries[0].partner.as_str(), deliveries[0].state.as_str()),
+            ("Q2XYZ", "pending")
+        );
+    }
+}

@@ -7,7 +7,7 @@
 
 use rusqlite::{OptionalExtension, params};
 
-use crate::{ListEntry, Result, Store, Tx};
+use crate::{DeliveryRow, ListEntry, Result, Store, Tx};
 
 /// The services that record who posted, as `service:LOGIN` in `origin`.
 /// `imap` is a message a mail client uploaded to Sent (and isn't a copy of
@@ -19,6 +19,37 @@ fn origins(login: &str) -> [String; 5] {
 }
 
 impl Store {
+    /// Where a sent message went, across the copies a send to several
+    /// recipients made (stored once each, with the same origin and bytes):
+    /// the areas they're filed in (live ones), and their deliveries.
+    pub fn sent_where(&self, message_id: i64) -> Result<(Vec<String>, Vec<DeliveryRow>)> {
+        let ids: Vec<i64> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT c.id FROM messages m JOIN messages c
+                   ON c.origin = m.origin AND c.raw = m.raw
+                 WHERE m.id = ?1 ORDER BY c.id",
+            )?;
+            let rows = stmt.query_map([message_id], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let (mut filed, mut deliveries) = (Vec::new(), Vec::new());
+        for id in ids {
+            let mut stmt = self.conn.prepare(
+                "SELECT a.name FROM message_areas ma JOIN areas a ON a.id = ma.area_id
+                 WHERE ma.message_id = ?1 AND ma.killed_at IS NULL ORDER BY a.name",
+            )?;
+            let rows = stmt.query_map([id], |r| r.get::<_, String>(0))?;
+            for area in rows {
+                let area = area?;
+                if !filed.contains(&area) {
+                    filed.push(area);
+                }
+            }
+            deliveries.extend(self.deliveries(id)?);
+        }
+        Ok((filed, deliveries))
+    }
+
     /// What `login` sent from this station, oldest first: one entry per send
     /// (a send to several recipients is stored once per recipient, with the
     /// same bytes), minus what they removed. All read.
