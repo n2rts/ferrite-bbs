@@ -65,6 +65,11 @@ mod tests {
         to = "sysop"
         deliver = ["q1abc"]
 
+        [[local_rule]]
+        to = "*.*"
+        deliver = ["hold"]
+        hold = "dotted"
+
         [alias]
         nts = ["nts", "nts_log"]
         all = ["all", "!ng!all"]
@@ -137,6 +142,27 @@ mod tests {
             filed(&route("pat@mail.q1abc.example.org", None, None)).0,
             vec!["pat".to_string()]
         );
+        // A local rule without a host sees the user, as JNOS's rules did
+        // after its own host was stripped: mail to this station's
+        // hierarchical address isn't caught by `*.*`, and `sysop` matches
+        // `sysop@` this station too.
+        let r =
+            route("q1abc@q1abc.#nyc.ny.usa.noam", Some("q2xyz@q2xyz.#nyc.ny.usa.noam"), Some(P));
+        assert_eq!(
+            filed(&r).0,
+            vec!["q1abc".to_string()],
+            "{}",
+            r.trace.join(
+                "
+"
+            )
+        );
+        assert_eq!(
+            filed(&route("sysop@q1abc.example.org", None, Some(P))).0,
+            vec!["q1abc".to_string()]
+        );
+        let r = route("odd.name", None, Some(P));
+        assert_eq!(filed(&r).0, vec!["hold".to_string()], "a dotted local name still is");
         // The user%host@us route hack.
         let r = route("q3def%q4ghi@q1abc.example.org", None, None);
         assert_eq!(filed(&r).1, vec!["Q2XYZ".to_string()], "{}", r.trace.join("\n"));

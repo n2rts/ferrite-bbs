@@ -355,6 +355,18 @@ impl Router {
         };
         section.iter().enumerate().filter(|(_, r)| !(system && r.from.is_some())).find_map(
             |(i, r)| {
+                // A local rule without a host sees the address before its
+                // `@` (SSID and all): what JNOS's rules saw once its own
+                // host had been stripped (the rule the translator makes
+                // `[local] hosts`). With a host, the whole address. So
+                // `*.*` holds dotted local names, not mail to
+                // `user@thisstation.#region...`.
+                let to = match &r.to {
+                    Some(p) if class == Class::Local && !p.contains('@') => {
+                        to.split_once('@').map_or(to, |(user, _)| user)
+                    }
+                    _ => to,
+                };
                 self.rule_matches(r, to, from.as_deref(), fields)
                     .map(|c| (r, c, fields.clone(), i + 1))
             },
