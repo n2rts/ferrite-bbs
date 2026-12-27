@@ -16,6 +16,7 @@ Each capability has one status:
 | **Implemented** | Equivalent in ferrite's tests, not yet checked against JNOS or a real client |
 | **Partial** | Some of it, or with a difference a user or sysop would notice |
 | **Missing** | Not there |
+| **Not planned** | Not there, left out on purpose; the notes say why. A station that needs it can ask |
 | **Retired** | Replaced on purpose by something else, named |
 | **Host** | The operating system does it (routing, DNS, scheduling) |
 | **Not yet classified** | What the JNOS feature does still needs checking |
@@ -35,15 +36,15 @@ every mailbox command).
 | `start pop3` | Implemented | |
 | `start finger` | Implemented | |
 | `start forward` | Verified | Scheduler; partners call in or are called |
-| `start convers` (the convers server) | Partial | Users chat with `CONV` and IRC, `[convers] link` joins a hub, and AX.25 callers to `[netrom] convers_call` (JNOS's `convers mycall`) go straight into chat; clients and hosts that connected to JNOS's convers port (3600) have no server to reach |
+| `start convers` (the convers server) | Partial | Users chat with `CONV` and IRC, `[convers] link` joins a hub, and AX.25 callers to `[netrom] convers_call` (JNOS's `convers mycall`) go straight into chat. Not planned: a convers port (3600) for clients and hosts to connect to, which nothing showed the station's users relied on |
 | `start httpvnc` | Retired | ferrite's web interface |
-| `start ftp` | Missing | File transfer; see the file commands in section 2 |
-| `start ttylink` | Missing | Keyboard chat with the console; ferrite has no console |
+| `start ftp` | Missing | File transfer; see the file commands in section 2. On hold, the station's choice (2026-12-27) |
+| `start ttylink` | Missing | JNOS's telnet ttylink service (keyboard chat with the console, which ferrite hasn't got). The AX.25 ttylink call is in section 3. On hold, the station's choice (2026-12-27) |
 | `start trace`, `trace` | Retired | The log (`docs/logging.md`) |
 | `start rip`, `rip ...` | Host | AMPRNet routes are the host's (`docs/operations.md`, section 4) |
 | `at ... "mbox kick"` | Retired | `[forward] interval_minutes` |
 | `at ... "wp kick"`, `"wp update"` | Retired | `[wp] update_hours` |
-| `at ... "expire"` | Partial | Daily, `[expire] bulletin_days` for every area alike; JNOS can set ages per area |
+| `at ... "expire"` | Partial | Daily, `[expire] bulletin_days` for every area alike; JNOS can set ages per area. On hold, the station's choice (2026-12-27) |
 | `at ... "netrom save"`, `netrom load` | Implemented | Saved every 20 minutes and at shutdown (`netrom-routes.txt` in the data directory), restored at start aged by the broadcasts missed while down |
 | `at ... "tcp clean"`, shell housekeeping | Retired | Nothing to clean |
 | `motd` | Implemented | `[mailbox] motd`, after the greeting |
@@ -59,36 +60,36 @@ every mailbox command).
 | `LS subject`, `L> to`, `L< from`, `L@ bbs` | Implemented | With or without a space before the text |
 | `R n`, a bare number, Enter (the next), `RM` | Implemented | As JNOS: `RM` reads the unread in this area; Enter reads the next once one has been read here |
 | `V`, `VM` | Implemented | `V` (and `RH`) read with every header, `VM` the unread |
-| `VH` (sysop: held, verbose) | Partial | `LH` lists them, `V n` reads one |
+| `VH` (sysop: held, verbose) | Partial | `LH` lists them, `V n` reads one with every header: the same, in two steps. Not planned as one command |
 | `S`, `SP`, `SB`, `ST`, `SR` | Implemented | |
 | `SC` (copies, asks Cc:) | Implemented | Each copy is its own message |
 | `SF user [n]` (send a copy on) | Implemented | |
 | `K n`, `KM` | Implemented | |
 | `KA`, `KU` (unkill) | Implemented | `KA` in your own mailbox (anywhere for the sysop); `KU` undoes this session's kills, the message getting a new number |
-| `M`, `ML [n \| call]` | Partial | `M` (and `U`) who's on now; `ML` who has been on and when, without JNOS's connection counts |
-| `MS` (system statistics) | Missing | |
+| `M`, `ML [n \| call]` | Partial | `M` (and `U`) who's on now; `ML` who has been on and when. Not planned: JNOS's connection counts |
+| `MS` (system statistics) | Not planned | `ferrite-bbs status` gives the sysop the station's state; `I` tells users about the station |
 | `MC`, `MM` | Implemented | Sysop copy and move |
 | `N`, `NODES`, `N node`, `NR` | Implemented | As JNOS: `N` lists nodes; a name is registered with `NAME` (and shown with `NAME` alone), not `N` |
-| `NRR` | Missing | NET/ROM route record |
+| `NRR` | Not planned | NET/ROM route record: a diagnostic few nodes answer; `NR` and `N node` show the routes |
 | `C` (connect onward) | Implemented | `C node` (a call or an alias from `N`) opens a NET/ROM circuit from the user's call, and `C port call` a direct AX.25 connection on one of the `[[axip]]` ports, until either end disconnects; accounts that may send only |
-| `T`, `TELNET host` | Partial | Named telnet gateways (`[[mailbox.gateway]]`), on every connection; no free `T host` |
-| `F`, `FINGER` | Partial | Named finger gateways; no `F user` or `F user@host` |
+| `T`, `TELNET host` | Partial | Named telnet gateways (`[[mailbox.gateway]]`), on every connection. Not planned: `T` to any host, which would let any user open connections from the station to anywhere |
+| `F`, `FINGER` | Partial | Named finger gateways. Not planned: `F user@host` to any host, for the same reason as `T` |
 | `J`, `JHEARD` | Implemented | The stations heard on each AX.25 port, latest first: when, and how many frames (the last 100 a port) |
 | `IH` (IP heard) | Retired | JNOS's own IP stack's heard list; ferrite uses the host's network stack |
 | `P`, `PORTS` | Implemented | Each AX.25 port: its name (what `C port call` takes), neighbor, link, and when it was last heard |
-| `PING` | Missing | |
+| `PING` | Not planned | An ICMP ping from the station, for users: the host's own `ping` is the sysop's |
 | `IP` (IP routes) | Retired | The host's routing |
 | `I`, `INFO` | Implemented | |
-| `OP`, `OPERATOR` | Partial | As JNOS when no one is attending: the sysop isn't at the keyboard, leave a message. No keyboard chat |
-| `Q` (callbook query) | Partial | Says there's no callbook (it no longer logs off) |
+| `OP`, `OPERATOR` | Partial | As JNOS when no one is attending: the sysop isn't at the keyboard, leave a message (and the ttylink call takes one). Not planned: keyboard chat, which needs a console; `CONV` and IRC reach a sysop who's there |
+| `Q` (callbook query) | Partial | Says there's no callbook. Not planned: a callbook lookup, which needs an online callbook service |
 | `CONV [channel]` | Implemented | |
-| `D`, `DU`, `U`, `W`, `Z` (files) | Missing | Download, upload, list, delete files |
-| `E`, `ESCAPE` | Missing | A gateway session ends when the far end closes (or after 30 idle minutes) |
+| `D`, `DU`, `U`, `W`, `Z` (files) | Missing | Download, upload, list, delete files: they go with `start ftp`. On hold, the station's choice (2026-12-27) |
+| `E`, `ESCAPE` | Not planned | A gateway or `C` session ends when the far end closes, or after 30 idle minutes; an escape character typed over a packet link is easily sent by mistake |
 | `X` | Implemented | Expert prompt |
-| `XA` (the area in the prompt) | Partial | Ferrite's prompt always names the area, expert or not; there's no toggle |
-| `XN` (the node's alias and call in the prompt) | Missing | |
-| `XP` (line mode) | Partial | Ferrite's telnet negotiates line or character mode itself (character mode, with line editing, for people); the user can't switch it |
-| `XR` (a `Reply-to:` header on mail sent) | Missing | |
+| `XA` (the area in the prompt) | Partial | Ferrite's prompt always names the area, expert or not; no toggle is planned, since there's nothing to turn on |
+| `XN` (the node's alias and call in the prompt) | Not planned | Ferrite's prompt is its own (the area); the node's alias and call are in `I` and `N` |
+| `XP` (line mode) | Partial | Ferrite's telnet negotiates line or character mode itself (character mode, with line editing, for people); no toggle is planned |
+| `XR` (a `Reply-to:` header on mail sent) | Not planned | Replies reach the sender at their From address, which ferrite always writes (`call@` the station's address) |
 | `XM n` | Implemented | Also `PAGE n` |
 
 `X` toggles expert mode, and the `X` commands after it are settings of
@@ -137,7 +138,7 @@ sending mail.` `XG` is refused there (`XG invalid.`), so it isn't listed.
 | MBL/RLI ASCII | Verified | Against JNOS, LinBPQ, LinFBB in the harness |
 | Alternate connect lines | Implemented | |
 | A lost confirmation on a BBS partner | Implemented | Logged (`forwarding.unconfirmed`), stays queued, offered again; a partner that has it refuses it by BID, so nothing is lost or doubled. SMTP, with no BID, lists such deliveries for `forward unresolved` instead |
-| Winlink (`mbox winlinkcalls`) | Missing | |
+| Winlink (`mbox winlinkcalls`) | Not planned | JNOS 2.0 forwards with Winlink's CMS servers by B2F over telnet, with Winlink's own login. Ferrite has no B2F, and the station's JNOS never had a Winlink forward entry (its `winlinkcalls` was set, nothing used it) |
 
 ## 6. Internet mail, news, chat, APRS
 
@@ -149,7 +150,7 @@ sending mail.` `XG` is refused there (`XG invalid.`), so it isn't listed.
 | NNTP | Implemented | ferrite's own reader |
 | Convers hub link | Implemented | Unverified against a real hub |
 | APRS-IS login, beacons, packet log | Implemented | |
-| APRS messaging | Partial | Messages to the station's APRS call are acknowledged (each copy) and filed once as personal mail to the station; `?APRST`, `?PING?`, `?APRSP`, `?APRSS` are answered. No `EMAIL` gateway, and messages can't be sent from the BBS. (`aprs listen` itself starts the APRS-IS client, which `[aprs]` is) |
+| APRS messaging | Partial | Messages to the station's APRS call are acknowledged (each copy) and filed once as personal mail to the station; `?APRST`, `?PING?`, `?APRSP`, `?APRSS` are answered; `g/CALL` in the login filter lets them through. Not planned: the `EMAIL` gateway (mail from anyone on APRS, unauthenticated) and sending messages from the BBS |
 
 ## 7. Migration and rollback
 
@@ -167,5 +168,5 @@ sending mail.` `XG` is refused there (`XG invalid.`), so it isn't listed.
 |---|---|---|
 | Console commands | Retired | `ferrite-bbs` subcommands, the admin socket, the web's sysop pages |
 | `mbox kick`, `forward kick` | Implemented | `ferrite-bbs forward kick` |
-| `netrom` table and route commands | Partial | `N`, `NR` at the BBS, `status`; the table is saved across restarts |
+| `netrom` table and route commands | Partial | `N`, `NR`, `PORTS`, `JHEARD` at the BBS, `status`; the table is saved across restarts. Not planned: permanent routes (`netrom route add`; the station had none), `route info`, `hidden`, and `derate`, which with one neighbor changes nothing |
 | Logs | Implemented | `docs/logging.md` |
