@@ -190,8 +190,34 @@ pub fn connect_request_payload(window: u8, user: &Address, node: &Address) -> Ve
     p
 }
 
-/// Parses a Connect Request payload. Extra trailing bytes (some
-/// implementations add a timeout) are ignored.
+/// A Connect Request payload with G8BPQ's extension: two more bytes, the
+/// sender's round-trip time in seconds, low byte first (JNOS `netrom g8bpq`:
+/// "conreq frames carry two extra bytes to indicate round-trip time"; seen as
+/// `2d 00` from a JNOS with a 45-second `netrom irtt`, `3c 00` from LinBPQ).
+pub fn connect_request_payload_bpq(
+    window: u8,
+    user: &Address,
+    node: &Address,
+    rtt_seconds: u16,
+) -> Vec<u8> {
+    let mut p = connect_request_payload(window, user, node);
+    p.extend_from_slice(&rtt_seconds.to_le_bytes());
+    p
+}
+
+/// Whether a Connect Request payload has G8BPQ's extension.
+pub fn is_bpq_connect_request(p: &[u8]) -> bool {
+    p.len() >= 17
+}
+
+/// Where a NET/ROM packet is going: its L3 destination, without decoding the
+/// rest, so a packet for another node can be passed on whatever it holds.
+pub fn l3_dest(b: &[u8]) -> Option<Address> {
+    (b.len() >= 15).then(|| addr(&b[7..14])).flatten()
+}
+
+/// Parses a Connect Request payload. Extra trailing bytes (G8BPQ's
+/// round-trip time) are ignored.
 pub fn parse_connect_request(p: &[u8]) -> Option<(u8, Address, Address)> {
     if p.len() < 15 {
         return None;

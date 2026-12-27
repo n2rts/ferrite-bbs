@@ -880,6 +880,46 @@ pub struct NetRom {
     /// L4 retries before giving up (JNOS `netrom retries`).
     #[serde(default = "default_nr_retries")]
     pub retries: u32,
+    /// Whose NODES broadcasts are used (JNOS `netrom nodefilter mode`):
+    /// `none` (everyone's), `accept` (only `node_filter_neighbors`'), or
+    /// `reject` (all but theirs).
+    #[serde(default)]
+    pub node_filter: NodeFilterMode,
+    /// The neighbors `node_filter` names (JNOS `netrom nodefilter add`).
+    #[serde(default)]
+    pub node_filter_neighbors: Vec<String>,
+    /// G8BPQ's extension to connect requests and acks (JNOS `netrom g8bpq`).
+    #[serde(default)]
+    pub g8bpq: bool,
+    /// Pass on packets for other nodes, so circuits between them can run
+    /// through this one (NET/ROM transit).
+    #[serde(default = "yes")]
+    pub transit: bool,
+    /// A call whose direct AX.25 connections leave the sysop a message
+    /// (JNOS's `ax25 ttycall`, the ttylink call, e.g. "Q1ABC-1").
+    #[serde(default)]
+    pub ttylink_call: Option<String>,
+    /// Seconds between "Mail for:" beacons, listing the mailboxes with unread
+    /// mail, to `MAIL` (JNOS `mbox mailfor`). 0, the default, sends none.
+    #[serde(default)]
+    pub mail_for_seconds: u64,
+    /// The `[[axip]]` ports they go out on (JNOS `mbox mport`); all of them
+    /// if none are named.
+    #[serde(default)]
+    pub mail_for_ports: Vec<String>,
+    /// Mailboxes they never list (JNOS `mbox mailfor exclude`).
+    #[serde(default)]
+    pub mail_for_exclude: Vec<String>,
+}
+
+/// `[netrom] node_filter`.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum NodeFilterMode {
+    #[default]
+    None,
+    Accept,
+    Reject,
 }
 
 fn default_nr_ttl() -> u8 {
@@ -1149,6 +1189,37 @@ pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
         if config.netrom.call.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(call)) {
             return Err(invalid(&format!(
                 "netrom.mailbox_calls: {call:?} is the node's own call, where NET/ROM answers"
+            )));
+        }
+    }
+    for call in &config.netrom.node_filter_neighbors {
+        if ferrite_ax25::Address::parse(call).is_none() {
+            return Err(invalid(&format!(
+                "netrom.node_filter_neighbors: {call:?} isn't an AX.25 call"
+            )));
+        }
+    }
+    if let Some(call) = &config.netrom.ttylink_call {
+        if ferrite_ax25::Address::parse(call).is_none() {
+            return Err(invalid(&format!(
+                "netrom.ttylink_call {call:?} isn't an AX.25 call: up to six letters and                  digits, then -SSID 0 to 15 (e.g. \"Q1ABC-1\")"
+            )));
+        }
+        let taken = std::iter::once(&config.netrom.call)
+            .flatten()
+            .chain(&config.netrom.mailbox_calls)
+            .chain(std::iter::once(&config.station.callsign.to_string()))
+            .any(|c| c.eq_ignore_ascii_case(call));
+        if taken {
+            return Err(invalid(&format!(
+                "netrom.ttylink_call {call:?} is already the node's or the mailbox's call"
+            )));
+        }
+    }
+    for port in &config.netrom.mail_for_ports {
+        if !config.axip.iter().any(|p| p.name == *port) {
+            return Err(invalid(&format!(
+                "netrom.mail_for_ports: {port:?} isn't one of the [[axip]] ports"
             )));
         }
     }

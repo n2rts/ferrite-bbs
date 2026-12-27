@@ -871,6 +871,23 @@ impl Store {
             .optional()?)
     }
 
+    /// The users with mail they haven't read in their own mailbox (held
+    /// messages, which they can't see, aside): their logins, lower case,
+    /// sorted. For the "Mail for:" beacon.
+    pub fn mailboxes_with_unread(&self) -> Result<Vec<String>> {
+        let unread = IS_READ.replace("?1", "u.id");
+        let sql = format!(
+            "SELECT lower(u.login) FROM users u JOIN areas a ON a.name = lower(u.login)
+             WHERE EXISTS (SELECT 1 FROM message_areas ma
+                           WHERE ma.area_id = a.id AND ma.killed_at IS NULL
+                             AND ma.hold_reason IS NULL AND NOT {unread})
+             ORDER BY 1"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Every area with message and unread counts for `user_id`.
     pub fn areas(&self, user_id: i64) -> Result<Vec<AreaSummary>> {
         let sql = format!(
@@ -1843,6 +1860,37 @@ mod tests {
 
     fn read_uids(s: &Store, user: i64, area: i64) -> Vec<i64> {
         s.list_area(area, user).unwrap().into_iter().filter(|e| e.read).map(|e| e.uid).collect()
+    }
+
+    /// Who a "Mail for:" beacon names: users with unread mail in their own
+    /// mailbox. Read, it's gone; held, it doesn't count; unread bulletins
+    /// elsewhere don't either.
+    #[test]
+    fn mailboxes_with_unread_mail() {
+        let (mut s, _, _) = setup();
+        let mailbox = |tx: &Tx<'_>, login: &str, hold: Option<&Hold>| -> Result<(i64, i64)> {
+            let user = tx.upsert_user(&UserRecord { login: login.into(), ..Default::default() })?;
+            let area = tx.ensure_area(&login.to_lowercase(), None, AreaKind::Private, false)?;
+            let m = tx.insert_message(&NewMessage {
+                kind: Some('P'),
+                raw: b"Subject: hi\r\n\r\nhi\r\n".to_vec(),
+                origin: "test".into(),
+                ..Default::default()
+            })?;
+            tx.add_to_area(m, area, hold)?;
+            Ok((user, area))
+        };
+        let (q3def, area) = s
+            .transaction(|tx| {
+                let q3def = mailbox(tx, "Q3DEF", None)?;
+                mailbox(tx, "Q4GHI", None)?;
+                mailbox(tx, "Q5JKL", Some(&Hold::Manual))?;
+                Ok(q3def)
+            })
+            .unwrap();
+        assert_eq!(s.mailboxes_with_unread().unwrap(), ["q3def", "q4ghi"]);
+        s.transaction(|tx| tx.mark_read(q3def, area, 1)).unwrap();
+        assert_eq!(s.mailboxes_with_unread().unwrap(), ["q4ghi"]);
     }
 
     #[test]

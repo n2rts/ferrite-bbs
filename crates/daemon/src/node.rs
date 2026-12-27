@@ -324,6 +324,42 @@ struct Driver {
     /// Between scheduled NODES broadcasts: what a restart's downtime is
     /// counted in, to age the routes it restores.
     every: Duration,
+    /// "Mail for:" beacons, if they're on.
+    mail_for: Option<MailFor>,
+    /// `[netrom] ttylink_call`: direct connections to it leave the sysop a
+    /// message.
+    ttylink_call: Option<Address>,
+}
+
+/// JNOS's `mbox mailfor`: every `every`, a UI frame to `MAIL` on each of
+/// `ports`, from the station's call, saying `Mail for: ` and the mailboxes
+/// with unread mail, lower case, a space between (as stock JNOS 2.0r-rc
+/// sends it, seen 2026-12-27). None goes out while nobody has mail.
+#[derive(Debug)]
+struct MailFor {
+    every: Duration,
+    ports: Vec<usize>,
+    exclude: Vec<String>,
+    source: Address,
+}
+
+/// What a "Mail for:" frame says, split so each fits in a frame of
+/// `room` bytes.
+fn mail_for_texts(mailboxes: &[String], room: usize) -> Vec<String> {
+    const HEAD: &str = "Mail for:";
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::from(HEAD);
+    for m in mailboxes {
+        if cur.len() + 1 + m.len() > room && cur.len() > HEAD.len() {
+            out.push(std::mem::replace(&mut cur, String::from(HEAD)));
+        }
+        cur.push(' ');
+        cur.push_str(m);
+    }
+    if cur.len() > HEAD.len() {
+        out.push(cur);
+    }
+    out
 }
 
 /// A backstop, not routine flow control (NET/ROM chokes per circuit): when
@@ -418,6 +454,20 @@ pub async fn start(
         min_obsolescence_broadcast: nr.min_obsolescence_broadcast,
         timeout: Duration::from_secs(nr.timeout_seconds.max(1)),
         retries: nr.retries.max(1),
+        node_filter: {
+            let calls = nr.node_filter_neighbors.iter().filter_map(|c| Address::parse(c));
+            match nr.node_filter {
+                ferrite_config::NodeFilterMode::None => ferrite_netrom::NodeFilter::None,
+                ferrite_config::NodeFilterMode::Accept => {
+                    ferrite_netrom::NodeFilter::Accept(calls.collect())
+                }
+                ferrite_config::NodeFilterMode::Reject => {
+                    ferrite_netrom::NodeFilter::Reject(calls.collect())
+                }
+            }
+        },
+        g8bpq: nr.g8bpq,
+        transit: nr.transit,
         ..Default::default()
     };
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
@@ -456,6 +506,8 @@ pub async fn start(
         busy: false,
         routes_file,
         every: Duration::from_secs(nr.broadcast_minutes.max(1) * 60),
+        mail_for: None,
+        ttylink_call: nr.ttylink_call.as_deref().and_then(Address::parse),
     };
     driver.restore_routes(jiff::Timestamp::now().as_second());
     // Each port's neighbor, peer, and the local address its socket is on.
@@ -573,6 +625,22 @@ pub async fn start(
     if driver.ports.is_empty() {
         return None;
     }
+    if nr.mail_for_seconds > 0 {
+        let ports: Vec<usize> = (0..driver.ports.len())
+            .filter(|&i| {
+                nr.mail_for_ports.is_empty() || nr.mail_for_ports.contains(&driver.port_names[i])
+            })
+            .collect();
+        let source = Address::new(driver.mailbox.station.callsign.base(), 0);
+        if let (false, Some(source)) = (ports.is_empty(), source) {
+            driver.mail_for = Some(MailFor {
+                every: Duration::from_secs(nr.mail_for_seconds),
+                ports,
+                exclude: nr.mail_for_exclude.iter().map(|m| m.to_ascii_lowercase()).collect(),
+                source,
+            });
+        }
+    }
     let every = Duration::from_secs(nr.broadcast_minutes.max(1) * 60);
     let (bc_tx, bc_rx) = mpsc::channel(4);
     registry.set_broadcast(bc_tx);
@@ -668,6 +736,10 @@ impl Driver {
         let mut broadcast = tokio::time::interval(every);
         let mut save =
             tokio::time::interval_at(tokio::time::Instant::now() + SAVE_EVERY, SAVE_EVERY);
+        // The first goes now, as JNOS sends one when the timer is set.
+        let mut mail_for = tokio::time::interval(
+            self.mail_for.as_ref().map_or(Duration::from_secs(3600), |m| m.every),
+        );
         loop {
             self.close_abandoned().await;
             self.close_drained().await;
@@ -701,6 +773,7 @@ impl Driver {
                 }
                 _ = broadcast.tick() => self.broadcast().await,
                 _ = save.tick() => self.save_routes(jiff::Timestamp::now().as_second()),
+                _ = mail_for.tick(), if self.mail_for.is_some() => self.send_mail_for().await,
                 Some(()) = broadcasts.recv() => self.requested_broadcast().await,
                 () = stopped(&mut stop) => {
                     // Each far end is told, so none keeps a session this node
@@ -837,6 +910,40 @@ impl Driver {
         );
     }
 
+    /// A "Mail for:" beacon on each of its ports, naming the mailboxes with
+    /// unread mail; none if there are none.
+    async fn send_mail_for(&self) {
+        let Some(m) = &self.mail_for else { return };
+        let found = self.mailbox.store.read(|s| s.mailboxes_with_unread()).await;
+        let Ok(Ok(mut mailboxes)) = found else { return };
+        mailboxes.retain(|b| !m.exclude.contains(b));
+        for &port in &m.ports {
+            let (transport, peer) = &self.ports[port];
+            let room = self.link_params.values().map(|p| p.paclen).min().unwrap_or(256);
+            for text in mail_for_texts(&mailboxes, room.clamp(32, 256)) {
+                let frame = Frame {
+                    dest: Address::parse("MAIL").expect("literal"),
+                    source: m.source.clone(),
+                    digis: vec![],
+                    command: true,
+                    control: Control::U { kind: Unnumbered::Ui, pf: false },
+                    pid: Some(PID_NONE),
+                    info: text.into_bytes(),
+                };
+                if let Err(e) = transport.send_to(&frame, *peer).await {
+                    tracing::warn!(
+                        event = "axip.send_failed", port = %self.port_names[port], error = %e,
+                        "axip: send failed",
+                    );
+                }
+            }
+            tracing::debug!(
+                event = "ax25.mail_for_sent", port = %self.port_names[port],
+                entries = mailboxes.len(), "ax25: \"Mail for\" beacon sent",
+            );
+        }
+    }
+
     /// Sends the NODES broadcast to every neighbor, without aging the table.
     async fn send_nodes(&mut self) {
         for info in self.node.nodes_broadcast() {
@@ -894,8 +1001,12 @@ impl Driver {
             }
             return;
         }
-        // The node's call, or the station's (the mailbox, directly).
-        if f.dest != self.node.call && !self.mailbox_calls.contains(&f.dest) {
+        // The node's call, the station's (the mailbox, directly), or the
+        // ttylink call.
+        if f.dest != self.node.call
+            && !self.mailbox_calls.contains(&f.dest)
+            && self.ttylink_call.as_ref() != Some(&f.dest)
+        {
             return;
         }
         let remote = f.source.clone();
@@ -995,14 +1106,16 @@ impl Driver {
         }
     }
 
-    /// A direct mailbox session on `key`'s link.
+    /// A direct session on `key`'s link: the mailbox, or on the ttylink
+    /// call a message for the sysop.
     fn start_direct(&mut self, key: &LinkKey) {
         let (local, user) = key;
         tracing::info!(
             event = "ax25.incoming_session", %user, %local, "ax25: incoming session",
         );
         let t = self.new_terminal(Chan::Link(key.clone()), format!("ax25 {user} to {local}"));
-        self.spawn_session(t, user.clone(), "ax25");
+        let ttylink = self.ttylink_call.as_ref() == Some(local);
+        self.spawn_session(t, user.clone(), "ax25", ttylink);
     }
 
     /// Text for `key`'s session; one that has gone ends the link.
@@ -1069,7 +1182,7 @@ impl Driver {
                         "netrom: incoming circuit",
                     );
                     let t = self.terminal(circuit, format!("netrom {user} via {node}"));
-                    self.spawn_session(t, user, "netrom");
+                    self.spawn_session(t, user, "netrom", false);
                 }
                 Out::Connected { circuit } => {
                     if let Some((reply, t)) = self.connecting.remove(&circuit) {
@@ -1183,9 +1296,16 @@ impl Driver {
     }
 
     /// A mailbox session for `user`, a NET/ROM circuit's or a direct AX.25
-    /// connection's (`service` is `netrom` or `ax25`). Either takes a place
-    /// under `[limits]` and shows in `status`, as a TCP connection does.
-    fn spawn_session(&self, mut t: RadioTerminal, user: Address, service: &'static str) {
+    /// connection's (`service` is `netrom` or `ax25`), or with `ttylink` a
+    /// message for the sysop. Each takes a place under `[limits]` and shows
+    /// in `status`, as a TCP connection does.
+    fn spawn_session(
+        &self,
+        mut t: RadioTerminal,
+        user: Address,
+        service: &'static str,
+        ttylink: bool,
+    ) {
         use tracing::Instrument;
         let (cx, fwd, registry) = (self.mailbox.clone(), self.fwd.clone(), self.registry.clone());
         let places = self.registry.admission(service);
@@ -1206,6 +1326,9 @@ impl Driver {
                     t.write_text("Not a callsign.\n").await?;
                     return Ok(());
                 };
+                if ttylink {
+                    return ferrite_mailbox::ttylink::leave_message(&mut t, &cx, call).await;
+                }
                 match ferrite_mailbox::run(&mut t, &cx, Identity::Callsign(call)).await? {
                     Ended::Forwarding { login, sid } => {
                         crate::forward::answer(&mut t, &fwd, &login, &sid).await
@@ -1428,6 +1551,8 @@ mod tests {
             busy: false,
             routes_file: None,
             every: Duration::from_secs(30 * 60),
+            mail_for: None,
+            ttylink_call: Some(Address::parse("Q1ABC-1").unwrap()),
         };
         (d, cmd_rx)
     }
@@ -1670,6 +1795,76 @@ mod tests {
         (d, cmds, peer)
     }
 
+    /// The "Mail for:" beacon, as the test JNOS sends it: a UI frame from
+    /// the station's call to MAIL, PID F0, `Mail for: ` and the mailboxes
+    /// with unread mail. An excluded one is left out; none at all, no frame.
+    #[tokio::test]
+    async fn the_mail_for_beacon() {
+        let (mut d, _cmds, peer) = direct(&Address::parse("Q2XYZ-7").unwrap()).await;
+        d.port_names.push("TO-Q2".into());
+        d.mail_for = Some(MailFor {
+            every: Duration::from_secs(600),
+            ports: vec![0],
+            exclude: vec!["q5jkl".into()],
+            source: Address::parse("Q1ABC").unwrap(),
+        });
+        d.send_mail_for().await;
+        assert!(heard(&peer).await.is_empty(), "nobody has mail: no beacon");
+        d.mailbox
+            .store
+            .call(|s| {
+                s.transaction(|tx| {
+                    for login in ["Q3DEF", "Q4GHI", "Q5JKL"] {
+                        tx.upsert_user(&ferrite_store::UserRecord {
+                            login: login.into(),
+                            ..Default::default()
+                        })?;
+                        let area = tx.ensure_area(
+                            &login.to_lowercase(),
+                            None,
+                            ferrite_store::AreaKind::Private,
+                            false,
+                        )?;
+                        let m = tx.insert_message(&ferrite_store::NewMessage {
+                            kind: Some('P'),
+                            raw: b"Subject: hi\r\n\r\nhi\r\n".to_vec(),
+                            origin: "test".into(),
+                            ..Default::default()
+                        })?;
+                        tx.add_to_area(m, area, None)?;
+                    }
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        d.send_mail_for().await;
+        let frames = heard(&peer).await;
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        let f = &frames[0];
+        assert_eq!((f.dest.to_string(), f.source.to_string()), ("MAIL".into(), "Q1ABC".into()));
+        assert!(f.digis.is_empty());
+        assert!(matches!(f.control, Control::U { kind: Unnumbered::Ui, .. }));
+        assert_eq!(f.pid, Some(PID_NONE));
+        assert_eq!(f.info, b"Mail for: q3def q4ghi");
+    }
+
+    /// A list too long for one frame goes in several, each its own `Mail
+    /// for:` line.
+    #[test]
+    fn a_long_mail_for_list_is_split() {
+        let boxes: Vec<String> = (0..40).map(|i| format!("q{}abc", i % 10)).collect();
+        let texts = mail_for_texts(&boxes, 64);
+        assert!(texts.len() > 1);
+        for t in &texts {
+            assert!(t.starts_with("Mail for: ") && t.len() <= 64, "{t}");
+        }
+        let names: usize = texts.iter().map(|t| t.split(' ').count() - 2).sum();
+        assert_eq!(names, 40, "every name once");
+        assert!(mail_for_texts(&[], 64).is_empty());
+    }
+
     /// Runs the driver on its sessions' commands until they go quiet.
     async fn pump(d: &mut Driver, cmds: &mut mpsc::Receiver<Cmd>) {
         while let Ok(Some(cmd)) =
@@ -1787,6 +1982,48 @@ mod tests {
         pump(&mut d, &mut cmds).await;
         let got = heard(&peer).await;
         assert!(got.iter().any(is(Unnumbered::Disc)), "disconnected: {got:?}");
+    }
+
+    /// The ttylink call (JNOS's `ax25 ttycall`): there's no console, so the
+    /// caller is told the sysop isn't there and leaves a message, filed as
+    /// personal mail to the station's call, from the caller.
+    #[tokio::test]
+    async fn the_ttylink_call_takes_a_message_for_the_sysop() {
+        let (tty, caller) = (Address::parse("Q1ABC-1").unwrap(), Address::parse("Q3DEF").unwrap());
+        let ends = (&tty, &caller);
+        let (mut d, mut cmds, peer) = direct(&caller).await;
+        let mut nr = 0;
+        d.on_frame(0, frame(&tty, &caller, sabm(), b"")).await;
+        let got = converse(&mut d, &mut cmds, &peer, ends, &mut nr).await;
+        assert!(got.iter().any(is(Unnumbered::Ua)));
+        let (greeting, _) = text(&got);
+        assert!(greeting.contains("Q1ABC's keyboard, but the sysop isn't here"), "{greeting:?}");
+        assert!(!greeting.contains("Hello"), "not the mailbox: {greeting:?}");
+
+        let i = |ns| Control::I { ns, nr, poll: false };
+        d.on_frame(0, frame(&tty, &caller, i(0), b"Are you on 2 m tonight?\r")).await;
+        d.on_frame(0, frame(&tty, &caller, i(1), b"/EX\r")).await;
+        pump(&mut d, &mut cmds).await;
+        let got = heard(&peer).await;
+        assert!(text(&got).0.contains("the sysop will see it"), "{got:?}");
+
+        let found = d
+            .mailbox
+            .store
+            .call(|s| {
+                let area = s.area_id("q1abc")?.expect("the sysop's mailbox");
+                let e = s.list_area(area, 0)?.into_iter().next().expect("a message");
+                let raw = s.read_message(area, e.uid, 0)?.expect("readable").1.raw;
+                Ok::<_, ferrite_store::StoreError>((e, String::from_utf8_lossy(&raw).into_owned()))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let (e, raw) = found;
+        assert_eq!(e.subject.as_deref(), Some("ttylink message from Q3DEF"));
+        assert_eq!(e.from_addr.as_deref(), Some("q3def"));
+        assert!(raw.contains("Are you on 2 m tonight?"), "{raw}");
+        assert!(!raw.contains("/EX"), "{raw}");
     }
 
     /// A telnet gateway over radio relays a line at a time: the far end's

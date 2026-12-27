@@ -104,12 +104,12 @@ sending mail.` `XG` is refused there (`XG invalid.`), so it isn't listed.
 | Direct AX.25 to the station's call (`ax25 mycall`) | Implemented | The mailbox, greeted at once |
 | Direct AX.25 to the BBS call and alias (`ax25 bbscall`, `ax25 alias`) | Implemented | `[netrom] mailbox_calls` |
 | Direct AX.25 to the node's call | Implemented | The caller's first data decides: NET/ROM, or text for the mailbox |
-| `ax25 ttycall` | Missing | ttylink; see section 1 |
+| `ax25 ttycall` | Implemented | `[netrom] ttylink_call`: with no console here, a direct AX.25 connection to it leaves the sysop a message (personal mail to the station's call), account or not; JNOS gave callers the console only when attended |
 | NODES broadcasts, polls, quality, obsolescence | Verified | |
-| NET/ROM transit (relaying other nodes' circuits) | Missing | Circuits end here |
-| `netrom nodefilter` | Missing | |
-| `netrom g8bpq` | Missing | Not modeled; a capture would show whether it matters |
-| `mbox mailfor` ("mail for" beacons) | Missing | |
+| NET/ROM transit (relaying other nodes' circuits) | Implemented | `[netrom] transit` (on by default): a packet for another node goes to the next hop in the node table, TTL one less; dropped when the TTL runs out, with no route, or when the route leads back where it came from |
+| `netrom nodefilter` | Implemented | `[netrom] node_filter` (`none`, `accept`, `reject`) and `node_filter_neighbors`. A neighbor filtered out is still a destination itself |
+| `netrom g8bpq` | Implemented | `[netrom] g8bpq`: connect requests carry the round-trip time (two bytes, seconds, low first), and an extended request is answered with the TTL, as the station's JNOS sent them (capture, 2026-12-22) |
+| `mbox mailfor` ("mail for" beacons) | Implemented | `[netrom] mail_for_seconds`, `mail_for_ports` (`mbox mport`), `mail_for_exclude`: a UI frame to `MAIL`, `Mail for: ` and the mailboxes with unread mail, as stock JNOS 2.0r-rc sends it; none while nobody has mail |
 | Outgoing direct AX.25 forwarding | Missing | Partners are called by NET/ROM, telnet, or TCP |
 | AX.25 link parameters (`maxframe`, `paclen`, `irtt`, `retries`) | Implemented | `[[axip]]` |
 

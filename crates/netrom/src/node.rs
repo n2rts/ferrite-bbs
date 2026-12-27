@@ -10,7 +10,7 @@ use ferrite_ax25::Address;
 
 use crate::wire::{self, CHOKE, NAK, Nodes, NodesEntry, Opcode, Packet};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Params {
     /// Initial time-to-live on packets we originate.
     pub ttl: u8,
@@ -29,6 +29,39 @@ pub struct Params {
     pub max_info: usize,
     /// Routes whose obsolescence count is below this aren't advertised.
     pub min_obsolescence_broadcast: u8,
+    /// Whose NODES broadcasts are used (JNOS `netrom nodefilter`).
+    pub node_filter: NodeFilter,
+    /// G8BPQ's extension to Connect Requests and Acks (JNOS `netrom g8bpq`):
+    /// ours carry our round-trip time, and a request that carries one is
+    /// answered with our TTL in the Ack.
+    pub g8bpq: bool,
+    /// Passes on packets for other nodes along the node table (NET/ROM
+    /// transit), so circuits between them can run through this node.
+    pub transit: bool,
+}
+
+/// Which neighbors' NODES broadcasts are used: everyone's, only these, or
+/// all but these (JNOS `netrom nodefilter mode none|accept|reject`, with
+/// `netrom nodefilter add`). A neighbor whose broadcasts aren't used is
+/// still a destination itself; only what it says about other nodes is
+/// ignored.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum NodeFilter {
+    #[default]
+    None,
+    Accept(Vec<Address>),
+    Reject(Vec<Address>),
+}
+
+impl NodeFilter {
+    /// Whether `neighbor`'s broadcasts are used.
+    pub fn allows(&self, neighbor: &Address) -> bool {
+        match self {
+            NodeFilter::None => true,
+            NodeFilter::Accept(n) => n.contains(neighbor),
+            NodeFilter::Reject(n) => !n.contains(neighbor),
+        }
+    }
 }
 
 impl Default for Params {
@@ -43,6 +76,9 @@ impl Default for Params {
             retries: 5,
             max_info: 236,
             min_obsolescence_broadcast: 0,
+            node_filter: NodeFilter::None,
+            g8bpq: false,
+            transit: true,
         }
     }
 }
@@ -223,6 +259,9 @@ impl Node {
             self.params.obsolescence,
         );
         self.update(neighbor.clone(), &nodes.alias, neighbor.clone(), pq as u8, obs);
+        if !self.params.node_filter.allows(neighbor) {
+            return;
+        }
         for e in &nodes.entries {
             // Not ourselves, and not routes the neighbor learned through us.
             if e.dest == self.call || e.neighbor == self.call || e.dest == *neighbor {
@@ -364,7 +403,7 @@ impl Node {
     ) -> Result<(Circuit, Vec<Out>), &'static str> {
         let neighbor = self.route_to(dest).ok_or("no route to that node")?;
         let (index, id) = self.alloc().ok_or("no free circuits")?;
-        let payload = wire::connect_request_payload(self.params.window, user, &self.call);
+        let payload = self.connect_request(user);
         let p = self.packet(dest, Hdr(index, id, 0, 0), Opcode::ConnectRequest, 0, payload);
         self.circuits.insert(
             index,
@@ -528,11 +567,36 @@ impl Node {
         false
     }
 
-    pub fn receive(&mut self, neighbor: &Address, bytes: &[u8], now: Instant) -> Vec<Out> {
-        let Some(p) = Packet::decode(bytes) else { return vec![] };
-        if p.dest != self.call {
-            return vec![]; // transit routing: Phase III
+    /// Our Connect Request's payload: with G8BPQ's extension if it's on.
+    fn connect_request(&self, user: &Address) -> Vec<u8> {
+        let window = self.params.window;
+        if self.params.g8bpq {
+            let rtt = u16::try_from(self.params.timeout.as_secs()).unwrap_or(u16::MAX);
+            wire::connect_request_payload_bpq(window, user, &self.call, rtt)
+        } else {
+            wire::connect_request_payload(window, user, &self.call)
         }
+    }
+
+    /// A packet for another node, passed on towards it: the TTL one less,
+    /// the rest as it came. Dropped when the TTL runs out, when there's no
+    /// route, or when the route leads back to where it came from (a loop).
+    fn relay(&self, from: &Address, bytes: &[u8]) -> Vec<Out> {
+        let Some(dest) = wire::l3_dest(bytes) else { return vec![] };
+        if !self.params.transit || bytes[14] <= 1 {
+            return vec![];
+        }
+        let Some(next) = self.route_to(&dest).filter(|n| n != from) else { return vec![] };
+        let mut packet = bytes.to_vec();
+        packet[14] -= 1;
+        vec![Out::Send { neighbor: next, packet }]
+    }
+
+    pub fn receive(&mut self, neighbor: &Address, bytes: &[u8], now: Instant) -> Vec<Out> {
+        if wire::l3_dest(bytes).is_some_and(|d| d != self.call) {
+            return self.relay(neighbor, bytes);
+        }
+        let Some(p) = Packet::decode(bytes) else { return vec![] };
         if matches!(
             p.opcode,
             Opcode::Info | Opcode::InfoAck | Opcode::DisconnectRequest | Opcode::DisconnectAck
@@ -593,12 +657,18 @@ impl Node {
                         },
                     );
                 }
+                // G8BPQ-style, with our TTL, to a request that is (JNOS:
+                // "conack frames have one extra byte to contain TTL").
+                let mut payload = vec![w];
+                if self.params.g8bpq && wire::is_bpq_connect_request(&p.payload) {
+                    payload.push(self.params.ttl);
+                }
                 let ack = self.packet(
                     &p.origin,
                     Hdr(p.index, p.id, index, id),
                     Opcode::ConnectAck,
                     0,
-                    vec![w],
+                    payload,
                 );
                 out.push(Out::Send { neighbor: neighbor.clone(), packet: ack });
                 if fresh {
@@ -767,8 +837,7 @@ impl Node {
             .map(|(i, _)| *i)
             .collect();
         for index in due {
-            let (retries_max, timeout, window) =
-                (self.params.retries, self.params.timeout, self.params.window);
+            let (retries_max, timeout) = (self.params.retries, self.params.timeout);
             let Some(c) = self.circuits.get_mut(&index) else { continue };
             c.retries += 1;
             if c.retries > retries_max {
@@ -800,7 +869,7 @@ impl Node {
             }
             match state {
                 CState::Connecting => {
-                    let payload = wire::connect_request_payload(window, &user, &self.call);
+                    let payload = self.connect_request(&user);
                     out.push(Out::Send {
                         neighbor: nb,
                         packet: self.packet(
@@ -873,7 +942,7 @@ mod tests {
 
     fn pair() -> (Node, Node) {
         let p = Params { max_info: 8, window: 2, ..Default::default() };
-        let mut x = Node::new(a("Q1ABC-7"), "QABC", p);
+        let mut x = Node::new(a("Q1ABC-7"), "QABC", p.clone());
         let mut y = Node::new(a("Q2XYZ-7"), "QXYZ", p);
         x.add_neighbor(&y.call.clone(), "QXYZ");
         y.add_neighbor(&x.call.clone(), "QABC");
@@ -1513,5 +1582,162 @@ mod tests {
         events.extend(x.close(c, now));
         let (_, received, _) = run(&mut x, &mut y, events, true, now, &mut |_| false);
         assert_eq!(received, payload);
+    }
+
+    fn bare(origin: &str, dest: &str, ttl: u8) -> Vec<u8> {
+        Packet {
+            origin: a(origin),
+            dest: a(dest),
+            ttl,
+            index: 1,
+            id: 1,
+            tx: 0,
+            rx: 0,
+            opcode: Opcode::Info,
+            flags: 0,
+            payload: b"hi".to_vec(),
+        }
+        .encode()
+    }
+
+    /// x - y - z in a line: x reaches z through y, which passes each packet
+    /// on with the TTL one less, both ways, so a circuit runs end to end.
+    #[test]
+    fn transit_carries_a_circuit_through_the_middle_node() {
+        let p = Params { max_info: 8, window: 2, ..Default::default() };
+        let mut nodes = [
+            Node::new(a("Q1ABC-7"), "QABC", p.clone()),
+            Node::new(a("Q2XYZ-7"), "QXYZ", p.clone()),
+            Node::new(a("Q3DEF-7"), "QDEF", p.clone()),
+        ];
+        nodes[0].add_neighbor(&a("Q2XYZ-7"), "QXYZ");
+        nodes[2].add_neighbor(&a("Q2XYZ-7"), "QXYZ");
+        nodes[1].add_neighbor(&a("Q1ABC-7"), "QABC");
+        nodes[1].add_neighbor(&a("Q3DEF-7"), "QDEF");
+        let heard = Nodes::decode(&nodes[1].nodes_broadcast()[0]).unwrap();
+        nodes[0].receive_nodes(&a("Q2XYZ-7"), &heard);
+        nodes[2].receive_nodes(&a("Q2XYZ-7"), &heard);
+        assert_eq!(nodes[0].route_to(&a("Q3DEF-7")), Some(a("Q2XYZ-7")));
+
+        let now = Instant::now();
+        let (c, outs) = nodes[0].connect(&a("Q4GHI"), &a("Q3DEF-7"), now).unwrap();
+        let mut q: VecDeque<(Address, Out)> = outs.into_iter().map(|o| (a("Q1ABC-7"), o)).collect();
+        let (mut events, mut ttl_at_z) = (Vec::new(), None);
+        while let Some((from, o)) = q.pop_front() {
+            let Out::Send { neighbor, packet } = o else {
+                events.push(o);
+                continue;
+            };
+            let at = nodes.iter().position(|n| n.call == neighbor).expect("a neighbor");
+            if at == 2 {
+                ttl_at_z = ttl_at_z.or(Some(packet[14]));
+            }
+            let outs = nodes[at].receive(&from, &packet, now);
+            q.extend(outs.into_iter().map(|o| (neighbor.clone(), o)));
+        }
+        assert!(events.contains(&Out::Connected { circuit: c }), "{events:?}");
+        assert!(
+            events.iter().any(|e| matches!(e, Out::Incoming { user, node, .. }
+                if *user == a("Q4GHI") && *node == a("Q1ABC-7"))),
+            "{events:?}"
+        );
+        assert_eq!(ttl_at_z, Some(p.ttl - 1), "one hop through the middle");
+        assert!(nodes[1].circuits.is_empty(), "the middle node holds no circuit");
+    }
+
+    /// What isn't passed on: a TTL that has run out, a destination with no
+    /// route, a route back to where it came from, and anything at all with
+    /// transit off.
+    #[test]
+    fn transit_drops_what_it_should() {
+        let mut y = Node::new(a("Q2XYZ-7"), "QXYZ", Params::default());
+        y.add_neighbor(&a("Q1ABC-7"), "QABC");
+        y.add_neighbor(&a("Q3DEF-7"), "QDEF");
+        let now = Instant::now();
+        let from_x = a("Q1ABC-7");
+        let out = y.receive(&from_x, &bare("Q1ABC-7", "Q3DEF-7", 5), now);
+        assert_eq!(out.len(), 1);
+        let Out::Send { neighbor, packet } = &out[0] else { panic!("{out:?}") };
+        assert_eq!((neighbor.clone(), packet[14]), (a("Q3DEF-7"), 4));
+        assert_eq!(packet[15..], bare("Q1ABC-7", "Q3DEF-7", 5)[15..], "the rest as it came");
+        assert!(y.receive(&from_x, &bare("Q1ABC-7", "Q3DEF-7", 1), now).is_empty(), "TTL");
+        assert!(y.receive(&from_x, &bare("Q1ABC-7", "Q5JKL-7", 9), now).is_empty(), "no route");
+        assert!(y.receive(&from_x, &bare("Q3DEF-7", "Q1ABC-7", 9), now).is_empty(), "back");
+        let mut off =
+            Node::new(a("Q2XYZ-7"), "QXYZ", Params { transit: false, ..Default::default() });
+        off.add_neighbor(&a("Q3DEF-7"), "QDEF");
+        assert!(off.receive(&from_x, &bare("Q1ABC-7", "Q3DEF-7", 5), now).is_empty(), "off");
+    }
+
+    /// `netrom nodefilter`: a rejected neighbor's broadcast teaches nothing
+    /// about other nodes, though the neighbor itself stays; with `accept`,
+    /// only the listed neighbors' broadcasts count.
+    #[test]
+    fn the_node_filter_picks_whose_broadcasts_count() {
+        let heard = Nodes {
+            alias: "QXYZ".into(),
+            entries: vec![NodesEntry {
+                dest: a("Q3DEF-7"),
+                alias: "QDEF".into(),
+                neighbor: a("Q5JKL-7"),
+                quality: 255,
+            }],
+        };
+        let y = a("Q2XYZ-7");
+        let learns = |filter: NodeFilter| {
+            let mut x = Node::new(
+                a("Q1ABC-7"),
+                "QABC",
+                Params { node_filter: filter, ..Default::default() },
+            );
+            x.receive_nodes(&y, &heard);
+            assert!(x.table().contains_key(&y), "the neighbor itself stays");
+            x.table().contains_key(&a("Q3DEF-7"))
+        };
+        assert!(learns(NodeFilter::None));
+        assert!(!learns(NodeFilter::Reject(vec![y.clone()])));
+        assert!(learns(NodeFilter::Reject(vec![a("Q5JKL-7")])));
+        assert!(learns(NodeFilter::Accept(vec![y.clone()])));
+        assert!(!learns(NodeFilter::Accept(vec![a("Q5JKL-7")])));
+    }
+
+    /// `netrom g8bpq`: our Connect Request carries our round-trip time, two
+    /// bytes, low first; a request carrying one is answered with our TTL in
+    /// the Ack. Off, or to a plain request, both stay plain.
+    #[test]
+    fn g8bpq_extends_connect_requests_and_acks() {
+        let node = |call: &str, g8bpq: bool| {
+            let p = Params {
+                g8bpq,
+                ttl: 9,
+                timeout: std::time::Duration::from_secs(45),
+                ..Default::default()
+            };
+            let mut n = Node::new(a(call), "Q", p);
+            n.add_neighbor(&a(if call == "Q1ABC-7" { "Q2XYZ-7" } else { "Q1ABC-7" }), "Q");
+            n
+        };
+        let payload = |outs: &[Out]| match &outs[0] {
+            Out::Send { packet, .. } => Packet::decode(packet).unwrap().payload,
+            other => panic!("{other:?}"),
+        };
+        let now = Instant::now();
+        for (x_on, y_on, request_len, ack) in [
+            (true, true, 17, vec![4, 9]),
+            (true, false, 17, vec![4]),
+            (false, true, 15, vec![4]),
+            (false, false, 15, vec![4]),
+        ] {
+            let (mut x, mut y) = (node("Q1ABC-7", x_on), node("Q2XYZ-7", y_on));
+            let (_, outs) = x.connect(&a("Q3DEF"), &a("Q2XYZ-7"), now).unwrap();
+            let request = payload(&outs);
+            assert_eq!(request.len(), request_len, "x {x_on}, y {y_on}");
+            if x_on {
+                assert_eq!(request[15..], [45, 0], "45 seconds");
+            }
+            let Out::Send { packet, .. } = &outs[0] else { unreachable!() };
+            let answer = y.receive(&a("Q1ABC-7"), packet, now);
+            assert_eq!(payload(&answer), ack, "x {x_on}, y {y_on}");
+        }
     }
 }

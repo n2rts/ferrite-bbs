@@ -114,6 +114,14 @@ struct Seen {
     mailbox_calls: Vec<String>,
     nr_alias: Option<String>,
     nr: Vec<(&'static str, String, String)>,
+    /// `netrom nodefilter add`: the neighbors named.
+    nr_filter: Vec<String>,
+    /// `mbox mailfor <seconds>`, and where it came from.
+    mail_for: Option<(String, String)>,
+    /// `mbox mailfor exclude`.
+    mail_for_exclude: Vec<String>,
+    /// `mbox mport <iface> on|off`: each port, and whether it was on.
+    mail_for_ports: Vec<(String, bool)>,
     /// Name, peer, the call on the attach line, and the line number.
     axip: Vec<(String, String, Option<String>, usize)>,
     ax25: Vec<(&'static str, String, String)>,
@@ -162,12 +170,10 @@ pub fn convert_with_secrets(autoexec: &str, secrets_file: &str) -> Conversion {
             ("ax25", "mycall") => s.callsign = Some(arg(2).to_ascii_uppercase()),
             // Direct AX.25 connections to these are the mailbox in JNOS.
             ("ax25", "bbscall" | "alias") => s.mailbox_calls.push(arg(2).to_ascii_uppercase()),
-            ("ax25", "ttycall") => note(
-                n,
-                "ttylink (keyboard chat with the console) isn't offered, so connections to this \
-                 call aren't answered; add it to [netrom] mailbox_calls to give its callers the \
-                 BBS instead (PAGE reaches the sysop)",
-            ),
+            // Callers leave the sysop a message there; there's no console.
+            ("ax25", "ttycall") => {
+                s.nr.push(("ttylink_call", q(&arg(2).to_ascii_uppercase()), src))
+            }
             ("ax25", "maxframe") => s.ax25.push(("maxframe", arg(2), src)),
             ("ax25", "paclen") => s.ax25.push(("paclen", arg(2), src)),
             ("ax25", "irtt") => s.ax25.push(("t1_ms", arg(2), src)),
@@ -213,8 +219,22 @@ pub fn convert_with_secrets(autoexec: &str, secrets_file: &str) -> Conversion {
                 }
             }
             ("mbox", "password" | "secure" | "attend") => {}
-            ("mbox", "mailfor") => {
-                note(n, "\"mail for\" beacons are an RF feature (Phase II/III); not converted")
+            ("mbox", "mailfor") => match at(2) {
+                "exclude" => {
+                    s.mail_for_exclude.extend(w.iter().skip(3).map(|a| a.to_ascii_lowercase()))
+                }
+                "watch" => note(
+                    n,
+                    "mbox mailfor watch lights JNOS's console status line; there's no console",
+                ),
+                "now" | "on" | "off" => {}
+                secs if !secs.is_empty() && secs.bytes().all(|b| b.is_ascii_digit()) => {
+                    s.mail_for = Some((secs.to_string(), src))
+                }
+                _ => note(n, "mbox mailfor: not understood"),
+            },
+            ("mbox", "mport") if !arg(2).is_empty() => {
+                s.mail_for_ports.push((arg(2), at(3) != "off"))
             }
             ("mbox", "winlinkcalls") => note(n, "Winlink isn't supported yet"),
             ("mbox", _) => {}
@@ -312,10 +332,20 @@ pub fn convert_with_secrets(autoexec: &str, secrets_file: &str) -> Conversion {
                 s.nr.push(("timeout_seconds", secs, src));
             }
             ("netrom", "retries") => s.nr.push(("retries", arg(2), src)),
-            ("netrom", "g8bpq") if at(2) == "on" => {
-                note(n, "netrom g8bpq mode isn't modeled; the capture will show whether it matters")
-            }
-            ("netrom", "nodefilter") => note(n, "NET/ROM node filters aren't supported yet"),
+            ("netrom", "g8bpq") => s.nr.push(("g8bpq", (at(2) == "on").to_string(), src)),
+            ("netrom", "nodefilter") => match at(2) {
+                "mode" if matches!(at(3), "none" | "accept" | "reject") => {
+                    s.nr.push(("node_filter", q(at(3)), src))
+                }
+                // The neighbor; ferrite's ports each have one, so the
+                // interface adds nothing.
+                "add" if !arg(3).is_empty() => s.nr_filter.push(arg(3).to_ascii_uppercase()),
+                "drop" => {
+                    let gone = arg(3);
+                    s.nr_filter.retain(|c| !c.eq_ignore_ascii_case(&gone))
+                }
+                _ => note(n, "netrom nodefilter: not understood"),
+            },
             ("netrom", _) => {}
             ("aprs", "server") if at(2) == "add" => {
                 s.aprs_server = Some(format!("{}:{}", arg(3), arg(4)))
@@ -530,6 +560,41 @@ pub fn convert_with_secrets(autoexec: &str, secrets_file: &str) -> Conversion {
                 let _ = writeln!(c, "{k} = {v}   # {from}");
             }
         }
+        if !s.nr_filter.is_empty() {
+            let calls: Vec<String> = s.nr_filter.iter().map(|c| q(c)).collect();
+            let _ = writeln!(
+                c,
+                "node_filter_neighbors = [{}]   # netrom nodefilter add",
+                calls.join(", ")
+            );
+        }
+        // "Mail for:" beacons, on the ports JNOS sent them on. With every
+        // port switched off it sent none, so they're left off here too.
+        if let Some((secs, from)) = &s.mail_for {
+            let on: Vec<String> =
+                s.mail_for_ports.iter().filter(|(_, on)| *on).map(|(p, _)| q(p)).collect();
+            let all_off = !s.mail_for_ports.is_empty() && on.is_empty();
+            if all_off {
+                let _ = writeln!(
+                    c,
+                    "# mail_for_seconds = {secs}   # {from}: JNOS sent none, every mbox mport was off"
+                );
+            } else if secs != "0" {
+                let _ = writeln!(c, "mail_for_seconds = {secs}   # {from}");
+                if !on.is_empty() {
+                    let _ = writeln!(c, "mail_for_ports = [{}]   # mbox mport", on.join(", "));
+                }
+            }
+            if !s.mail_for_exclude.is_empty() {
+                let areas: Vec<String> = s.mail_for_exclude.iter().map(|a| q(a)).collect();
+                let _ = writeln!(
+                    c,
+                    "{}mail_for_exclude = [{}]   # mbox mailfor exclude",
+                    if all_off { "# " } else { "" },
+                    areas.join(", ")
+                );
+            }
+        }
     }
     for (name, peer, neighbor, _) in &s.axip {
         let _ = writeln!(
@@ -634,10 +699,15 @@ netrom interface  TO-Q2 203
 netrom nodetimer  900
 netrom irtt       45000
 netrom g8bpq      on
+netrom nodefilter mode reject
+netrom nodefilter add Q5JKL-7 TO-Q2
 smtp relay add   44.0.0.0   0xff800000
 smtp sendlzw     on
 mbox register    on
 mbox haddress    Q1ABC.#NYC.NY.USA.NOAM
+mbox mailfor     600
+mbox mailfor exclude hold nts_log
+mbox mport       TO-Q2 on
 mbox alias WX    "finger ^nyc@weather.example.org"
 mbox alias DX    "telnet dx.example.org 7300"
 bulletin holdold  30
@@ -705,6 +775,16 @@ at now+0001 "MBOX KICK+"
         assert_eq!(cfg.convers.default_channel, 68);
         assert_eq!((cfg.convers.source, cfg.aprs.source), (None, None));
         assert!(cfg.access.permit.iter().any(|p| p.to_string() == "127.0.0.0/8"));
+        // The node's G8BPQ mode, node filter, ttylink call, and "Mail for:"
+        // beacons.
+        let nr = &cfg.netrom;
+        assert!(nr.g8bpq);
+        assert_eq!(nr.node_filter, ferrite_config::NodeFilterMode::Reject);
+        assert_eq!(nr.node_filter_neighbors, ["Q5JKL-7"]);
+        assert_eq!(nr.ttylink_call.as_deref(), Some("Q1ABC-1"));
+        assert_eq!(nr.mail_for_seconds, 600);
+        assert_eq!(nr.mail_for_ports, ["TO-Q2"]);
+        assert_eq!(nr.mail_for_exclude, ["hold", "nts_log"]);
 
         // The passcode goes to the secrets file only.
         assert!(!conv.config.contains("12345"), "no secret in the config");
@@ -713,21 +793,43 @@ at now+0001 "MBOX KICK+"
             Some(true)
         );
         // Unsupported things are noted.
-        for needle in [
-            "g8bpq",
-            "LZW",
-            "start ftp",
-            "start convers",
-            "MBOX KICK",
-            "tun interface",
-            "the leading ^",
-        ] {
+        for needle in
+            ["LZW", "start ftp", "start convers", "MBOX KICK", "tun interface", "the leading ^"]
+        {
             assert!(
                 conv.notes.iter().any(|n| n.contains(needle)),
                 "note about {needle}: {:#?}",
                 conv.notes
             );
         }
+    }
+
+    /// "Mail for:" beacons JNOS was set to send with every port switched off
+    /// (`mbox mport ... off`) went nowhere, so they stay off, said so.
+    #[test]
+    fn mail_for_with_every_port_off_stays_off() {
+        let conv = convert(
+            "ax25 mycall Q1ABC
+ip address 44.0.0.10
+attach axip TO-Q2 1024 44.0.0.1 Q2XYZ-7
+             netrom call Q1ABC-7
+mbox mailfor 600
+mbox mport TO-Q2 off
+",
+        );
+        let cfg: ferrite_config::Config = toml::from_str(&conv.config).unwrap_or_else(|e| {
+            panic!(
+                "{e}
+{}",
+                conv.config
+            )
+        });
+        assert_eq!(cfg.netrom.mail_for_seconds, 0);
+        assert!(
+            conv.config.contains("JNOS sent none, every mbox mport was off"),
+            "{}",
+            conv.config
+        );
     }
 
     /// Every line is converted, set aside on purpose, or noted: none is
