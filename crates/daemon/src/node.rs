@@ -1418,7 +1418,11 @@ impl Driver {
         now: Instant,
     ) {
         let Some(idx) = self.port_names.iter().position(|p| p.eq_ignore_ascii_case(port)) else {
-            let _ = reply.send(Err(format!("there's no port {port}")));
+            // Saying which there are, since a user can't look them up.
+            let names = self.port_names.join(", ");
+            let _ = reply.send(Err(format!(
+                "there's no port {port} (the ports here: {names}; C node alone goes by NET/ROM)"
+            )));
             return;
         };
         // A neighbor is reached on its own port only: moving it would send
@@ -2146,7 +2150,10 @@ mod tests {
         };
         let (cmd, wait) = ask("NOPE", &far);
         d.on_cmd(cmd).await;
-        assert_eq!(wait.await.unwrap().unwrap_err(), "there's no port NOPE");
+        assert_eq!(
+            wait.await.unwrap().unwrap_err(),
+            "there's no port NOPE (the ports here: TO-Q2; C node alone goes by NET/ROM)"
+        );
         d.ports.push(d.ports[0].clone());
         d.port_names.push("OTHER".into());
         let (cmd, wait) = ask("OTHER", &far);
