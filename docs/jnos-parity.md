@@ -73,7 +73,8 @@ every mailbox command).
 | `C` (connect onward) | Implemented | `C node` (a call or an alias from `N`) opens a NET/ROM circuit from the user's call, and `C port call` a direct AX.25 connection on one of the `[[axip]]` ports, until either end disconnects; accounts that may send only |
 | `T`, `TELNET host` | Partial | Named telnet gateways (`[[mailbox.gateway]]`), on every connection; no free `T host` |
 | `F`, `FINGER` | Partial | Named finger gateways; no `F user` or `F user@host` |
-| `J`, `JHEARD`, `IH` | Missing | No heard list |
+| `J`, `JHEARD` | Implemented | The stations heard on each AX.25 port, latest first: when, and how many frames (the last 100 a port) |
+| `IH` (IP heard) | Retired | JNOS's own IP stack's heard list; ferrite uses the host's network stack |
 | `P`, `PORTS` | Implemented | Each AX.25 port: its name (what `C port call` takes), neighbor, link, and when it was last heard |
 | `PING` | Missing | |
 | `IP` (IP routes) | Retired | The host's routing |

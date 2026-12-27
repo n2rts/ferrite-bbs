@@ -379,7 +379,14 @@ struct Driver {
     /// `[netrom] ttylink_call`: direct connections to it leave the sysop a
     /// message.
     ttylink_call: Option<Address>,
+    /// Every station heard, by port: when last, and how many frames (the
+    /// BBS's `JHEARD`). At most [`HEARD_PER_PORT`] a port; the longest
+    /// unheard go first.
+    heard_calls: HashMap<(usize, Address), (i64, u64)>,
 }
+
+/// How many stations the heard list keeps for each port.
+const HEARD_PER_PORT: usize = 100;
 
 /// JNOS's `mbox mailfor`: every `every`, a UI frame to `MAIL` on each of
 /// `ports`, from the station's call, saying `Mail for: ` and the mailboxes
@@ -559,6 +566,7 @@ pub async fn start(
         every: Duration::from_secs(nr.broadcast_minutes.max(1) * 60),
         mail_for: None,
         ttylink_call: nr.ttylink_call.as_deref().and_then(Address::parse),
+        heard_calls: HashMap::new(),
     };
     driver.restore_routes(jiff::Timestamp::now().as_second());
     // Each port's neighbor, peer, and the local address its socket is on.
@@ -1024,7 +1032,39 @@ impl Driver {
         }
     }
 
+    /// Notes a frame from `call` on `port` for the heard list, and gives the
+    /// BBS the list as it is now.
+    fn note_heard(&mut self, port: usize, call: &Address) {
+        let now = jiff::Timestamp::now().as_second();
+        let e = self.heard_calls.entry((port, call.clone())).or_insert((now, 0));
+        e.0 = now;
+        e.1 += 1;
+        if self.heard_calls.keys().filter(|(p, _)| *p == port).count() > HEARD_PER_PORT {
+            let oldest = self
+                .heard_calls
+                .iter()
+                .filter(|((p, _), _)| *p == port)
+                .min_by_key(|(_, (last, _))| *last)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                self.heard_calls.remove(&k);
+            }
+        }
+        let list = self
+            .heard_calls
+            .iter()
+            .map(|((p, c), (last, frames))| ferrite_mailbox::HeardInfo {
+                call: c.to_string(),
+                port: self.port_names.get(*p).cloned().unwrap_or_default(),
+                last: *last,
+                frames: *frames,
+            })
+            .collect();
+        *self.mailbox.heard.lock().unwrap_or_else(|e| e.into_inner()) = list;
+    }
+
     async fn on_frame(&mut self, port: usize, f: Frame) {
+        self.note_heard(port, &f.source);
         if self.neighbors.iter().any(|(n, _)| *n == f.source) {
             self.heard.entry(f.source.clone()).or_default().frame = Some(jiff::Timestamp::now());
         }
@@ -1676,6 +1716,7 @@ mod tests {
             every: Duration::from_secs(30 * 60),
             mail_for: None,
             ttylink_call: Some(Address::parse("Q1ABC-1").unwrap()),
+            heard_calls: HashMap::new(),
         };
         (d, cmd_rx)
     }
@@ -1971,6 +2012,25 @@ mod tests {
         assert!(matches!(f.control, Control::U { kind: Unnumbered::Ui, .. }));
         assert_eq!(f.pid, Some(PID_NONE));
         assert_eq!(f.info, b"Mail for: q3def q4ghi");
+    }
+
+    /// Every frame counts toward its sender's place in the heard list, by
+    /// port, which the BBS's JHEARD shows.
+    #[tokio::test]
+    async fn the_heard_list() {
+        let far = Address::parse("Q2XYZ-7").unwrap();
+        let (mut d, _cmds, _peer) = direct(&far).await;
+        d.port_names.push("TO-Q2".into());
+        let us = Address::parse("Q1ABC-7").unwrap();
+        let rr = Control::S { kind: ferrite_ax25::Supervisory::Rr, nr: 0, pf: false };
+        for from in ["Q2XYZ-7", "Q2XYZ-7", "Q3DEF"] {
+            d.on_frame(0, frame(&us, &Address::parse(from).unwrap(), rr, b"")).await;
+        }
+        let mut heard = d.mailbox.heard.lock().unwrap().clone();
+        heard.sort_by(|a, b| a.call.cmp(&b.call));
+        let seen: Vec<(&str, &str, u64)> =
+            heard.iter().map(|h| (h.call.as_str(), h.port.as_str(), h.frames)).collect();
+        assert_eq!(seen, [("Q2XYZ-7", "TO-Q2", 2), ("Q3DEF", "TO-Q2", 1)]);
     }
 
     /// The driver gives the BBS its ports for PORTS, as it gives `status`

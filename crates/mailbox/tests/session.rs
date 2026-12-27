@@ -1293,3 +1293,31 @@ async fn new_mail_areas_at_login() {
         out.lines().find(|l| l.starts_with("New mail in:")).unwrap_or_else(|| panic!("{out}"));
     assert_eq!(line, "New mail in: tech", "not someone else's mailbox, not held: {out}");
 }
+
+/// `JHEARD`: the stations heard on the node's ports, latest first; nothing
+/// without a node.
+#[tokio::test]
+async fn jheard_lists_who_was_heard() {
+    let (cx, _) = context(vec![]);
+    let (_, out) = session(&cx, &["q3def", "secret-3", "J", "B"]).await;
+    assert!(out.contains("Nothing heard."), "{out}");
+    let now = jiff::Timestamp::now().as_second();
+    *cx.heard.lock().unwrap() = vec![
+        ferrite_mailbox::HeardInfo {
+            call: "Q3DEF".into(),
+            port: "TO-Q2".into(),
+            last: now - 7200,
+            frames: 3,
+        },
+        ferrite_mailbox::HeardInfo {
+            call: "Q2XYZ-7".into(),
+            port: "TO-Q2".into(),
+            last: now,
+            frames: 41,
+        },
+    ];
+    let (_, out) = session(&cx, &["q3def", "secret-3", "JHEARD", "B"]).await;
+    let first = out.find("Q2XYZ-7").unwrap_or_else(|| panic!("{out}"));
+    assert!(first < out.find("Q3DEF ").unwrap(), "latest first: {out}");
+    assert!(out.contains("just now") && out.contains("2 h ago") && out.contains("41"), "{out}");
+}

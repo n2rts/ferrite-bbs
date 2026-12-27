@@ -45,6 +45,9 @@ pub struct Context {
     /// The node's AX.25 ports, as last published by it (empty without
     /// one). Shown by the `PORTS` command.
     pub ports: Mutex<Vec<PortInfo>>,
+    /// The stations heard on those ports, as last published by the node.
+    /// Shown by the `JHEARD` command.
+    pub heard: Mutex<Vec<HeardInfo>>,
     /// Circuits out through the node, for `C`: set by whatever runs the
     /// node, once it has started (none without one).
     pub onward: Mutex<Option<Arc<dyn crate::Onward>>>,
@@ -74,6 +77,7 @@ impl Context {
             online: Mutex::new(BTreeMap::new()),
             nodes: Mutex::new(Vec::new()),
             ports: Mutex::new(Vec::new()),
+            heard: Mutex::new(Vec::new()),
             onward: Mutex::new(None),
             idle_timeout: Duration::from_secs(30 * 60),
             chat: None,
@@ -166,6 +170,17 @@ fn sent_where(login: &str, filed: &[String], deliveries: &[ferrite_store::Delive
     }
     out.dedup();
     if out.is_empty() { "kept here".to_string() } else { out.join("; ") }
+}
+
+/// A station heard on one of the node's ports, for the `JHEARD` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeardInfo {
+    pub call: String,
+    pub port: String,
+    /// When it was last heard, Unix seconds.
+    pub last: i64,
+    /// Frames heard from it.
+    pub frames: u64,
 }
 
 /// How the user is identified.
@@ -769,6 +784,7 @@ impl<'a> Session<'a> {
             "C" | "CONNECT" => self.connect(t, rest).await?,
             "NR" | "NROUTE" => self.neighbors(t).await?,
             "P" | "PORTS" => self.ports(t).await?,
+            "J" | "JHEARD" => self.jheard(t).await?,
             "SENT" => self.sent(t, rest).await?,
             "NAME" => self.register(t, Some(rest).filter(|r| !r.is_empty()), None, None).await?,
             "NH" => self.register(t, None, Some(rest), None).await?,
@@ -850,7 +866,7 @@ impl<'a> Session<'a> {
              NAME name  NH bbs  NE email   register your name, home BBS, email\n\
              X               expert mode on/off\n\
              N [node] NR C n nodes (routes to one), neighbors; C n or C port call connects\n\
-             I  M  ML [n]  P  info, who's on now, who has been on; AX.25 ports\n\
+             I  M  ML [n]  P  J  info, who's on, who has been on; AX.25 ports, heard\n\
              AN              areas with unread mail\n\
              XM [n|AUTO]     lines per page (0 for no paging); also PAGE\n\
              B               bye\n\
@@ -1639,6 +1655,28 @@ impl<'a> Session<'a> {
             );
         }
         out.push_str("SENT n reads one.\n");
+        t.write_text(&out).await
+    }
+
+    /// `JHEARD`: the stations heard on the node's ports, latest first.
+    async fn jheard<T: Terminal>(&self, t: &mut T) -> io::Result<()> {
+        let mut heard = lock(&self.cx.heard).clone();
+        if heard.is_empty() {
+            return t.write_text("Nothing heard.\n").await;
+        }
+        heard.sort_by_key(|h| std::cmp::Reverse(h.last));
+        let now = jiff::Timestamp::now().as_second();
+        let mut out = String::from("Call        Port          Last heard     Frames\n");
+        for h in &heard {
+            let ago = (now - h.last).max(0);
+            let when = match ago {
+                s if s < 60 => "just now".to_string(),
+                s if s < 3600 => format!("{} min ago", s / 60),
+                s if s < 2 * 86_400 => format!("{} h ago", s / 3600),
+                s => format!("{} days ago", s / 86_400),
+            };
+            let _ = writeln!(out, "{:<11} {:<13} {when:<14} {:>6}", h.call, h.port, h.frames);
+        }
         t.write_text(&out).await
     }
 
