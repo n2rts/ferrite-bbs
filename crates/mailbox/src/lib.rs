@@ -19,7 +19,7 @@ pub mod wp;
 
 pub use deliver::{Filed, Post, PostError, PostRules, Posted, post, post_all};
 pub use onward::{Onward, OnwardLink};
-pub use session::{Context, Ended, Identity, NodeInfo, SID, SID_B1, run};
+pub use session::{Context, Ended, Identity, NodeInfo, PortInfo, SID, SID_B1, run};
 pub use terminal::Terminal;
 
 /// The span every log line of one connection is in (for the web, one

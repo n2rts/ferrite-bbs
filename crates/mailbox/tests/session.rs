@@ -1204,3 +1204,25 @@ async fn connect_on_a_port() {
     assert!(out.contains("Q5JKL: no answer on that port"), "{out}");
     assert!(out.contains("or C port call"), "three words: the usage: {out}");
 }
+
+/// `PORTS`: the node's AX.25 ports, the names `C port call` takes, each
+/// with its neighbor, link, and when it was last heard; none without a node.
+#[tokio::test]
+async fn ports_lists_the_node_s_ports() {
+    let (cx, _) = context(vec![]);
+    let (_, out) = session(&cx, &["q3def", "secret-3", "P", "B"]).await;
+    assert!(out.contains("No AX.25 ports here."), "{out}");
+    *cx.ports.lock().unwrap() = vec![ferrite_mailbox::PortInfo {
+        name: "TO-Q2".into(),
+        neighbor: "Q2XYZ-7".into(),
+        link: "connected".into(),
+        heard: Some(jiff::Timestamp::now().as_second() - 120),
+    }];
+    let (_, out) = session(&cx, &["q3def", "secret-3", "PORTS", "B"]).await;
+    let row = out.lines().find(|l| l.starts_with("TO-Q2")).unwrap_or_else(|| panic!("{out}"));
+    assert!(
+        row.contains("Q2XYZ-7") && row.contains("connected") && row.contains("2 min ago"),
+        "{row}"
+    );
+    assert!(out.contains("C port call connects"), "{out}");
+}

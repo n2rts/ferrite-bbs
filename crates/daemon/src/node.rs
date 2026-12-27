@@ -870,7 +870,18 @@ impl Driver {
                     last_nodes: self.heard.get(n).and_then(|h| h.nodes),
                 }
             })
+            .collect::<Vec<_>>();
+        // The same, for the BBS's PORTS.
+        let ports = links
+            .iter()
+            .map(|l| ferrite_mailbox::PortInfo {
+                name: l.port.clone(),
+                neighbor: l.neighbor.clone(),
+                link: l.state.clone(),
+                heard: l.last_heard.map(|t| t.as_second()),
+            })
             .collect();
+        *self.mailbox.ports.lock().unwrap_or_else(|e| e.into_inner()) = ports;
         self.registry.set_links(links);
     }
 
@@ -1960,6 +1971,27 @@ mod tests {
         assert!(matches!(f.control, Control::U { kind: Unnumbered::Ui, .. }));
         assert_eq!(f.pid, Some(PID_NONE));
         assert_eq!(f.info, b"Mail for: q3def q4ghi");
+    }
+
+    /// The driver gives the BBS its ports for PORTS, as it gives `status`
+    /// its links: each port's name, neighbor, and link.
+    #[tokio::test]
+    async fn the_bbs_sees_the_ports() {
+        let far = Address::parse("Q2XYZ-7").unwrap();
+        let (mut d, _cmds, _peer) = direct(&far).await;
+        d.port_names.push("TO-Q2".into());
+        d.neighbors.push((far.clone(), "QXYZ".into()));
+        d.publish_links();
+        let ports = d.mailbox.ports.lock().unwrap().clone();
+        assert_eq!(
+            ports,
+            [ferrite_mailbox::PortInfo {
+                name: "TO-Q2".into(),
+                neighbor: "Q2XYZ-7".into(),
+                link: "disconnected".into(),
+                heard: None,
+            }]
+        );
     }
 
     /// A list too long for one frame goes in several, each its own `Mail

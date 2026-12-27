@@ -42,6 +42,9 @@ pub struct Context {
     /// The NET/ROM node table, as last published by the node (empty without
     /// one). Shown by the `NODES` command.
     pub nodes: Mutex<Vec<NodeInfo>>,
+    /// The node's AX.25 ports, as last published by it (empty without
+    /// one). Shown by the `PORTS` command.
+    pub ports: Mutex<Vec<PortInfo>>,
     /// Circuits out through the node, for `C`: set by whatever runs the
     /// node, once it has started (none without one).
     pub onward: Mutex<Option<Arc<dyn crate::Onward>>>,
@@ -70,6 +73,7 @@ impl Context {
             config: Live::new(config),
             online: Mutex::new(BTreeMap::new()),
             nodes: Mutex::new(Vec::new()),
+            ports: Mutex::new(Vec::new()),
             onward: Mutex::new(None),
             idle_timeout: Duration::from_secs(30 * 60),
             chat: None,
@@ -121,6 +125,18 @@ pub struct NodeInfo {
     pub call: String,
     /// (neighbor, quality, obsolescence), best first.
     pub routes: Vec<(String, u8, u8)>,
+}
+
+/// One of the node's AX.25 ports, for the `PORTS` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortInfo {
+    /// Its name in the config, the one `C port call` takes.
+    pub name: String,
+    pub neighbor: String,
+    /// The link to the neighbor: `connected`, `disconnected`, ...
+    pub link: String,
+    /// When the neighbor was last heard, Unix seconds.
+    pub heard: Option<i64>,
 }
 
 /// How the user is identified.
@@ -709,6 +725,7 @@ impl<'a> Session<'a> {
             "N" | "NODES" => self.nodes(t, rest).await?,
             "C" | "CONNECT" => self.connect(t, rest).await?,
             "NR" | "NROUTE" => self.neighbors(t).await?,
+            "P" | "PORTS" => self.ports(t).await?,
             "NAME" => self.register(t, Some(rest).filter(|r| !r.is_empty()), None, None).await?,
             "NH" => self.register(t, None, Some(rest), None).await?,
             "NE" => self.register(t, None, None, Some(rest)).await?,
@@ -789,7 +806,7 @@ impl<'a> Session<'a> {
              NAME name  NH bbs  NE email   register your name, home BBS, email\n\
              X               expert mode on/off\n\
              N [node] NR C n nodes (routes to one), neighbors; C n or C port call connects\n\
-             I  M  ML [n]    info, who's on now, who has been on\n\
+             I  M  ML [n]  P  info, who's on now, who has been on; AX.25 ports\n\
              AN              areas with unread mail\n\
              XM [n|AUTO]     lines per page (0 for no paging); also PAGE\n\
              B               bye\n\
@@ -1514,6 +1531,28 @@ impl<'a> Session<'a> {
 
     /// `NR`: the NET/ROM neighbors, with how many destinations each is
     /// the way to and its best quality.
+    /// `PORTS`: the node's AX.25 ports, the names `C port call` takes.
+    async fn ports<T: Terminal>(&self, t: &mut T) -> io::Result<()> {
+        let ports = lock(&self.cx.ports).clone();
+        if ports.is_empty() {
+            return t.write_text("No AX.25 ports here.\n").await;
+        }
+        let now = jiff::Timestamp::now().as_second();
+        let mut out = String::from("Port          Neighbor    Link          Heard\n");
+        for p in &ports {
+            let heard = match p.heard.map(|h| (now - h).max(0)) {
+                None => "never".to_string(),
+                Some(s) if s < 60 => "just now".to_string(),
+                Some(s) if s < 3600 => format!("{} min ago", s / 60),
+                Some(s) if s < 2 * 86_400 => format!("{} h ago", s / 3600),
+                Some(s) => format!("{} days ago", s / 86_400),
+            };
+            let _ = writeln!(out, "{:<13} {:<11} {:<13} {heard}", p.name, p.neighbor, p.link);
+        }
+        out.push_str("C port call connects straight to a station on one.\n");
+        t.write_text(&out).await
+    }
+
     async fn neighbors<T: Terminal>(&self, t: &mut T) -> io::Result<()> {
         let table = lock(&self.cx.nodes).clone();
         let mut by: std::collections::BTreeMap<String, (usize, u8)> = Default::default();
