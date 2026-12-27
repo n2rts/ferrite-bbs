@@ -164,6 +164,38 @@ fn unix_now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
+/// How the client treats a quiet connection. A server sends a `#` comment
+/// whenever the connection has been quiet (javAPRSSrvr's `KeepAliveInterval`,
+/// 20 seconds by default), so a connection with nothing at all for
+/// `silence` is dead: one that died along the way, with no reset, would
+/// otherwise be found only at the next beacon. After `keepalive` with
+/// nothing sent, the client sends a comment of its own, which servers
+/// ignore, so whatever is in between keeps the connection.
+///
+/// Between connections the client waits `first_backoff`, doubled after
+/// each failure up to `max_backoff`. A connection that lasted `stable`
+/// starts it over: it worked, so whatever ended it is no reason to wait
+/// longer each time.
+#[derive(Debug, Clone, Copy)]
+struct Timing {
+    silence: Duration,
+    keepalive: Duration,
+    first_backoff: Duration,
+    max_backoff: Duration,
+    stable: Duration,
+}
+
+/// The client's own keepalive: a comment line, which servers ignore.
+const KEEPALIVE: &[u8] = b"# ferrite-bbs keepalive\r\n";
+
+const TIMING: Timing = Timing {
+    silence: Duration::from_secs(120),
+    keepalive: Duration::from_secs(240),
+    first_backoff: Duration::from_secs(5),
+    max_backoff: Duration::from_secs(5 * 60),
+    stable: Duration::from_secs(60),
+};
+
 /// Runs the client until `stop`, keeping `status` current. `passcode` -1
 /// logs in receive-only.
 pub async fn run(
@@ -171,16 +203,43 @@ pub async fn run(
     call: String,
     passcode: i32,
     status: Status,
+    stop: watch::Receiver<bool>,
+) {
+    run_timed(cfg, call, passcode, status, stop, TIMING).await;
+}
+
+async fn run_timed(
+    cfg: Config,
+    call: String,
+    passcode: i32,
+    status: Status,
     mut stop: watch::Receiver<bool>,
+    timing: Timing,
 ) {
     let Some(server) = cfg.server.clone() else { return };
-    let mut backoff = Duration::from_secs(5);
+    let mut backoff = timing.first_backoff;
     let mut log = PacketLog::new(cfg.log.clone(), cfg.log_max_bytes);
     loop {
-        let session =
-            connect_and_serve(&cfg, &server, &call, passcode, &status, stop.clone(), &mut log);
-        tokio::select! {
-            result = session => match result {
+        let started = tokio::time::Instant::now();
+        let session = connect_and_serve(
+            &cfg,
+            &server,
+            &call,
+            passcode,
+            &status,
+            stop.clone(),
+            &mut log,
+            timing,
+        );
+        let result = tokio::select! {
+            result = session => result,
+            () = stopped(&mut stop) => return,
+        };
+        if started.elapsed() >= timing.stable {
+            backoff = timing.first_backoff;
+        }
+        {
+            match result {
                 Ok(()) => {
                     status.disconnected("connection closed".into());
                     tracing::info!(
@@ -195,17 +254,17 @@ pub async fn run(
                         "aprs-is: connection failed",
                     )
                 }
-            },
-            () = stopped(&mut stop) => return,
+            }
         }
         tokio::select! {
             () = tokio::time::sleep(backoff) => {}
             () = stopped(&mut stop) => return,
         }
-        backoff = (backoff * 2).min(Duration::from_secs(5 * 60));
+        backoff = (backoff * 2).min(timing.max_backoff);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_and_serve(
     cfg: &Config,
     server: &str,
@@ -214,6 +273,7 @@ async fn connect_and_serve(
     status: &Status,
     mut stop: watch::Receiver<bool>,
     log: &mut PacketLog,
+    timing: Timing,
 ) -> std::io::Result<()> {
     let stream =
         tokio::time::timeout(Duration::from_secs(30), ferrite_net::connect(server, cfg.source))
@@ -227,6 +287,7 @@ async fn connect_and_serve(
     w.write_all(format!("{}\r\n", login_line(call, passcode, cfg.filter.as_deref())).as_bytes())
         .await?;
     tracing::info!(event = "aprs_is.login_sent", target = %server, %call, "aprs-is: login sent");
+    let (mut heard, mut said) = (tokio::time::Instant::now(), tokio::time::Instant::now());
 
     // Beacons go only once the server says this login is verified, on this
     // connection: an unverified login is receive-only (F68).
@@ -243,6 +304,7 @@ async fn connect_and_serve(
                 }
                 let text = String::from_utf8_lossy(&line).trim_end().to_string();
                 line.clear();
+                heard = tokio::time::Instant::now();
                 status.update(|s| s.last_heard = Some(unix_now()));
                 if let Some(c) = text.strip_prefix('#') {
                     match logresp(c, call) {
@@ -288,6 +350,17 @@ async fn connect_and_serve(
                 }
                 tracing::debug!(event = "aprs_is.beacon_sent", %call, "aprs-is: beacon sent");
                 next_beacon = tokio::time::Instant::now() + interval;
+                said = tokio::time::Instant::now();
+            }
+            () = tokio::time::sleep_until(heard + timing.silence) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("nothing from the server for {} s", timing.silence.as_secs()),
+                ));
+            }
+            () = tokio::time::sleep_until(said + timing.keepalive) => {
+                w.write_all(KEEPALIVE).await?;
+                said = tokio::time::Instant::now();
             }
             () = stopped(&mut stop) => return Ok(()),
         }
@@ -564,5 +637,98 @@ mod tests {
         client.await.unwrap();
         let logged = std::fs::read_to_string(&log).unwrap();
         assert!(logged.contains("Q3DEF>APRS,TCPIP*:>hello"), "{logged}");
+    }
+
+    fn quick() -> Timing {
+        Timing {
+            silence: Duration::from_millis(600),
+            keepalive: Duration::from_millis(150),
+            first_backoff: Duration::from_millis(200),
+            max_backoff: Duration::from_secs(5),
+            stable: Duration::from_millis(400),
+        }
+    }
+
+    fn receive_only(addr: std::net::SocketAddr) -> Config {
+        Config { server: Some(addr.to_string()), ..Default::default() }
+    }
+
+    /// Quiet on our side, the client says something every `keepalive`; a
+    /// server that says nothing for `silence` is taken for gone.
+    #[tokio::test]
+    async fn keepalives_out_and_silence_ends_it() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let status = Status::default();
+        let client = tokio::spawn(run_timed(
+            receive_only(addr),
+            "Q1ABC-4".into(),
+            -1,
+            status.clone(),
+            stop_rx,
+            quick(),
+        ));
+        let (s, _) = listener.accept().await.unwrap();
+        let (r, _w) = s.into_split();
+        let mut r = BufReader::new(r);
+        let mut l = String::new();
+        r.read_line(&mut l).await.unwrap();
+        assert!(l.starts_with("user Q1ABC-4"), "{l}");
+        l.clear();
+        r.read_line(&mut l).await.unwrap();
+        assert_eq!(l, "# ferrite-bbs keepalive\r\n");
+        // Nothing from us, the server: the client gives up on this one.
+        let mut gone = None;
+        for _ in 0..100 {
+            gone = status.get().error;
+            if gone.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(gone.as_deref(), Some("nothing from the server for 0 s"));
+        // And it comes back.
+        tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+        stop_tx.send(true).unwrap();
+        client.await.unwrap();
+    }
+
+    /// The wait between connections doubles while they fail, and starts
+    /// over after one that lasted.
+    #[tokio::test]
+    async fn a_connection_that_lasted_resets_the_wait() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let client = tokio::spawn(run_timed(
+            receive_only(addr),
+            "Q1ABC-4".into(),
+            -1,
+            Status::default(),
+            stop_rx,
+            quick(),
+        ));
+        let mut accepted = Vec::new();
+        // Two dropped at once, one kept past `stable` (the server talking),
+        // then the next.
+        for keep in [false, false, true, false] {
+            let (s, _) = listener.accept().await.unwrap();
+            accepted.push(tokio::time::Instant::now());
+            if keep {
+                let (_r, mut w) = s.into_split();
+                for _ in 0..5 {
+                    w.write_all(b"# server\r\n").await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+        stop_tx.send(true).unwrap();
+        client.await.unwrap();
+        let waits: Vec<u128> = accepted.windows(2).map(|w| (w[1] - w[0]).as_millis()).collect();
+        // 200 ms, then 400 ms; after the 500 ms one, 200 ms again, not 800.
+        assert!(waits[0] >= 200 && waits[1] >= 400, "doubled: {waits:?}");
+        assert!(waits[2] >= 500, "{waits:?}");
+        assert!(waits[2] - 500 < 600, "the wait started over: {waits:?}");
     }
 }
