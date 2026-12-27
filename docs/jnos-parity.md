@@ -84,8 +84,17 @@ every mailbox command).
 | `D`, `DU`, `U`, `W`, `Z` (files) | Missing | Download, upload, list, delete files |
 | `E`, `ESCAPE` | Missing | A gateway session ends when the far end closes (or after 30 idle minutes) |
 | `X` | Implemented | Expert prompt |
-| `XA`, `XN`, `XP`, `XR`, `XG` | Missing | |
+| `XA` (the area in the prompt) | Partial | Ferrite's prompt always names the area, expert or not; there's no toggle |
+| `XN` (the node's alias and call in the prompt) | Missing | |
+| `XP` (line mode) | Partial | Ferrite's telnet negotiates line or character mode itself (character mode, with line editing, for people); the user can't switch it |
+| `XR` (a `Reply-to:` header on mail sent) | Missing | |
 | `XM n` | Implemented | Also `PAGE n` |
+
+`X` toggles expert mode, and the `X` commands after it are settings of
+their own. What each does was seen on stock JNOS 2.0r-rc (2026-12-27):
+`XA` and `XN` add the area and the node to the prompt, `XP` answers
+`LINEMODE is now disabled`, and `XR` `'Reply-to: ' header is not added when
+sending mail.` `XG` is refused there (`XG invalid.`), so it isn't listed.
 
 ## 3. AX.25, NET/ROM, the node
 
