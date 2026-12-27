@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 
-use axum::extract::{Form, State};
+use axum::extract::{Form, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
@@ -22,9 +22,9 @@ pub(crate) async fn users(State(web): State<Web>, headers: HeaderMap) -> Respons
         Err(r) => return r,
     };
     let mut body = format!(
-        "<p>{} accounts. Roles: {}. New accounts and passwords: <code>ferrite-bbs user add</code> and \
-         <code>user passwd</code>.</p><table><tr><th>Login</th><th>Name</th><th>Home BBS</th>\
-         <th>Last login</th><th>Roles</th></tr>",
+        "<p>{} accounts. Roles: {}. A login opens its account: name, home BBS, email, and the \
+         rest. New accounts: <code>ferrite-bbs user add</code>.</p><table><tr><th>Login</th>\
+         <th>Name</th><th>Home BBS</th><th>Last login</th><th>Roles</th></tr>",
         users.len(),
         ROLES.join(", ")
     );
@@ -36,7 +36,7 @@ pub(crate) async fn users(State(web): State<Web>, headers: HeaderMap) -> Respons
             .unwrap_or_default();
         let _ = write!(
             body,
-            "<tr><td><a href=\"/area/{}\">{}</a></td><td>{}</td><td>{}</td><td>{}</td><td>\
+            "<tr><td><a href=\"/sysop/users/{}\">{}</a></td><td>{}</td><td>{}</td><td>{}</td><td>\
              <form method=\"post\" action=\"/sysop/users\"><input type=\"hidden\" name=\"login\" value=\"{}\">\
              <input name=\"roles\" value=\"{}\" size=\"24\"> <button>Save</button></form></td></tr>",
             seg(&u.login.to_ascii_lowercase()),
@@ -103,6 +103,201 @@ pub(crate) async fn set_roles(
                 "web: roles changed",
             );
             Redirect::to("/sysop/users").into_response()
+        }
+        Ok(None) => (StatusCode::NOT_FOUND, "no such user").into_response(),
+        Err(r) => r,
+    }
+}
+
+/// What a save said, by code: fixed texts, so nothing from the request is
+/// shown back.
+fn account_notice(code: &str) -> &'static str {
+    match code {
+        "saved" => "Saved.",
+        "home-bad" => ferrite_mailbox::wp::HOME_HELP,
+        "lines-bad" => "Lines per page is a number (0 for no paging), or blank for automatic.",
+        "roles-bad" => "Those roles aren't understood; nothing was saved.",
+        "self-sysop" => "That would take away your own sysop role; nothing was saved.",
+        "short" => "A password needs at least 6 characters; nothing was saved.",
+        _ => "",
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AccountNotice {
+    #[serde(default)]
+    done: String,
+}
+
+/// One account, for the sysop to change: name, home BBS, email, expert
+/// mode, lines per page, roles, and a new password.
+pub(crate) async fn account(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Path(login): Path<String>,
+    Query(q): Query<AccountNotice>,
+) -> Response {
+    let Some(me) = web.session(&headers).await.filter(|m| m.sysop) else {
+        return Redirect::to("/").into_response();
+    };
+    let l = login.to_uppercase();
+    let user = match web.read_store(move |s| s.user_by_login(&l)).await {
+        Ok(Some(u)) => u,
+        Ok(None) => return (StatusCode::NOT_FOUND, "no such user").into_response(),
+        Err(r) => return r,
+    };
+    let mut body = String::new();
+    let n = account_notice(&q.done);
+    if !n.is_empty() {
+        let _ = write!(body, "<p class=\"notice\">{}</p>", esc(n));
+    }
+    let lines = user.page_lines.map(|n| n.to_string()).unwrap_or_default();
+    let _ = write!(
+        body,
+        "<form method=\"post\" action=\"/sysop/users/{}\">\
+         <p><label>Name <input name=\"name\" value=\"{}\" size=\"30\"></label></p>\
+         <p><label>Home BBS <input name=\"home_bbs\" value=\"{}\" size=\"40\" placeholder=\"Q2XYZ.#NJ.USA.NOAM\"></label></p>\
+         <p><label>Email <input name=\"email\" value=\"{}\" size=\"40\"></label></p>\
+         <p><label><input type=\"checkbox\" name=\"expert\" value=\"1\"{}> Expert mode at the BBS prompt</label></p>\
+         <p><label>Lines per page <input name=\"page_lines\" value=\"{}\" size=\"4\" placeholder=\"auto\"></label> \
+         (blank: automatic; 0: no paging)</p>\
+         <p><label>Roles <input name=\"roles\" value=\"{}\" size=\"30\"></label> ({})</p>\
+         <p><label>New password <input type=\"password\" name=\"password\" autocomplete=\"new-password\"></label> \
+         (blank: unchanged)</p>\
+         <p><button>Save</button></p></form>\
+         <p class=\"actions\"><a href=\"/area/{}\">Mailbox</a> <a href=\"/sysop/users\">Back to users</a></p>",
+        seg(&user.login),
+        esc(user.name.as_deref().unwrap_or("")),
+        esc(user.home_bbs.as_deref().unwrap_or("")),
+        esc(user.email.as_deref().unwrap_or("")),
+        if user.expert { " checked" } else { "" },
+        esc(&lines),
+        esc(&user.roles),
+        ROLES.join(", "),
+        seg(&user.login.to_ascii_lowercase()),
+    );
+    page(&web, &user.login, Some(&me), &body).into_response()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AccountForm {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    home_bbs: String,
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    expert: Option<String>,
+    #[serde(default)]
+    page_lines: String,
+    #[serde(default)]
+    roles: String,
+    #[serde(default)]
+    password: String,
+}
+
+/// Saves an account's fields, all or none: a blank field clears it (the
+/// password excepted: blank leaves it), a home BBS must be one the network
+/// can read, and roles are checked as everywhere else.
+pub(crate) async fn save_account(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Path(login): Path<String>,
+    Form(f): Form<AccountForm>,
+) -> Response {
+    let Some(me) = web.session(&headers).await.filter(|m| m.sysop) else {
+        return Redirect::to("/").into_response();
+    };
+    let login = login.to_uppercase();
+    let back = |code: &str| {
+        Redirect::to(&format!("/sysop/users/{}?done={code}", seg(&login))).into_response()
+    };
+    let home = match f.home_bbs.trim() {
+        "" => String::new(),
+        h => match ferrite_mailbox::wp::home_address(h) {
+            Some(h) => h,
+            None => return back("home-bad"),
+        },
+    };
+    let lines = match f.page_lines.trim() {
+        "" => None,
+        n => match n.parse::<u16>() {
+            Ok(n) => Some(i64::from(n)),
+            Err(_) => return back("lines-bad"),
+        },
+    };
+    let Ok(roles) = ferrite_mailbox::auth::parse_roles(&f.roles) else {
+        return back("roles-bad");
+    };
+    if login.eq_ignore_ascii_case(&me.login) && !roles.split(',').any(|r| r == "sysop") {
+        return back("self-sysop");
+    }
+    let password = f.password;
+    let hash = if password.is_empty() {
+        None
+    } else if password.chars().count() < 6 {
+        return back("short");
+    } else {
+        match tokio::task::spawn_blocking(move || ferrite_store::auth::hash_password(&password))
+            .await
+        {
+            Ok(Ok(h)) => Some(h),
+            _ => return (StatusCode::INTERNAL_SERVER_ERROR, "couldn't hash").into_response(),
+        }
+    };
+    let (name, email, expert) =
+        (f.name.trim().to_string(), f.email.trim().to_string(), f.expert.is_some());
+    let (l, r) = (login.clone(), roles.clone());
+    let saved = web
+        .store(move |s| {
+            let Some(u) = s.user_by_login(&l)? else { return Ok(None) };
+            // What changes, in words, for the log.
+            let mut changed = Vec::new();
+            let differs = |was: &Option<String>, now: &str| was.as_deref().unwrap_or("") != now;
+            if differs(&u.name, &name) {
+                changed.push("name");
+            }
+            if differs(&u.home_bbs, &home) {
+                changed.push("home BBS");
+            }
+            if differs(&u.email, &email) {
+                changed.push("email");
+            }
+            if u.expert != expert {
+                changed.push("expert mode");
+            }
+            if u.page_lines != lines {
+                changed.push("lines per page");
+            }
+            if u.roles != r {
+                changed.push("roles");
+            }
+            if hash.is_some() {
+                changed.push("password");
+            }
+            s.transaction(|tx| {
+                tx.update_profile(u.id, Some(&name), Some(&home), Some(&email), Some(expert))?;
+                tx.set_page_lines(u.id, lines)?;
+                tx.set_roles(u.id, &r)?;
+                if let Some(h) = &hash {
+                    tx.set_password_hash(u.id, h)?;
+                }
+                Ok(())
+            })?;
+            Ok(Some((u.id, changed.join(", "))))
+        })
+        .await;
+    match saved {
+        Ok(Some((id, change))) => {
+            web.refresh_sessions(id, &roles);
+            if !change.is_empty() {
+                tracing::info!(
+                    event = "web.account_changed", user = %me.login, account = %login, %change,
+                    "web: account changed",
+                );
+            }
+            back("saved")
         }
         Ok(None) => (StatusCode::NOT_FOUND, "no such user").into_response(),
         Err(r) => r,

@@ -124,6 +124,7 @@ impl Web {
             .route("/settings/totp/confirm", post(account::totp_confirm))
             .route("/settings/totp/remove", post(account::totp_remove))
             .route("/sysop/users", get(sysop::users).post(sysop::set_roles))
+            .route("/sysop/users/{login}", get(sysop::account).post(sysop::save_account))
             .route("/sysop/queue", get(sysop::queue))
             .route("/sysop/queue/{id}", get(sysop::queued))
             .route("/feed/{name}", get(feed))

@@ -213,6 +213,7 @@ telnet.session_ended
 tls.certificate_loaded
 tls.certificate_reloaded
 tls.reload_failed
+web.account_changed
 web.held_message_killed
 web.held_message_released
 web.killed

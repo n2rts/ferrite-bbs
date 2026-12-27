@@ -581,3 +581,57 @@ async fn registration_on_the_web() {
     let u = user().await;
     assert_eq!((u.name, u.home_bbs), (None, None));
 }
+
+/// A sysop edits an account on the web: every field, saved together; a
+/// bad home BBS or taking away one's own sysop role saves nothing; the new
+/// password works; a blank field clears.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sysop_edits_an_account() {
+    let (addr, store) = server().await;
+    let op = Http::login(addr, "q1abc").await;
+    let user_session = Http::login(addr, "q3def").await;
+    let (_, r) = op.get("/sysop/users").await;
+    assert!(r.contains("href=\"/sysop/users/q3def\""), "{r}");
+    let (_, r) = op.get("/sysop/users/Q3DEF").await;
+    assert!(r.contains("name=\"home_bbs\"") && r.contains("name=\"password\""), "{r}");
+
+    let form = "name=Pat+Smith&home_bbs=q2xyz.%23nj.usa.noam&email=pat%40example.org&expert=1\
+                &page_lines=30&roles=user%2Cno-send&password=new-pass-1";
+    let (status, r) = op.post("/sysop/users/Q3DEF", form).await;
+    assert_eq!(status, 303, "{r}");
+    assert!(r.contains("done=saved"), "{r}");
+    let user = || {
+        let s = store.clone();
+        async move { s.call(|s| s.user_by_login("Q3DEF")).await.unwrap().unwrap().unwrap() }
+    };
+    let u = user().await;
+    assert_eq!(u.name.as_deref(), Some("Pat Smith"));
+    assert_eq!(u.home_bbs.as_deref(), Some("Q2XYZ.#NJ.USA.NOAM"));
+    assert_eq!(u.email.as_deref(), Some("pat@example.org"));
+    assert!(u.expert);
+    assert_eq!(u.page_lines, Some(30));
+    assert_eq!(u.roles, "user,no-send");
+    // The new password logs in.
+    let (status, _) = request(addr, "POST", "/login", "", "login=q3def&password=new-pass-1").await;
+    assert_eq!(status, 303);
+
+    // Nothing saved when part of it is wrong.
+    let (_, r) = op.post("/sysop/users/Q3DEF", "name=Other&home_bbs=my+home&roles=user").await;
+    assert!(r.contains("done=home-bad"), "{r}");
+    assert_eq!(user().await.name.as_deref(), Some("Pat Smith"));
+    let (_, r) = op.post("/sysop/users/Q1ABC", "name=Op&roles=user").await;
+    assert!(r.contains("done=self-sysop"), "{r}");
+    let (_, r) = op.post("/sysop/users/Q3DEF", "name=Pat&roles=user&page_lines=lots").await;
+    assert!(r.contains("done=lines-bad"), "{r}");
+
+    // Blank clears; the password stays as it was.
+    assert_eq!(op.post("/sysop/users/Q3DEF", "roles=user").await.0, 303);
+    let u = user().await;
+    assert_eq!((u.name, u.home_bbs, u.email, u.page_lines), (None, None, None, None));
+    assert!(!u.expert);
+    let (status, _) = request(addr, "POST", "/login", "", "login=q3def&password=new-pass-1").await;
+    assert_eq!(status, 303, "the password is unchanged");
+    // Not for anyone but a sysop.
+    let (status, r) = user_session.get("/sysop/users/Q3DEF").await;
+    assert!(status == 303 && !r.contains("name=\"password\""), "{r}");
+}
