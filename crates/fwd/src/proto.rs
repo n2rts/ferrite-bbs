@@ -32,7 +32,8 @@ use ferrite_store::{Hold, QueuedMessage, StoreHandle};
 use crate::rline;
 use crate::sid::{self, Sid};
 
-const READ_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// The longest a partner may go quiet while a line or a block is due.
+pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// What forwarding needs from the station.
 #[derive(Debug, Clone)]
@@ -46,6 +47,9 @@ pub struct Forwarder {
     /// Hold bulletins older than this on arrival (JNOS `holdold`). `None`
     /// disables the check, e.g. for a first bulk sync.
     pub hold_older_than: Live<Option<Duration>>,
+    /// How long one session may take in all, either way (`[forward]
+    /// max_session_minutes`).
+    pub session_limit: Live<Duration>,
     /// Partners in a session now, either way (see [`crate::Sessions`]).
     pub sessions: crate::Sessions,
 }

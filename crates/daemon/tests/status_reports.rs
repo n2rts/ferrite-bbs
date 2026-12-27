@@ -138,6 +138,7 @@ fn reload_telnet(
         Live::new(routes),
         Live::new(c.mailbox),
         Live::new(None),
+        Live::new(std::time::Duration::from_secs(3600)),
         Live::new(settings),
         Live::new(c.expire),
         vec![(live.clone(), of)],

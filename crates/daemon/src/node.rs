@@ -1392,6 +1392,7 @@ mod tests {
             station,
             hierarchy: "Q1ABC".into(),
             hold_older_than: ferrite_core::Live::new(None),
+            session_limit: ferrite_core::Live::new(std::time::Duration::from_secs(3600)),
             sessions: Default::default(),
         });
         let config: ferrite_config::Config =

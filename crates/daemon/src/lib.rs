@@ -197,6 +197,7 @@ pub async fn run_until(
             .clone()
             .unwrap_or_else(|| config.station.callsign.base().to_string()),
         hold_older_than: Live::new(reload::hold_older_than(config)),
+        session_limit: Live::new(reload::session_limit(config)),
         sessions: Default::default(),
     });
     registry.set_forward_sessions(forwarder.sessions.clone());
@@ -646,6 +647,7 @@ pub async fn run_until(
         mailbox.routes.clone(),
         mailbox.config.clone(),
         forwarder.hold_older_than.clone(),
+        forwarder.session_limit.clone(),
         forward_settings,
         expire,
         permits,
@@ -820,6 +822,7 @@ callsign = 'Q1ABC'",
                 Live::new(Default::default()),
                 Live::new(config.mailbox.clone()),
                 Live::new(None),
+                Live::new(reload::session_limit(&config)),
                 Live::new(reload::ForwardSettings::initial(
                     &config,
                     &Default::default(),

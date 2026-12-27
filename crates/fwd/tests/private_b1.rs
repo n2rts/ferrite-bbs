@@ -188,6 +188,7 @@ async fn replay_station(local: String, sessions: Vec<Session>) -> usize {
         station: Station { callsign: local.parse().unwrap(), hosts: vec![] },
         hierarchy: local.clone(),
         hold_older_than: ferrite_core::Live::new(None),
+        session_limit: ferrite_core::Live::new(std::time::Duration::from_secs(3600)),
         sessions: Default::default(),
     };
 

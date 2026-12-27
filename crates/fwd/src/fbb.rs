@@ -239,10 +239,20 @@ pub enum BlockError {
     Lzhuf(#[from] lzhuf::LzhufError),
 }
 
+/// `n` bytes from `t`, as long as the partner doesn't go quiet for longer
+/// than a line may take ([`crate::proto::READ_TIMEOUT`]): a partner gone in
+/// the middle of a message, its disconnect lost, mustn't hold the session
+/// (and every call to it) open for good.
+async fn read_bytes<T: Terminal>(t: &mut T, n: usize) -> io::Result<Vec<u8>> {
+    tokio::time::timeout(crate::proto::READ_TIMEOUT, t.read_bytes(n))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "forwarding partner went quiet"))??
+        .ok_or_else(closed)
+}
+
 /// Reads one message block from `t`.
 pub async fn read_message<T: Terminal>(t: &mut T) -> io::Result<Result<Received, BlockError>> {
-    let byte =
-        async |t: &mut T| -> io::Result<u8> { Ok(t.read_bytes(1).await?.ok_or_else(closed)?[0]) };
+    let byte = async |t: &mut T| -> io::Result<u8> { Ok(read_bytes(t, 1).await?[0]) };
     // Line ends left over from the text before.
     let mut b = byte(t).await?;
     while b == b'\r' || b == b'\n' {
@@ -252,7 +262,7 @@ pub async fn read_message<T: Terminal>(t: &mut T) -> io::Result<Result<Received,
         return Ok(Err(BlockError::NoHeader(b)));
     }
     let len = usize::from(byte(t).await?);
-    let header = t.read_bytes(len).await?.ok_or_else(closed)?;
+    let header = read_bytes(t, len).await?;
     let mut fields = header.split(|&b| b == 0);
     let (Some(title), Some(offset)) = (fields.next(), fields.next()) else {
         return Ok(Err(BlockError::BadHeader));
@@ -278,7 +288,7 @@ pub async fn read_message<T: Terminal>(t: &mut T) -> io::Result<Result<Received,
                         (data.len() + n) as u32,
                     ))));
                 }
-                data.extend(t.read_bytes(n).await?.ok_or_else(closed)?);
+                data.extend(read_bytes(t, n).await?);
             }
             EOT => {
                 let check = byte(t).await?;
@@ -712,5 +722,54 @@ mod tests {
         let len = usize::from(block[1]) - 3;
         assert!(len <= MAX_TITLE);
         assert!(std::str::from_utf8(&block[2..2 + len]).is_ok());
+    }
+
+    /// A partner that sends the start of a message, then nothing: no more
+    /// data, and no disconnect (lost, or never sent).
+    struct GoesQuiet(std::collections::VecDeque<u8>);
+
+    impl Terminal for GoesQuiet {
+        async fn read_line(&mut self) -> io::Result<Option<String>> {
+            std::future::pending().await
+        }
+        async fn read_line_bytes(&mut self) -> io::Result<Option<Vec<u8>>> {
+            std::future::pending().await
+        }
+        async fn write_text(&mut self, _text: &str) -> io::Result<()> {
+            Ok(())
+        }
+        async fn write_raw(&mut self, _bytes: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+        fn binary(&self) -> bool {
+            true
+        }
+        async fn read_bytes(&mut self, n: usize) -> io::Result<Option<Vec<u8>>> {
+            if self.0.len() < n {
+                return std::future::pending().await;
+            }
+            Ok(Some(self.0.drain(..n).collect()))
+        }
+        async fn write_bytes(&mut self, _bytes: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+        fn peer(&self) -> String {
+            "quiet".into()
+        }
+    }
+
+    /// Seen in the test network at 30% loss: the partner gave up on the
+    /// circuit mid-message and never said so. The read gives up after the
+    /// time a line may take, so the session ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_partner_gone_quiet_mid_message_ends_the_read() {
+        let mut start = vec![SOH, 4];
+        start.extend_from_slice(b"T\x000\x00");
+        start.extend_from_slice(&[STX, 10, 1, 2, 3]);
+        let mut t = GoesQuiet(start.into());
+        let began = tokio::time::Instant::now();
+        let e = read_message(&mut t).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+        assert_eq!(began.elapsed(), crate::proto::READ_TIMEOUT);
     }
 }

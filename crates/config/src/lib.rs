@@ -738,8 +738,9 @@ pub struct Forward {
     #[serde(default = "default_max_sessions")]
     pub max_sessions: usize,
     /// A session still going after this many minutes is ended (and tried
-    /// again on the next round), besides the five minutes allowed for each
-    /// line. Allow for the largest messages over the slowest link.
+    /// again on the next round), whichever side started it, besides the
+    /// five minutes allowed for each line or block. Allow for the largest
+    /// messages over the slowest link.
     #[serde(default = "default_max_session_minutes")]
     pub max_session_minutes: u64,
     /// Calls to partners by telnet or TCP come from this address (one of this host's),

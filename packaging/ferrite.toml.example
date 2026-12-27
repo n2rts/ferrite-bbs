@@ -166,8 +166,9 @@ guest_login = true
 # else; at most this many calls run at once (others wait for a turn). A
 # partner already in a session with us, either way, isn't called again.
 # max_sessions = 4
-# End a session still going after this long; it's tried again next round.
-# Allow for the largest messages over the slowest link.
+# End a session still going after this long, ours or one a partner started;
+# it's tried again next round. Allow for the largest messages over the
+# slowest link. Besides this, a partner quiet for five minutes ends it.
 # max_session_minutes = 60
 # Calls to partners by telnet or TCP come from this address (a partner's own
 # `source` in routes.toml overrides it). NET/ROM calls don't use it.

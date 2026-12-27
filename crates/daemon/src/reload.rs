@@ -49,7 +49,7 @@ pub fn forward_interval(config: &Config) -> Duration {
     Duration::from_secs(config.forward.interval_minutes.max(1) * 60)
 }
 
-fn session_limit(config: &Config) -> Duration {
+pub fn session_limit(config: &Config) -> Duration {
     Duration::from_secs(config.forward.max_session_minutes.max(1) * 60)
 }
 
@@ -98,6 +98,9 @@ pub struct Reloader {
     pub routes: Live<Routes>,
     pub mailbox: Live<ferrite_config::Mailbox>,
     pub hold_older_than: Live<Option<Duration>>,
+    /// The forwarder's own copy of `max_session_minutes`, for sessions a
+    /// partner starts.
+    pub session_limit: Live<Duration>,
     /// Partners, logins, and interval, together (F112).
     pub forward: Live<ForwardSettings>,
     pub expire: Live<ferrite_config::Expire>,
@@ -131,6 +134,7 @@ impl Reloader {
         routes: Live<Routes>,
         mailbox: Live<ferrite_config::Mailbox>,
         hold_older_than: Live<Option<Duration>>,
+        session_limit: Live<Duration>,
         forward: Live<ForwardSettings>,
         expire: Live<ferrite_config::Expire>,
         permits: Vec<(Live<Vec<Cidr>>, PermitOf)>,
@@ -141,6 +145,7 @@ impl Reloader {
             routes,
             mailbox,
             hold_older_than,
+            session_limit,
             forward,
             expire,
             permits,
@@ -192,6 +197,7 @@ impl Reloader {
         drop(from_file);
         self.mailbox.set(new.mailbox.clone());
         self.hold_older_than.set(hold_older_than(new));
+        self.session_limit.set(session_limit(new));
         // Forwarding's partners, logins, and interval as one snapshot.
         let generation = self.forward.get().generation + 1;
         self.forward.set(ForwardSettings {
@@ -358,6 +364,7 @@ mod tests {
             Live::new(routes),
             Live::new(loaded.config.mailbox.clone()),
             Live::new(None),
+            Live::new(session_limit(&loaded.config)),
             forward.clone(),
             Live::new(loaded.config.expire.clone()),
             Vec::new(),

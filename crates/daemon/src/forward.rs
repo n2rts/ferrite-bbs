@@ -44,7 +44,15 @@ async fn answer_in_session<T: Terminal>(t: &mut T, fwd: &Forwarder, login: &str,
     // In session meanwhile, so the scheduler doesn't call it too. If we're
     // calling it already, it's still answered.
     let _in_session = fwd.sessions.begin(login);
-    let result = fwd.answer(t, login, &sid).await;
+    // As long as a call may take: while it lasts, the partner isn't called.
+    let limit = *fwd.session_limit.get();
+    let result = match tokio::time::timeout(limit, fwd.answer(t, login, &sid)).await {
+        Ok(r) => r,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("the session went past {}", span(limit)),
+        )),
+    };
     log_session_end(login, &result, started);
 }
 
@@ -788,8 +796,50 @@ mod tests {
             station: ferrite_routing::Station { callsign: call.parse().unwrap(), hosts: vec![] },
             hierarchy: format!("{call}.#NYC.NY.USA.NOAM"),
             hold_older_than: super::Live::new(None),
+            session_limit: super::Live::new(std::time::Duration::from_secs(3600)),
             sessions: Default::default(),
         }
+    }
+
+    /// A partner that calls in, gives its SID, and then says nothing more,
+    /// with no disconnect (seen at 30% loss in the test network): the
+    /// session ends at `max_session_minutes`, as a call does, so the partner
+    /// can be called again.
+    #[tokio::test]
+    async fn an_answered_session_has_the_same_limit() {
+        use tokio::io::AsyncWriteExt;
+        let fwd = forwarder("Q1ABC", &[("Q2XYZ", "telnet 192.0.2.1:23")]);
+        fwd.session_limit.set(std::time::Duration::from_millis(500));
+        fwd.store
+            .call(|s| {
+                s.transaction(|tx| {
+                    let id = tx.upsert_user(&ferrite_store::UserRecord {
+                        login: "Q2XYZ".into(),
+                        ..Default::default()
+                    })?;
+                    tx.set_roles(id, "user,bbs")
+                })
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let partner = tokio::spawn(async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(b"[JNOS-2.0r-rc-B1FHIM$]\r").await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut t = super::TelnetTerminal::new(stream, "test");
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            super::answer(&mut t, &fwd, "Q2XYZ", "[JNOS-2.0r-rc-B1FHIM$]"),
+        )
+        .await;
+        assert!(ended.is_ok(), "the answered session ended on its own");
+        assert!(!fwd.sessions.contains("Q2XYZ"), "and the partner can be called again");
+        partner.abort();
     }
 
     /// A partner that logs us in and then never says another word.
