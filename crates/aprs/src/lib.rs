@@ -109,23 +109,92 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|s| *s).await;
 }
 
-/// Runs the client until `stop`. `passcode` -1 logs in receive-only.
-pub async fn run(cfg: Config, call: String, passcode: i32, mut stop: watch::Receiver<bool>) {
+/// What the client is doing, for `status`: shared between the client and
+/// whoever reports on it.
+#[derive(Debug, Clone, Default)]
+pub struct Status(std::sync::Arc<std::sync::Mutex<State>>);
+
+/// The client's state. Times are unix seconds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct State {
+    /// Connected since, while connected.
+    pub connected_since: Option<i64>,
+    /// The server says this login is verified (beacons can go).
+    pub verified: bool,
+    /// Not connected since, and why as of the latest attempt; none while
+    /// connected or before the first attempt.
+    pub down_since: Option<i64>,
+    pub error: Option<String>,
+    /// When the server last sent anything: a packet or a comment.
+    pub last_heard: Option<i64>,
+}
+
+impl Status {
+    pub fn get(&self) -> State {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn update(&self, f: impl FnOnce(&mut State)) {
+        f(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    fn connected(&self) {
+        self.update(|s| {
+            *s = State {
+                connected_since: Some(unix_now()),
+                last_heard: s.last_heard,
+                ..State::default()
+            }
+        });
+    }
+
+    fn disconnected(&self, why: String) {
+        self.update(|s| {
+            s.connected_since = None;
+            s.verified = false;
+            s.down_since = s.down_since.or(Some(unix_now()));
+            s.error = Some(why);
+        });
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Runs the client until `stop`, keeping `status` current. `passcode` -1
+/// logs in receive-only.
+pub async fn run(
+    cfg: Config,
+    call: String,
+    passcode: i32,
+    status: Status,
+    mut stop: watch::Receiver<bool>,
+) {
     let Some(server) = cfg.server.clone() else { return };
     let mut backoff = Duration::from_secs(5);
     let mut log = PacketLog::new(cfg.log.clone(), cfg.log_max_bytes);
     loop {
-        let session = connect_and_serve(&cfg, &server, &call, passcode, stop.clone(), &mut log);
+        let session =
+            connect_and_serve(&cfg, &server, &call, passcode, &status, stop.clone(), &mut log);
         tokio::select! {
             result = session => match result {
-                Ok(()) => tracing::info!(
-                    event = "aprs_is.connection_closed", target = %server,
-                    "aprs-is: connection closed",
-                ),
-                Err(e) => tracing::warn!(
-                    event = "aprs_is.connection_failed", target = %server, error = %e,
-                    "aprs-is: connection failed",
-                ),
+                Ok(()) => {
+                    status.disconnected("connection closed".into());
+                    tracing::info!(
+                        event = "aprs_is.connection_closed", target = %server,
+                        "aprs-is: connection closed",
+                    )
+                }
+                Err(e) => {
+                    status.disconnected(e.to_string());
+                    tracing::warn!(
+                        event = "aprs_is.connection_failed", target = %server, error = %e,
+                        "aprs-is: connection failed",
+                    )
+                }
             },
             () = stopped(&mut stop) => return,
         }
@@ -142,6 +211,7 @@ async fn connect_and_serve(
     server: &str,
     call: &str,
     passcode: i32,
+    status: &Status,
     mut stop: watch::Receiver<bool>,
     log: &mut PacketLog,
 ) -> std::io::Result<()> {
@@ -151,6 +221,7 @@ async fn connect_and_serve(
             .map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out")
             })??;
+    status.connected();
     let (r, mut w) = stream.into_split();
     let mut r = BufReader::new(r);
     w.write_all(format!("{}\r\n", login_line(call, passcode, cfg.filter.as_deref())).as_bytes())
@@ -172,9 +243,11 @@ async fn connect_and_serve(
                 }
                 let text = String::from_utf8_lossy(&line).trim_end().to_string();
                 line.clear();
+                status.update(|s| s.last_heard = Some(unix_now()));
                 if let Some(c) = text.strip_prefix('#') {
                     match logresp(c, call) {
                         Some(true) => {
+                            status.update(|s| s.verified = true);
                             tracing::info!(
                                 event = "aprs_is.login_verified", reply = %c.trim(),
                                 "aprs-is: login verified",
@@ -185,6 +258,7 @@ async fn connect_and_serve(
                             }
                         }
                         Some(false) => {
+                            status.update(|s| s.verified = false);
                             if wants_beacons {
                                 tracing::warn!(
                                     event = "aprs_is.login_not_verified", reply = %c.trim(),
@@ -451,7 +525,8 @@ mod tests {
             ..Default::default()
         };
         let (stop_tx, stop_rx) = watch::channel(false);
-        let client = tokio::spawn(run(cfg, "Q1ABC-4".into(), 12345, stop_rx));
+        let status = Status::default();
+        let client = tokio::spawn(run(cfg, "Q1ABC-4".into(), 12345, status.clone(), stop_rx));
         let (s, _) = listener.accept().await.unwrap();
         let (r, mut w) = s.into_split();
         let mut r = BufReader::new(r);
@@ -471,6 +546,20 @@ mod tests {
             beacons,
             vec!["Q1ABC-4>APZFER,TCPIP*:!4103.  N/07348.  WB", "Q1ABC-4>APZFER,TCPIP*:>Q1ABC BBS"]
         );
+        let st = status.get();
+        assert!(st.connected_since.is_some() && st.verified && st.last_heard.is_some(), "{st:?}");
+        assert_eq!((st.down_since, st.error.as_deref()), (None, None));
+        // The server goes: down since now, and why.
+        drop((r, w));
+        for _ in 0..100 {
+            if status.get().down_since.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let st = status.get();
+        assert!(st.connected_since.is_none() && !st.verified && st.down_since.is_some(), "{st:?}");
+        assert_eq!(st.error.as_deref(), Some("connection closed"));
         stop_tx.send(true).unwrap();
         client.await.unwrap();
         let logged = std::fs::read_to_string(&log).unwrap();

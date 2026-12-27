@@ -190,7 +190,7 @@ async fn a_receive_only_client_listens_and_never_beacons() {
         ..Default::default()
     };
     let (_tx, rx) = tokio::sync::watch::channel(false);
-    let task = tokio::spawn(ferrite_aprs::run(cfg, "Q1ABC".into(), -1, rx));
+    let task = tokio::spawn(ferrite_aprs::run(cfg, "Q1ABC".into(), -1, Default::default(), rx));
     let (sock, _) = listener.accept().await.unwrap();
     let mut c = BufReader::new(sock);
     let mut l = String::new();

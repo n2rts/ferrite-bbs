@@ -174,3 +174,47 @@ fn ready_names_a_state_it_does_not_know() {
         "{stderr}"
     );
 }
+
+/// `check` runs as a Nagios plugin: one line, and the exit code is the
+/// result. It reads the shipped release's report, whose daemon sends none
+/// of the fields added for monitoring since.
+fn check(args: &[&str], ep: &std::path::Path) -> (Option<i32>, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_ferrite-bbs"))
+        .arg("check")
+        .args(args)
+        .arg("--socket")
+        .arg(ep)
+        .output()
+        .unwrap();
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+}
+
+#[test]
+fn check_is_a_nagios_plugin() {
+    let mut report = shipped();
+    report["result"] = "status".into();
+    let (ep, _dir, daemon) = fake_daemon("check-ready", report.to_string());
+    let (code, line) = check(&["ready"], &ep);
+    daemon.join().unwrap();
+    assert_eq!(code, Some(0), "{line}");
+    assert!(line.starts_with("FERRITE READY OK - ready, up 1m, 1 listeners |"), "{line}");
+
+    report["ready"] = false.into();
+    report["listeners"][0]["state"] = serde_json::json!({"state": "failed", "error": "in use"});
+    let (ep, _dir, daemon) = fake_daemon("check-failed", report.to_string());
+    let (code, line) = check(&["ready"], &ep);
+    daemon.join().unwrap();
+    assert_eq!(code, Some(2), "{line}");
+    assert!(line.contains("telnet 0.0.0.0:2300 failed: in use"), "{line}");
+
+    // Nothing answering is critical, never an error exit of its own.
+    let dir = tempfile::tempdir().unwrap();
+    let gone = if cfg!(windows) {
+        PathBuf::from(format!(r"\.\pipe\ferrite-bbs-compat-{}-none", std::process::id()))
+    } else {
+        dir.path().join("none.sock")
+    };
+    let (code, line) = check(&["partners"], &gone);
+    assert_eq!(code, Some(2), "{line}");
+    assert!(line.starts_with("FERRITE PARTNERS CRITICAL - the daemon isn't answering"), "{line}");
+}

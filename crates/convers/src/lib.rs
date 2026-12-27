@@ -249,6 +249,17 @@ struct State {
     channels: BTreeMap<u16, Chan>,
     dests: BTreeMap<String, Dest>,
     link: Option<LinkTx>,
+    /// Since when the link has been down, and why: none while it's up, or
+    /// before the first attempt.
+    down: Option<LinkDown>,
+}
+
+/// The host link is down: since when (unix seconds), and why, as of the
+/// latest attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkDown {
+    pub since: i64,
+    pub reason: String,
 }
 
 /// The link's state, for `status` and the user.
@@ -633,6 +644,22 @@ impl Hub {
         out
     }
 
+    /// An attempt to bring the link up failed: down since the first such
+    /// failure (or the link's going down), for this reason now.
+    pub fn link_failed(&self, reason: &str) {
+        let mut st = self.lock();
+        match &mut st.down {
+            Some(d) => d.reason = reason.to_string(),
+            None => st.down = Some(LinkDown { since: now(), reason: reason.to_string() }),
+        }
+    }
+
+    /// Since when the link has been down, and why; none while it's up or
+    /// before it was first tried.
+    pub fn link_down_since(&self) -> Option<LinkDown> {
+        self.lock().down.clone()
+    }
+
     /// The link, if it's up.
     pub fn link_status(&self) -> Option<LinkStatus> {
         let st = self.lock();
@@ -666,6 +693,7 @@ impl Hub {
     pub fn link_up(&self, tx: mpsc::UnboundedSender<Vec<u8>>) {
         let mut st = self.lock();
         st.link = Some(LinkTx { tx, peer: None, since: now() });
+        st.down = None;
         let mut seen: BTreeSet<(String, u16)> = BTreeSet::new();
         let lines: Vec<Line> = st
             .locals
@@ -692,6 +720,7 @@ impl Hub {
         let mut st = self.lock();
         let peer = st.link.take().and_then(|l| l.peer).unwrap_or_else(|| "the hub".into());
         let reason = format!("{reason} ({peer})");
+        st.down = Some(LinkDown { since: now(), reason: reason.clone() });
         let remotes: Vec<((String, String), Remote)> = st.remotes.drain().collect();
         for ((name, host), r) in remotes {
             let who = Who { nick: r.nick, name, host };

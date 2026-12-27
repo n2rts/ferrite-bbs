@@ -1,0 +1,5 @@
+# Lets NRPE run ferrite-bbs's checks as the ferrite user, and nothing else:
+# install as /etc/sudoers.d/ferrite-bbs-nrpe, mode 0440, and check it with
+# `visudo -cf /etc/sudoers.d/ferrite-bbs-nrpe`. Never add nrpe to the
+# ferrite group instead: that group reads the database and the config.
+nrpe ALL=(ferrite) NOPASSWD: /usr/bin/ferrite-bbs --config /etc/ferrite-bbs/ferrite.toml check *

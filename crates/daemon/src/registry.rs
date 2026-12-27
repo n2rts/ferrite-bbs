@@ -103,6 +103,60 @@ pub struct StatusReport {
     /// Background workers that ended while the daemon was serving (A34.2).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stopped_workers: Vec<StoppedWorker>,
+    /// The convers host link, when one is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub convers: Option<ConversInfo>,
+    /// The APRS-IS connection, when one is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aprs: Option<AprsInfo>,
+    /// Warnings and errors since the start, by event (`docs/log-events.txt`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<EventInfo>,
+}
+
+/// The convers host link.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversInfo {
+    /// Where it connects.
+    pub target: String,
+    pub up: bool,
+    /// Up since, or down since; none before the first attempt.
+    pub since: Option<jiff::Timestamp>,
+    /// The hub's name, once it has said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+    /// Why it's down, as of the latest attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub remote_users: usize,
+}
+
+/// The APRS-IS connection.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AprsInfo {
+    pub server: String,
+    pub connected: bool,
+    /// The server says the login is verified (beacons can go).
+    pub verified: bool,
+    /// Connected since, or down since; none before the first attempt.
+    pub since: Option<jiff::Timestamp>,
+    /// When the server last sent anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_heard: Option<jiff::Timestamp>,
+    /// Why it's down, as of the latest attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// An event's warnings or errors since the daemon started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventInfo {
+    pub event: String,
+    /// `warn` or `error`: the worse, if both.
+    pub level: String,
+    pub count: u64,
+    pub last_at: jiff::Timestamp,
 }
 
 /// A background worker that ended before shutdown: which, how, and when.
@@ -125,7 +179,7 @@ pub struct StoreQueue {
 }
 
 /// An AX.25 link to a neighbor.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkInfo {
     pub port: String,
     pub neighbor: String,
@@ -134,6 +188,12 @@ pub struct LinkInfo {
     pub backlog: usize,
     /// NET/ROM circuits open on this node.
     pub circuits: usize,
+    /// When the neighbor last sent anything on this port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_heard: Option<jiff::Timestamp>,
+    /// When the neighbor last sent NODES.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_nodes: Option<jiff::Timestamp>,
 }
 
 /// A forwarding partner.
@@ -145,6 +205,9 @@ pub struct PartnerInfo {
     pub queued: i64,
     pub last_session: Option<jiff::Timestamp>,
     pub last_result: Option<String>,
+    /// When the longest waiting of the queued messages became eligible to go.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_since: Option<jiff::Timestamp>,
     /// In a forwarding session with us now, either way (called or calling).
     /// Absent from an older daemon's answer: not shown.
     #[serde(default)]
@@ -228,6 +291,10 @@ pub struct Registry {
     per_service: usize,
     /// HTTPS handshakes in progress.
     handshakes: Arc<ferrite_core::admission::Admission>,
+    /// The convers hub and where its host link connects, if it has one.
+    chat: RwLock<Option<(Arc<ferrite_convers::Hub>, String)>>,
+    /// The APRS-IS client's state and server, if it runs.
+    aprs: RwLock<Option<(ferrite_aprs::Status, String)>>,
 }
 
 impl Registry {
@@ -264,7 +331,55 @@ impl Registry {
                 "https handshakes",
                 config.limits.handshakes,
             ),
+            chat: RwLock::new(None),
+            aprs: RwLock::new(None),
         }
+    }
+
+    /// The convers hub whose host link to `target` status reports on.
+    pub fn set_chat_link(&self, hub: Arc<ferrite_convers::Hub>, target: String) {
+        *self.chat.write().unwrap_or_else(|e| e.into_inner()) = Some((hub, target));
+    }
+
+    /// The APRS-IS client status reports on.
+    pub fn set_aprs(&self, status: ferrite_aprs::Status, server: String) {
+        *self.aprs.write().unwrap_or_else(|e| e.into_inner()) = Some((status, server));
+    }
+
+    fn convers(&self) -> Option<ConversInfo> {
+        let (hub, target) = self.chat.read().unwrap_or_else(|e| e.into_inner()).clone()?;
+        let at = |s: i64| jiff::Timestamp::from_second(s).ok();
+        Some(match (hub.link_status(), hub.link_down_since()) {
+            (Some(up), _) => ConversInfo {
+                target,
+                up: true,
+                since: at(up.since),
+                peer: up.peer,
+                reason: None,
+                remote_users: up.remote_users,
+            },
+            (None, down) => ConversInfo {
+                target,
+                up: false,
+                since: down.as_ref().and_then(|d| at(d.since)),
+                reason: down.map(|d| d.reason),
+                ..Default::default()
+            },
+        })
+    }
+
+    fn aprs(&self) -> Option<AprsInfo> {
+        let (status, server) = self.aprs.read().unwrap_or_else(|e| e.into_inner()).clone()?;
+        let s = status.get();
+        let at = |s: Option<i64>| s.and_then(|s| jiff::Timestamp::from_second(s).ok());
+        Some(AprsInfo {
+            server,
+            connected: s.connected_since.is_some(),
+            verified: s.verified,
+            since: at(s.connected_since.or(s.down_since)),
+            last_heard: at(s.last_heard),
+            error: s.error.filter(|_| s.connected_since.is_none()),
+        })
     }
 
     /// The places for `service`'s connections (every address it listens
@@ -559,6 +674,17 @@ impl Registry {
             capacity,
             store,
             stopped_workers: self.stopped_workers.read().unwrap_or_else(|e| e.into_inner()).clone(),
+            convers: self.convers(),
+            aprs: self.aprs(),
+            events: crate::events::snapshot()
+                .into_iter()
+                .map(|(event, c)| EventInfo {
+                    event,
+                    level: c.level.as_str().to_ascii_lowercase(),
+                    count: c.count,
+                    last_at: c.last_at,
+                })
+                .collect(),
         }
     }
 }

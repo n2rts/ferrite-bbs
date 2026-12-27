@@ -499,6 +499,54 @@ Before leaving a station to run on its own, check on the host itself that
 `ferrite-bbs ready` reports every listener up, and that the service comes
 back by itself after a restart and a reboot.
 
+### Monitoring
+
+`ferrite-bbs check MODE` is a Nagios plugin: it asks the running daemon
+for its status and prints one line (with performance data), exiting 0 OK,
+1 WARNING, 2 CRITICAL, or 3 UNKNOWN. A daemon that doesn't answer is
+CRITICAL; one this user may not ask is UNKNOWN (the check is set up wrong).
+
+| Mode | Watches | Warning, critical (default) |
+|---|---|---|
+| `ready` | every listener up, the store and every background worker running | critical when not |
+| `partners` | mail waiting for each partner, by how long the oldest has waited | 120, 360 minutes |
+| `links` | each AXIP link's neighbor, by how long since anything was heard from it | 60, 180 minutes |
+| `convers` | the convers host link, by how long it has been down | 15, 60 minutes |
+| `aprs` | the APRS-IS connection, by how long it has been down | 15, 60 minutes |
+| `events` | errors logged in the last `--window` minutes (30); critical for those that lose track of a delivery (`check::CRITICAL_EVENTS`) | an error, a critical one |
+| `store` | the store worker: one job running long (milliseconds), or its queue half or nine-tenths full | 5000, 30000 ms |
+| `restart` | a configuration change that waits for a restart | warning when there is one |
+
+`--warn` and `--crit` change a mode's thresholds. ferrite calls a partner
+only when mail is waiting for it, so a last session hours ago is normal;
+`partners` watches the waiting mail instead. An idle AXIP link shows
+`disconnected` in `status`, so `links` goes by when the neighbor was last
+heard (NODES broadcasts at least). `status` shows the same things: when
+each link's neighbor was last heard, how long the oldest mail has waited,
+the convers link and APRS-IS, and the errors logged since the start. The
+check and the daemon should be the same build.
+
+The checks ask the daemon over the admin socket, which only its group may
+use, and that group also reads the database and the config. So NRPE runs
+them as the `ferrite` user through one sudo rule rather than joining the
+group. From `packaging/nagios/`:
+
+```sh
+install -m 0440 sudoers /etc/sudoers.d/ferrite-bbs-nrpe
+visudo -cf /etc/sudoers.d/ferrite-bbs-nrpe
+install -m 0644 ferrite-bbs.cfg /etc/nrpe.d/ferrite-bbs.cfg
+setsebool -P nagios_run_sudo 1   # Fedora: NRPE runs confined
+systemctl restart nrpe
+```
+
+Test from the Nagios host with `check_nrpe -H <host> -c ferrite_ready`. A
+check that prints nothing usually means SELinux refused it:
+`ausearch -m avc -ts recent`. Open NRPE's port (5666) only to the Nagios
+host, and list it in `allowed_hosts`. Watch the rest the usual way:
+`check_disk` on the data directory, the clock (`check_ntp_time`; one-time
+codes need it), WireGuard's last handshake, and the listeners from outside
+(`check_tcp`, `check_http -u /health`).
+
 ## 11. The log
 
 The daemon logs to standard error: under systemd, the journal

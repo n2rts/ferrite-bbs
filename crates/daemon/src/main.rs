@@ -42,6 +42,24 @@ enum Command {
         #[arg(long, default_value = "30")]
         wait: u64,
     },
+    /// One monitoring check against a running daemon, as a Nagios plugin:
+    /// a line, and exit 0 OK, 1 WARNING, 2 CRITICAL, 3 UNKNOWN (for NRPE).
+    Check {
+        #[arg(value_enum)]
+        mode: ferrite_daemon::check::Mode,
+        /// Warning threshold: minutes (milliseconds for `store`).
+        #[arg(long)]
+        warn: Option<u64>,
+        /// Critical threshold: minutes (milliseconds for `store`).
+        #[arg(long)]
+        crit: Option<u64>,
+        /// `events`: how many minutes back an error counts.
+        #[arg(long)]
+        window: Option<u64>,
+        /// The admin socket or pipe. Defaults to the one named in the config.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
     /// Show what a running daemon is doing.
     Status {
         /// The admin socket or pipe. Defaults to the one named in the config.
@@ -318,6 +336,12 @@ fn main() -> ExitCode {
         Command::Run => run(config_path),
         Command::CheckConfig { database } => check_config(config_path, database),
         Command::Status { socket, json } => status(config_path, socket, json),
+        Command::Check { mode, warn, crit, window, socket } => Ok(check(
+            config_path,
+            socket,
+            mode,
+            ferrite_daemon::check::Limits { warn, crit, window },
+        )),
         Command::Ready { socket, wait } => ready(config_path, socket, wait),
         Command::ImportJnos { dir, db, unread } => import_jnos(dir, db, unread),
         Command::OutstandingJnos {
@@ -671,6 +695,59 @@ fn status(config_path: PathBuf, socket: Option<PathBuf>, json: bool) -> anyhow::
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// `check`: never an error exit of its own; whatever goes wrong is the
+/// check's result, in the plugin convention.
+fn check(
+    config_path: PathBuf,
+    socket: Option<PathBuf>,
+    mode: ferrite_daemon::check::Mode,
+    limits: ferrite_daemon::check::Limits,
+) -> ExitCode {
+    use ferrite_daemon::check::{self, Code, Outcome};
+    let endpoint = match socket {
+        Some(s) => Ok(s),
+        None => ferrite_config::load(&config_path).map(|l| l.admin_socket()),
+    };
+    let outcome = match endpoint {
+        Err(e) => Outcome {
+            code: Code::Unknown,
+            text: format!("can't read the config: {e}"),
+            perf: Vec::new(),
+        },
+        Ok(endpoint) => {
+            // The timer is made inside the runtime: it needs its clock.
+            let asked = runtime().and_then(|rt| {
+                rt.block_on(async {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        admin::request(&endpoint, &Request::Status),
+                    )
+                    .await
+                })
+                .map_err(|_| anyhow::anyhow!("no answer in 10 seconds"))?
+            });
+            match asked {
+                Ok(Response::Status(report)) => {
+                    check::evaluate(mode, &report, jiff::Timestamp::now(), limits)
+                }
+                Ok(Response::Error { message }) => Outcome {
+                    code: Code::Unknown,
+                    text: format!("the daemon says: {message}"),
+                    perf: Vec::new(),
+                },
+                Ok(Response::Ok { message }) => Outcome {
+                    code: Code::Unknown,
+                    text: format!("not a status report: {message}"),
+                    perf: Vec::new(),
+                },
+                Err(e) => check::unreachable(&e),
+            }
+        }
+    };
+    println!("{}", outcome.line(mode));
+    ExitCode::from(outcome.code as u8)
 }
 
 /// `forward requeue`: puts the chosen deliveries back, and says what became
@@ -1306,8 +1383,42 @@ fn print_status(r: &StatusReport) {
                 _ => "no session yet".into(),
             };
             let last = if p.in_session { format!("IN SESSION now; {last}") } else { last };
-            println!("  {:<8} queued {:>4}  {:<28} {last}", p.call, p.queued, p.connect);
+            let waiting = match p.waiting_since.filter(|_| p.queued > 0) {
+                Some(t) => format!("  (oldest waiting since {t})"),
+                None => String::new(),
+            };
+            println!("  {:<8} queued {:>4}  {:<28} {last}{waiting}", p.call, p.queued, p.connect);
         }
+    }
+    if let Some(c) = &r.convers {
+        let since = c.since.map(|t| format!(" since {t}")).unwrap_or_default();
+        if c.up {
+            let peer = c.peer.as_deref().map(|p| format!(" ({p})")).unwrap_or_default();
+            println!("convers    up to {}{peer}{since}, {} remote users", c.target, c.remote_users);
+        } else {
+            let why = c.reason.as_deref().unwrap_or("not connected yet");
+            println!("convers    DOWN to {}{since}: {why}", c.target);
+        }
+    }
+    if let Some(a) = &r.aprs {
+        let since = a.since.map(|t| format!(" since {t}")).unwrap_or_default();
+        if a.connected {
+            let verified = if a.verified { "verified" } else { "not verified" };
+            let heard = a.last_heard.map(|t| format!(", last heard {t}")).unwrap_or_default();
+            println!("aprs-is    connected to {}{since}, {verified}{heard}", a.server);
+        } else {
+            let why = a.error.as_deref().unwrap_or("not connected yet");
+            println!("aprs-is    DOWN to {}{since}: {why}", a.server);
+        }
+    }
+    let errors: Vec<String> = r
+        .events
+        .iter()
+        .filter(|e| e.level == "error")
+        .map(|e| format!("{} x{} (last {})", e.event, e.count, e.last_at))
+        .collect();
+    if !errors.is_empty() {
+        println!("errors     {}", errors.join(", "));
     }
     if r.sessions.is_empty() {
         println!("sessions   none");
@@ -1359,8 +1470,9 @@ fn links_text(links: &[ferrite_daemon::registry::LinkInfo]) -> String {
     let circuits = links.first().map_or(0, |l| l.circuits);
     let mut out = format!("links      (NET/ROM circuits open on the node: {circuits})\n");
     for l in links {
+        let heard = l.last_heard.map(|t| format!("  heard {t}")).unwrap_or_default();
         out.push_str(&format!(
-            "  {:<10} {:<10} {:<20} backlog {:>6}\n",
+            "  {:<10} {:<10} {:<20} backlog {:>6}{heard}\n",
             l.port, l.neighbor, l.state, l.backlog
         ));
     }
@@ -1385,8 +1497,8 @@ mod tests {
             port: port.into(),
             neighbor: n.into(),
             state: "connected".into(),
-            backlog: 0,
             circuits: 1,
+            ..Default::default()
         };
         let text = super::links_text(&[link("a", "Q2XYZ-7"), link("b", "Q4GHI-7")]);
         assert_eq!(text.matches("circuits").count(), 1, "{text}");

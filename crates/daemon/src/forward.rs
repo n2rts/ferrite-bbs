@@ -324,17 +324,19 @@ async fn publish(
     registry: &crate::registry::Registry,
 ) -> Result<(), String> {
     registry.reconcile_partners(partners);
-    let counts = match store.read(|s| s.forward_counts()).await {
+    let counts = match store.read(|s| s.forward_waiting()).await {
         Ok(Ok(c)) => c,
         Ok(Err(e)) => return Err(format!("reading queue counts: {e}")),
         Err(_) => return Err("the store isn't running".into()),
     };
     for p in partners {
         let call = p.call.to_uppercase();
-        let queued = counts.iter().find(|(c, _)| *c == call).map_or(0, |(_, n)| *n);
+        let (queued, since) =
+            counts.iter().find(|(c, ..)| *c == call).map_or((0, None), |(_, n, t)| (*n, *t));
         let connect = connect_summary(p);
         registry.update_partner(&call, |info| {
             info.queued = queued;
+            info.waiting_since = since.and_then(|t| jiff::Timestamp::from_second(t).ok());
             info.connect = connect.clone();
         });
     }

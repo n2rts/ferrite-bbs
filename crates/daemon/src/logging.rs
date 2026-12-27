@@ -8,6 +8,9 @@ use std::io::IsTerminal;
 
 use ferrite_config::{Log, LogFormat};
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::Layer as _;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
 
 /// The filter directives for a `[log]` section, for example `info,ferrite_fwd=debug`.
 pub fn directives(log: &Log) -> String {
@@ -29,15 +32,16 @@ pub fn init(log: &Log) -> anyhow::Result<String> {
         .map_err(|e| anyhow::anyhow!("invalid log filter {filter:?} from {source}: {e}"))?;
     // Color only on a terminal; the journal and log files get plain text.
     let ansi = std::io::stderr().is_terminal();
-    let builder = tracing_subscriber::fmt()
-        .with_env_filter(env_filter)
-        .with_writer(std::io::stderr)
-        .with_ansi(ansi);
-    match log.format {
-        LogFormat::Text => builder.try_init(),
-        LogFormat::Json => builder.json().try_init(),
-    }
-    .map_err(|e| anyhow::anyhow!("installing the log subscriber: {e}"))?;
+    let fmt = tracing_subscriber::fmt::layer().with_writer(std::io::stderr).with_ansi(ansi);
+    let fmt = match log.format {
+        LogFormat::Text => fmt.boxed(),
+        LogFormat::Json => fmt.json().boxed(),
+    };
+    // The counts see what the log does, as `[log]` (or RUST_LOG) filters it.
+    tracing_subscriber::registry()
+        .with(fmt.and_then(crate::events::Layer).with_filter(env_filter))
+        .try_init()
+        .map_err(|e| anyhow::anyhow!("installing the log subscriber: {e}"))?;
     Ok(format!("{filter} (from {source})"))
 }
 

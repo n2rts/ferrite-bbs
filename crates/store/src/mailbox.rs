@@ -804,6 +804,17 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// As [`forward_counts`](Self::forward_counts), with when the longest
+    /// waiting of them became eligible (unix seconds; none if no row says).
+    pub fn forward_waiting(&self) -> Result<Vec<(String, i64, Option<i64>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT partner, COUNT(*), MIN(eligible_at) FROM forward_queue
+             WHERE state IN ('pending', 'deferred') GROUP BY partner",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// What [`forward_counts`](Self::forward_counts) counts, one row per
     /// delivery: pending or deferred, for one partner (any case) or all, by
     /// partner and then oldest first, at most `limit`.

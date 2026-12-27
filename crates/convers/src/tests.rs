@@ -119,7 +119,16 @@ fn linked_network() {
     let (b, mut rb) = hub.connect(&account("pat"), "pat", true).unwrap();
     a.join(9090).unwrap();
     b.join(9090).unwrap();
+    // Not yet tried: not down. A failed attempt: down since then, and the
+    // next failure's reason doesn't move the start.
+    assert_eq!(hub.link_down_since(), None);
+    hub.link_failed("can't connect: refused");
+    let first = hub.link_down_since().unwrap();
+    hub.link_failed("connect timed out");
+    let again = hub.link_down_since().unwrap();
+    assert_eq!((again.since, again.reason.as_str()), (first.since, "connect timed out"));
     hub.link_up(tx);
+    assert_eq!(hub.link_down_since(), None, "up");
     // Only the callsign account is announced.
     let s = sent(&mut wire);
     assert_eq!(s.len(), 1);
@@ -212,6 +221,7 @@ fn linked_network() {
     drain(&mut rb);
     hub.link_down("link lost");
     assert!(hub.link_status().is_none());
+    assert_eq!(hub.link_down_since().unwrap().reason, "link lost (hub_x)");
     let ev = drain(&mut rb);
     assert!(
         ev.iter().all(|e| matches!(e, Event::Part { reason, .. } if reason == "link lost (hub_x)")),

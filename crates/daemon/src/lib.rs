@@ -15,6 +15,8 @@ pub const BUILD: &str = concat!(
 );
 
 pub mod admin;
+pub mod check;
+pub mod events;
 pub mod finger;
 pub mod forward;
 pub mod jnos_config;
@@ -158,6 +160,7 @@ pub async fn run_until(
         max_channels: 20,
     });
     if let Some(addr) = config.convers.link.as_ref().filter(|_| !isolated) {
+        registry.set_chat_link(chat.clone(), addr.clone());
         workers.spawn(
             "convers link",
             ferrite_convers::link::run(
@@ -236,9 +239,11 @@ pub async fn run_until(
         // Like JNOS: without a configured passcode, compute it from the call.
         let passcode =
             loaded.secrets.aprs_passcode.unwrap_or_else(|| ferrite_aprs::passcode(&call));
+        let status = ferrite_aprs::Status::default();
+        registry.set_aprs(status.clone(), config.aprs.server.clone().unwrap_or_default());
         workers.spawn(
             "aprs-is",
-            ferrite_aprs::run(config.aprs.clone(), call, passcode, stop_rx.clone()),
+            ferrite_aprs::run(config.aprs.clone(), call, passcode, status, stop_rx.clone()),
         );
     }
 

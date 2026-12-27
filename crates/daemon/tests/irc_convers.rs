@@ -250,14 +250,26 @@ fn aprs(listener: &tokio::net::TcpListener) -> ferrite_aprs::Config {
 async fn aprs_beacons_only_when_verified() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (_tx, rx) = tokio::sync::watch::channel(false);
-    let task = tokio::spawn(ferrite_aprs::run(aprs(&listener), "Q1ABC".into(), 12345, rx));
+    let task = tokio::spawn(ferrite_aprs::run(
+        aprs(&listener),
+        "Q1ABC".into(),
+        12345,
+        Default::default(),
+        rx,
+    ));
     let got = aprs_session(&listener, "unverified", Duration::ZERO, Duration::from_secs(7)).await;
     task.abort();
     assert_eq!(got, None, "unverified: nothing sent");
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (_tx, rx) = tokio::sync::watch::channel(false);
-    let task = tokio::spawn(ferrite_aprs::run(aprs(&listener), "Q1ABC".into(), 12345, rx));
+    let task = tokio::spawn(ferrite_aprs::run(
+        aprs(&listener),
+        "Q1ABC".into(),
+        12345,
+        Default::default(),
+        rx,
+    ));
     let got =
         aprs_session(&listener, "verified", Duration::from_secs(2), Duration::from_secs(8)).await;
     task.abort();
@@ -270,7 +282,13 @@ async fn aprs_beacons_only_when_verified() {
 async fn aprs_login_state_resets_on_reconnect() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (_tx, rx) = tokio::sync::watch::channel(false);
-    let task = tokio::spawn(ferrite_aprs::run(aprs(&listener), "Q1ABC".into(), 12345, rx));
+    let task = tokio::spawn(ferrite_aprs::run(
+        aprs(&listener),
+        "Q1ABC".into(),
+        12345,
+        Default::default(),
+        rx,
+    ));
     let first = aprs_session(&listener, "verified", Duration::ZERO, Duration::from_secs(8)).await;
     assert!(first.is_some_and(|l| l.contains("test beacon")));
     // The first connection is dropped here; the client reconnects.

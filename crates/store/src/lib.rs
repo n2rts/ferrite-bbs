@@ -1129,6 +1129,16 @@ mod tests {
             ("deferred", Some(9_000), None)
         );
 
+        // How long each partner's mail has waited: from its oldest delivery.
+        s.conn
+            .execute("UPDATE forward_queue SET eligible_at = 1000 WHERE message_id = ?1", [passing])
+            .unwrap();
+        let mut waiting = s.forward_waiting().unwrap();
+        waiting.sort();
+        assert_eq!(waiting[0], ("Q2XYZ".to_string(), 2, Some(1000)), "the sent one isn't waiting");
+        assert_eq!((waiting[1].0.as_str(), waiting[1].1), ("Q3DEF", 1));
+        assert!(waiting[1].2.is_some_and(|t| t > 1000));
+
         let one = s.forward_listing(Some("q3def"), 100).unwrap();
         assert_eq!(one.len(), 1);
         assert_eq!(s.forward_listing(None, 1).unwrap().len(), 1);

@@ -84,15 +84,19 @@ pub async fn run(hub: Arc<Hub>, settings: Settings, mut stop: watch::Receiver<bo
                 }
             }
             Ok(Err(e)) => {
+                hub.link_failed(&format!("can't connect: {e}"));
                 tracing::warn!(
                     event = "convers.cant_connect", target = %settings.address, error = %e,
                     "convers: can't connect",
                 )
             }
-            Err(_) => tracing::warn!(
-                event = "convers.connect_timed_out", target = %settings.address,
-                "convers: connect timed out",
-            ),
+            Err(_) => {
+                hub.link_failed("connect timed out");
+                tracing::warn!(
+                    event = "convers.connect_timed_out", target = %settings.address,
+                    "convers: connect timed out",
+                )
+            }
         }
         tokio::select! {
             () = tokio::time::sleep(wait) => {}

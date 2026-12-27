@@ -272,6 +272,8 @@ struct Driver {
     port_names: Vec<String>,
     /// When a NODES poll was last answered, to answer at most once a minute.
     poll_answered: Option<tokio::time::Instant>,
+    /// When each configured neighbor was last heard: any frame, and NODES.
+    heard: HashMap<Address, Heard>,
     /// Bytes delivered to circuits and not yet read by their sessions.
     queued: Arc<AtomicUsize>,
     /// The links are set busy (RNR) because `queued` passed [`BUSY_HIGH`].
@@ -286,6 +288,13 @@ struct Driver {
 /// A backstop, not routine flow control (NET/ROM chokes per circuit): when
 /// sessions fall this far behind, the links say RNR until they catch up to
 /// [`BUSY_LOW`]. RNR stops every circuit on a link at once.
+/// When a neighbor was last heard from, for `status`.
+#[derive(Debug, Clone, Copy, Default)]
+struct Heard {
+    frame: Option<jiff::Timestamp>,
+    nodes: Option<jiff::Timestamp>,
+}
+
 const BUSY_HIGH: usize = 256 * 1024;
 const BUSY_LOW: usize = 64 * 1024;
 
@@ -401,6 +410,7 @@ pub async fn start(
         registry: registry.clone(),
         port_names: Vec::new(),
         poll_answered: None,
+        heard: HashMap::new(),
         queued: Arc::new(AtomicUsize::new(0)),
         busy: false,
         routes_file,
@@ -687,6 +697,8 @@ impl Driver {
                     }),
                     backlog: link.map_or(0, Link::backlog),
                     circuits: self.circuits.len(),
+                    last_heard: self.heard.get(n).and_then(|h| h.frame),
+                    last_nodes: self.heard.get(n).and_then(|h| h.nodes),
                 }
             })
             .collect();
@@ -799,6 +811,9 @@ impl Driver {
     }
 
     async fn on_frame(&mut self, port: usize, f: Frame) {
+        if self.neighbors.iter().any(|(n, _)| *n == f.source) {
+            self.heard.entry(f.source.clone()).or_default().frame = Some(jiff::Timestamp::now());
+        }
         if f.dest.call() == "NODES"
             && f.pid == Some(PID_NETROM)
             && matches!(f.control, Control::U { kind: Unnumbered::Ui, .. })
@@ -825,6 +840,9 @@ impl Driver {
                     event = "netrom.nodes_received", neighbor = %f.source,
                     entries = nodes.entries.len(), "netrom: NODES received",
                 );
+                if let Some(h) = self.heard.get_mut(&f.source) {
+                    h.nodes = Some(jiff::Timestamp::now());
+                }
                 self.port_of.entry(f.source.clone()).or_insert(port);
                 self.node.receive_nodes(&f.source, &nodes);
                 self.publish();
@@ -1359,6 +1377,7 @@ mod tests {
             registry,
             port_names: Vec::new(),
             poll_answered: None,
+            heard: HashMap::new(),
             queued: Arc::new(AtomicUsize::new(0)),
             busy: false,
             routes_file: None,
@@ -1391,6 +1410,36 @@ mod tests {
             d.broadcast().await;
         }
         assert!(!d.node.table().contains_key(&far), "the schedule does");
+    }
+
+    /// `status` says when each configured neighbor was last heard, and
+    /// when it last sent NODES; a station that isn't a neighbor isn't
+    /// recorded.
+    #[tokio::test]
+    async fn status_says_when_a_neighbor_was_heard() {
+        use ferrite_netrom::Nodes;
+        let (mut d, _cmds) = driver();
+        let neighbor = Address::parse("Q2XYZ-7").unwrap();
+        d.neighbors.push((neighbor.clone(), "AXIP".into()));
+        d.publish_links();
+        let link = d.registry.status().links.remove(0);
+        assert_eq!((link.last_heard, link.last_nodes), (None, None));
+
+        let nodes = |source: &Address| Frame {
+            dest: Address::parse("NODES").unwrap(),
+            source: source.clone(),
+            digis: vec![],
+            command: true,
+            control: Control::U { kind: Unnumbered::Ui, pf: false },
+            pid: Some(PID_NETROM),
+            info: Nodes { alias: "QXYZ".into(), entries: vec![] }.encode(),
+        };
+        d.on_frame(0, nodes(&Address::parse("Q5JKL-7").unwrap())).await;
+        assert!(d.heard.is_empty(), "not a neighbor");
+        d.on_frame(0, nodes(&neighbor)).await;
+        d.publish_links();
+        let link = d.registry.status().links.remove(0);
+        assert!(link.last_heard.is_some() && link.last_nodes.is_some(), "{link:?}");
     }
 
     /// F76: a session that outlives its circuit (closed by the peer) can't
