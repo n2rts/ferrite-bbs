@@ -94,6 +94,9 @@ pub struct TelnetTerminal<S> {
     size: Option<(u16, u16)>,
     /// The subnegotiation being received.
     sub: Vec<u8>,
+    /// What was last written raw ended in CR (see
+    /// [`ferrite_mailbox::terminal::crlf`]).
+    raw_after_cr: bool,
     /// Binary data may pass, FBB's way ([`Terminal::allow_binary`]).
     binary: bool,
     /// Binary data read so far, for a read that hasn't finished.
@@ -120,6 +123,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TelnetTerminal<S> {
             naws_asked: false,
             size: None,
             sub: Vec::new(),
+            raw_after_cr: false,
             binary: false,
             bin: Vec::new(),
         }
@@ -401,7 +405,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Terminal for TelnetTerminal<S> {
     }
 
     async fn write_raw(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let bytes = escape(bytes, false);
+        // A new line on a telnet client is CR LF (RFC 854): a bare LF from a
+        // gateway's far end, or a stored message, gets its CR.
+        let bytes = escape(&ferrite_mailbox::terminal::crlf(bytes, &mut self.raw_after_cr), false);
         self.send(&bytes).await
     }
 
@@ -564,6 +570,23 @@ mod tests {
         let mut replies = Vec::new();
         cr.read_to_end(&mut replies).await.unwrap();
         (lines, replies)
+    }
+
+    /// Raw text (a gateway's far end, a stored message) with LF-only lines
+    /// reaches the client as CR LF lines, so each starts at the left; CR LF
+    /// stays as it is, and 0xFF is still doubled.
+    #[tokio::test]
+    async fn raw_text_gets_cr_lf_line_endings() {
+        let (client, server) = duplex(4096);
+        let mut t = TelnetTerminal::new(server, "test");
+        t.write_raw(b"one\ntwo\r\nthree\xff\n").await.unwrap();
+        t.write_raw(b"four\r").await.unwrap();
+        t.write_raw(b"\nfive\n").await.unwrap();
+        drop(t);
+        let (mut cr, _cw) = tokio::io::split(client);
+        let mut got = Vec::new();
+        cr.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"one\r\ntwo\r\nthree\xff\xff\r\nfour\r\nfive\r\n");
     }
 
     #[tokio::test]

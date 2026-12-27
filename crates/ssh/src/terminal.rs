@@ -27,6 +27,9 @@ pub struct SshTerminal {
     escape: Escape,
     /// The pty size, `cols << 16 | rows`, updated on window changes.
     size: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    /// What was last written raw ended in CR (see
+    /// [`ferrite_mailbox::terminal::crlf`]).
+    raw_after_cr: bool,
 }
 
 impl std::fmt::Debug for SshTerminal {
@@ -64,6 +67,7 @@ impl SshTerminal {
             after_cr: false,
             escape: Escape::None,
             size: Default::default(),
+            raw_after_cr: false,
         }
     }
 
@@ -245,7 +249,14 @@ impl Terminal for SshTerminal {
     }
 
     async fn write_raw(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.send(bytes.to_vec()).await
+        // With a pty the client leaves line endings to us: a bare LF from a
+        // gateway's far end would only move down a line.
+        let out = if self.pty {
+            ferrite_mailbox::terminal::crlf(bytes, &mut self.raw_after_cr)
+        } else {
+            bytes.to_vec()
+        };
+        self.send(out).await
     }
 
     async fn set_echo(&mut self, echo: bool) -> io::Result<()> {

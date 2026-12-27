@@ -150,3 +150,38 @@ mod tests {
         assert_eq!(erase(b""), b"");
     }
 }
+
+/// Puts a CR before each LF that hasn't one, for a terminal that needs both
+/// to start a new line (a telnet client; an SSH client with a pty, which
+/// leaves line endings to the server). Text from elsewhere (a gateway's far
+/// end, a stored message) often ends lines with LF alone, and without the CR
+/// each line starts where the last one ended. `after_cr` carries over
+/// whether the last write ended in CR, so a CR LF split between two writes
+/// stays one line break.
+pub fn crlf(bytes: &[u8], after_cr: &mut bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() + bytes.len() / 16);
+    for &b in bytes {
+        if b == b'\n' && !*after_cr {
+            out.push(b'\r');
+        }
+        out.push(b);
+        *after_cr = b == b'\r';
+    }
+    out
+}
+
+#[cfg(test)]
+mod crlf_tests {
+    use super::crlf;
+
+    #[test]
+    fn a_bare_lf_gets_its_cr() {
+        let mut after_cr = false;
+        assert_eq!(crlf(b"one\ntwo\r\nthree\r", &mut after_cr), b"one\r\ntwo\r\nthree\r");
+        assert!(after_cr);
+        // The LF of a CR LF split between writes isn't given another CR.
+        assert_eq!(crlf(b"\nfour\n", &mut after_cr), b"\nfour\r\n");
+        assert!(!after_cr);
+        assert_eq!(crlf(b"", &mut after_cr), b"");
+    }
+}
