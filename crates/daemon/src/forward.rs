@@ -466,7 +466,13 @@ async fn open_link(
         })?;
         let local =
             ferrite_ax25::Address::new(fwd.station.callsign.base(), 0).expect("station call");
-        return Ok(Link::Radio(node.connect_ax25(local, &port, dest).await?));
+        let mut t = node.connect_ax25(local, &port, dest).await?;
+        // A line first: on a direct AX.25 connection JNOS 2.0r-rc sends its
+        // SID only once the caller has said something (seen 2026-12-27);
+        // over NET/ROM it sends it at once. A BBS that has spoken already
+        // takes it as an empty line.
+        t.write_text("\n").await?;
+        return Ok(Link::Radio(t));
     }
     if let Some(dest) = netrom_target(c) {
         let node = node.ok_or_else(|| {

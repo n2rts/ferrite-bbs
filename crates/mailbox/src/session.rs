@@ -788,7 +788,7 @@ impl<'a> Session<'a> {
              KU n            undo a kill made this session\n\
              NAME name  NH bbs  NE email   register your name, home BBS, email\n\
              X               expert mode on/off\n\
-             N [node] NR C n NET/ROM nodes (routes to one), neighbors; C connects to one\n\
+             N [node] NR C n nodes (routes to one), neighbors; C n or C port call connects\n\
              I  M  ML [n]    info, who's on now, who has been on\n\
              AN              areas with unread mail\n\
              XM [n|AUTO]     lines per page (0 for no paging); also PAGE\n\
