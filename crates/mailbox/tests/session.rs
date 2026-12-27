@@ -8,8 +8,9 @@ use ferrite_mailbox::{Context, Ended, Identity, Terminal, run};
 use ferrite_routing::{Routes, Station};
 use ferrite_store::{AreaKind, Store, StoreHandle, Table, UserRecord};
 
-/// Plays a script of input lines and collects the output. Two lines are
-/// stage directions, not input: `(wait)` never answers (for timeouts), and
+/// Plays a script of input lines and collects the output. Three lines are
+/// stage directions, not input: `(wait)` never answers (for timeouts),
+/// `(later)` pauses a moment (for the far end of a connection to act), and
 /// `(mail)` delivers a personal message to Q3DEF, as another session would.
 struct Script {
     input: VecDeque<String>,
@@ -32,6 +33,12 @@ impl Terminal for Script {
         loop {
             match self.input.front().map(String::as_str) {
                 Some("(wait)") => std::future::pending::<()>().await,
+                // Taken only once the pause is over: dropped partway (the
+                // relay's other side came first), it pauses again next time.
+                Some("(later)") => {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    self.input.pop_front();
+                }
                 Some("(mail)") => {
                     self.input.pop_front();
                     let store = self.store.clone().expect("a store for (mail)");
@@ -1007,4 +1014,110 @@ async fn the_motd_follows_the_greeting() {
     let (_, out) = session(&cx, &["q3def", "secret-3", "B"]).await;
     let hello = out.find("Hello Pat.").expect("greeted");
     assert!(out[hello..].contains("NTS desk open: LT lists the traffic."), "{out}");
+}
+
+/// A node at the far end of `C`: greets, answers each line, and on BYE says
+/// 73 and disconnects. Q5JKL-7 can't be reached.
+#[derive(Debug, Default)]
+struct FarNode {
+    asked: std::sync::Mutex<Vec<(String, String)>>,
+    heard: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+}
+
+impl ferrite_mailbox::Onward for FarNode {
+    fn connect(&self, user: &str, dest: &str) -> ferrite_mailbox::onward::Connecting<'_> {
+        self.asked.lock().unwrap().push((user.into(), dest.into()));
+        let reachable = dest != "Q5JKL-7";
+        let heard = self.heard.clone();
+        Box::pin(async move {
+            if !reachable {
+                return Err(io::Error::other("no route to that node"));
+            }
+            let (from_tx, from) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+            let (to, mut to_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+            tokio::spawn(async move {
+                // A prompt with no line ending, as BBSs send them.
+                from_tx.send(b"Welcome to QXYZ\rq2xyz> ".to_vec()).await.unwrap();
+                while let Some(line) = to_rx.recv().await {
+                    heard.lock().unwrap().push(line.clone());
+                    if line == b"BYE\r" {
+                        from_tx.send(b"73\r".to_vec()).await.unwrap();
+                        return;
+                    }
+                    let text = String::from_utf8_lossy(&line).trim_end().to_string();
+                    let answer = format!("you said {text}\rq2xyz> ");
+                    from_tx.send(answer.into_bytes()).await.unwrap();
+                }
+            });
+            Ok(ferrite_mailbox::OnwardLink { from, to })
+        })
+    }
+}
+
+/// `C`: an alias from the node table, a circuit from the user's call, each
+/// line out with CR, the far end's prompt shown as it comes, and back at
+/// the BBS when the far end disconnects.
+#[tokio::test]
+async fn connect_through_the_node() {
+    let (cx, _) = context(vec![]);
+    *cx.nodes.lock().unwrap() = vec![ferrite_mailbox::NodeInfo {
+        alias: "QXYZ".into(),
+        call: "Q2XYZ-7".into(),
+        routes: vec![("Q2XYZ-7".into(), 203, 6)],
+    }];
+    let node = Arc::new(FarNode::default());
+    *cx.onward.lock().unwrap() = Some(node.clone());
+    let (_, out) =
+        session(&cx, &["q3def", "secret-3", "C qxyz", "hello", "BYE", "(later)", "B"]).await;
+    assert_eq!(*node.asked.lock().unwrap(), [("Q3DEF".to_string(), "Q2XYZ-7".to_string())]);
+    assert_eq!(*node.heard.lock().unwrap(), [b"hello\r".to_vec(), b"BYE\r".to_vec()]);
+    assert!(out.contains("Trying Q2XYZ-7...\nConnected to Q2XYZ-7."), "{out}");
+    assert!(out.contains("Welcome to QXYZ\r\nq2xyz> "), "{out}");
+    assert!(out.contains("you said hello\r\n"), "{out}");
+    assert!(out.contains("73\r\n\nBack at Q1ABC."), "{out}");
+    assert!(
+        out.contains(
+            "Back at Q1ABC.
+q3def> 73! Thank you"
+        ),
+        "the session goes on: {out}"
+    );
+
+    // A node that can't be reached says why; a call not in the table is
+    // tried as given.
+    let (_, out) = session(&cx, &["q3def", "secret-3", "C q5jkl-7", "B"]).await;
+    assert!(out.contains("Q5JKL-7: no route to that node"), "{out}");
+}
+
+#[tokio::test]
+async fn connect_is_refused_when_it_should_be() {
+    let (cx, store) = context(vec![]);
+    let (_, out) = session(&cx, &["q3def", "secret-3", "C", "C qxyz", "B"]).await;
+    assert!(out.contains("Usage: C node"), "{out}");
+    assert!(out.contains("There's no NET/ROM node here."), "{out}");
+
+    // An account that can't send can't put its call on the network.
+    store
+        .call(|s| {
+            s.transaction(|tx| {
+                let id =
+                    tx.upsert_user(&UserRecord { login: "Q4GHI".into(), ..Default::default() })?;
+                tx.set_password_hash(id, &ferrite_store::auth::hash_password("pw-4").unwrap())?;
+                tx.set_roles(id, "user,no-send")
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let node = Arc::new(FarNode::default());
+    *cx.onward.lock().unwrap() = Some(node.clone());
+    let (_, out) = session(&cx, &["q4ghi", "pw-4", "C qxyz", "B"]).await;
+    assert!(out.contains("This account can't connect out."), "{out}");
+    assert!(node.asked.lock().unwrap().is_empty());
+
+    // Nor does an isolated station.
+    let cx = cx.isolated(true);
+    let (_, out) = session(&cx, &["q3def", "secret-3", "C qxyz", "B"]).await;
+    assert!(out.contains("Connecting out is off while this station is isolated."), "{out}");
+    assert!(node.asked.lock().unwrap().is_empty());
 }

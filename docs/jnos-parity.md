@@ -70,7 +70,7 @@ every mailbox command).
 | `MC`, `MM` | Implemented | Sysop copy and move |
 | `N`, `NODES`, `N node`, `NR` | Implemented | As JNOS: `N` lists nodes; a name is registered with `NAME` (and shown with `NAME` alone), not `N` |
 | `NRR` | Missing | NET/ROM route record |
-| `C` (connect onward) | Missing | Out over AX.25 or NET/ROM from the BBS |
+| `C` (connect onward) | Partial | `C node` (a call or an alias from `N`) opens a NET/ROM circuit from the user's call, until either end disconnects; accounts that may send only. No direct AX.25 out (`C port call`) |
 | `T`, `TELNET host` | Partial | Named telnet gateways (`[[mailbox.gateway]]`), on every connection; no free `T host` |
 | `F`, `FINGER` | Partial | Named finger gateways; no `F user` or `F user@host` |
 | `J`, `JHEARD`, `IH` | Missing | No heard list |

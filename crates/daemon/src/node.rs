@@ -113,6 +113,47 @@ impl RadioTerminal {
         self.queued.fetch_sub(data.len(), Ordering::Relaxed);
         Some(data)
     }
+
+    /// Whatever has arrived: bytes a line read left over first, then the
+    /// next packet's. `None` once the circuit has closed.
+    async fn recv_any(&mut self) -> Option<Vec<u8>> {
+        if !self.buf.is_empty() {
+            return Some(std::mem::take(&mut self.buf));
+        }
+        self.recv().await
+    }
+}
+
+/// `C` at the BBS prompt: a circuit from the user's call to a node, as bytes
+/// each way. The circuit closes when either side lets go.
+impl ferrite_mailbox::Onward for NodeHandle {
+    fn connect(&self, user: &str, dest: &str) -> ferrite_mailbox::onward::Connecting<'_> {
+        let (user, dest) = (Address::parse(user), Address::parse(dest));
+        Box::pin(async move {
+            let user = user.ok_or_else(|| io::Error::other("not a callsign"))?;
+            let dest = dest.ok_or_else(|| io::Error::other("not a node's call or alias"))?;
+            let mut radio = NodeHandle::connect(self, user, dest).await?;
+            let (from_tx, from) = mpsc::channel::<Vec<u8>>(32);
+            let (to, mut to_rx) = mpsc::channel::<Vec<u8>>(32);
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        data = radio.recv_any() => match data {
+                            Some(d) => if from_tx.send(d).await.is_err() { break },
+                            None => break,
+                        },
+                        out = to_rx.recv() => match out {
+                            Some(d) => if radio.write_bytes(&d).await.is_err() { break },
+                            None => break,
+                        },
+                    }
+                }
+                // Dropping the terminal closes the circuit, behind what it
+                // has sent.
+            });
+            Ok(ferrite_mailbox::OnwardLink { from, to })
+        })
+    }
 }
 
 impl RadioTerminal {
@@ -662,6 +703,10 @@ impl Driver {
                 _ = save.tick() => self.save_routes(jiff::Timestamp::now().as_second()),
                 Some(()) = broadcasts.recv() => self.requested_broadcast().await,
                 () = stopped(&mut stop) => {
+                    // Each far end is told, so none keeps a session this node
+                    // has forgotten (LinBPQ joins the next connect to it).
+                    let outs = self.node.abort_all(Instant::now());
+                    self.on_node(outs).await;
                     self.save_routes(jiff::Timestamp::now().as_second());
                     return;
                 }

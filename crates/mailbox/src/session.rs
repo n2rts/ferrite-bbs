@@ -42,6 +42,9 @@ pub struct Context {
     /// The NET/ROM node table, as last published by the node (empty without
     /// one). Shown by the `NODES` command.
     pub nodes: Mutex<Vec<NodeInfo>>,
+    /// Circuits out through the node, for `C`: set by whatever runs the
+    /// node, once it has started (none without one).
+    pub onward: Mutex<Option<Arc<dyn crate::Onward>>>,
     pub idle_timeout: Duration,
     /// Convers chat, for `CONV`.
     pub chat: Option<Arc<ferrite_convers::Hub>>,
@@ -67,6 +70,7 @@ impl Context {
             config: Live::new(config),
             online: Mutex::new(BTreeMap::new()),
             nodes: Mutex::new(Vec::new()),
+            onward: Mutex::new(None),
             idle_timeout: Duration::from_secs(30 * 60),
             chat: None,
             isolated: false,
@@ -669,6 +673,7 @@ impl<'a> Session<'a> {
             "KU" => self.unkill(t, rest).await?,
             // As JNOS: N is the node list; a name is registered with NAME.
             "N" | "NODES" => self.nodes(t, rest).await?,
+            "C" | "CONNECT" => self.connect(t, rest).await?,
             "NR" | "NROUTE" => self.neighbors(t).await?,
             "NAME" => self.register(t, Some(rest).filter(|r| !r.is_empty()), None, None).await?,
             "NH" => self.register(t, None, Some(rest), None).await?,
@@ -749,7 +754,7 @@ impl<'a> Session<'a> {
              KU n            undo a kill made this session\n\
              NAME name  NH bbs  NE email   register your name, home BBS, email\n\
              X               expert mode on/off\n\
-             N [node]  NR    the NET/ROM nodes (or the routes to one), the neighbors\n\
+             N [node] NR C n NET/ROM nodes (routes to one), neighbors; C connects to one\n\
              I  M  ML [n]    info, who's on now, who has been on\n\
              AN              areas with unread mail\n\
              XM [n|AUTO]     lines per page (0 for no paging); also PAGE\n\
@@ -2038,6 +2043,71 @@ impl<'a> Session<'a> {
         } else {
             t.write_text("No such user.\n").await
         }
+    }
+
+    // ---- onward connections ----
+
+    /// `C node`: a NET/ROM circuit to another node, from this user's call,
+    /// joined to the session until either end disconnects.
+    async fn connect<T: Terminal>(&self, t: &mut T, rest: &str) -> io::Result<()> {
+        let want = rest.split_whitespace().next().unwrap_or_default();
+        if want.is_empty() {
+            return t.write_text("Usage: C node (a call or alias from N)\n").await;
+        }
+        if self.cx.isolated {
+            return t.write_text("Connecting out is off while this station is isolated.\n").await;
+        }
+        // The circuit carries the user's call onto the network: only an
+        // account that may send, with a callsign for a login.
+        if !crate::access::may_send(&self.user) {
+            return t.write_text("This account can't connect out.\n").await;
+        }
+        let Ok(call) = self.user.login.parse::<Callsign>() else {
+            return t.write_text("Connecting out needs a callsign account.\n").await;
+        };
+        let onward = self.cx.onward.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(onward) = onward else {
+            return t.write_text("There's no NET/ROM node here.\n").await;
+        };
+        // An alias from the node table, or a call as given.
+        let dest = self
+            .cx
+            .nodes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|n| n.alias.eq_ignore_ascii_case(want) || n.call.eq_ignore_ascii_case(want))
+            .map(|n| n.call.clone())
+            .unwrap_or_else(|| want.to_ascii_uppercase());
+        let user = call.base().to_string();
+        tracing::info!(
+            event = "mailbox.connect", user = %self.user.login, target = %dest,
+            "mailbox: connecting out",
+        );
+        t.write_text(&format!("Trying {dest}...\n")).await?;
+        let started = std::time::Instant::now();
+        let mut link = match onward.connect(&user, &dest).await {
+            Ok(link) => link,
+            Err(e) => {
+                tracing::info!(
+                    event = "mailbox.connect_failed", user = %self.user.login, target = %dest,
+                    error = %e, "mailbox: connecting out failed",
+                );
+                return t.write_text(&format!("{dest}: {e}\n")).await;
+            }
+        };
+        t.write_text(&format!("Connected to {dest}. Disconnect there to come back.\n")).await?;
+        t.suspend_paging(true);
+        let relayed = crate::onward::relay(t, &mut link).await;
+        t.suspend_paging(false);
+        drop(link);
+        tracing::info!(
+            event = "mailbox.connect_ended", user = %self.user.login, target = %dest,
+            outcome = if relayed.is_ok() { "ok" } else { "failed" },
+            duration_ms = started.elapsed().as_millis() as u64, "mailbox: connection out ended",
+        );
+        relayed?;
+        t.write_text(&format!("\nBack at {}.\n", self.cx.own())).await
     }
 
     // ---- gateways ----

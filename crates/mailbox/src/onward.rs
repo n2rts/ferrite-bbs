@@ -1,0 +1,104 @@
+//! Onward connections from the BBS prompt (`C`): a NET/ROM circuit through
+//! this station's node to another node, joined to the user's session until
+//! either end disconnects, as JNOS's `C` does.
+//!
+//! The mailbox doesn't know the node: whatever runs one (the daemon) gives
+//! the [`Context`](crate::Context) an [`Onward`], and the circuit arrives as
+//! bytes each way.
+
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+
+use tokio::sync::mpsc;
+
+use crate::Terminal;
+
+/// A circuit being opened.
+pub type Connecting<'a> = Pin<Box<dyn Future<Output = io::Result<OnwardLink>> + Send + 'a>>;
+
+/// Circuits out, from whatever runs the node.
+pub trait Onward: Send + Sync + std::fmt::Debug {
+    /// Opens a circuit from `user` (a callsign) to the node `dest` (its call
+    /// with SSID), waiting until it connects or fails.
+    fn connect(&self, user: &str, dest: &str) -> Connecting<'_>;
+}
+
+/// An open circuit, as bytes each way.
+#[derive(Debug)]
+pub struct OnwardLink {
+    /// What the far end sends; closed once the circuit has.
+    pub from: mpsc::Receiver<Vec<u8>>,
+    /// What goes to the far end. Dropping it closes the circuit.
+    pub to: mpsc::Sender<Vec<u8>>,
+}
+
+/// Joins `t` to `link` until either end closes, or nothing passes either
+/// way for [`IDLE`](crate::gateway::IDLE). Each line the user types goes
+/// with a CR, the packet line ending; what comes back has its line endings
+/// made the terminal's. Prompts without one (`bbs>`) show as they arrive.
+pub async fn relay<T: Terminal + ?Sized>(t: &mut T, link: &mut OnwardLink) -> io::Result<()> {
+    let mut lines = Lines::default();
+    loop {
+        tokio::select! {
+            data = link.from.recv() => {
+                let Some(data) = data else { return Ok(()) };
+                let out = lines.feed(&data);
+                if !out.is_empty() {
+                    t.write_raw(&out).await?;
+                }
+            }
+            // Cancel-safe, as Terminal requires: a partial line survives the
+            // far end's data arriving first.
+            line = t.read_line_bytes() => {
+                let Some(mut line) = line? else { return Ok(()) };
+                line.push(b'\r');
+                if link.to.send(line).await.is_err() {
+                    return Ok(());
+                }
+            }
+            () = tokio::time::sleep(crate::gateway::IDLE) => return Ok(()),
+        }
+    }
+}
+
+/// The far end's CR, CR LF, or LF as CR LF, which is what
+/// [`Terminal::write_raw`] takes, across chunks.
+#[derive(Debug, Default)]
+struct Lines {
+    after_cr: bool,
+}
+
+impl Lines {
+    fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(bytes.len() + 8);
+        for &b in bytes {
+            match b {
+                b'\r' => {
+                    out.extend_from_slice(b"\r\n");
+                    self.after_cr = true;
+                }
+                b'\n' if self.after_cr => self.after_cr = false,
+                b'\n' => out.extend_from_slice(b"\r\n"),
+                _ => {
+                    self.after_cr = false;
+                    out.push(b);
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Lines;
+
+    #[test]
+    fn line_endings_across_chunks() {
+        let mut l = Lines::default();
+        assert_eq!(l.feed(b"one\rtwo\r"), b"one\r\ntwo\r\n");
+        assert_eq!(l.feed(b"\nthree\r\n"), b"three\r\n", "an LF that ends a CR in the last chunk");
+        assert_eq!(l.feed(b"four\nq2xyz> "), b"four\r\nq2xyz> ", "bare LF; a prompt as it is");
+    }
+}

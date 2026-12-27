@@ -121,6 +121,9 @@ login.failed
 login.failed_repeats
 login.store_unavailable
 mailbox.b1_over_telnet
+mailbox.connect
+mailbox.connect_ended
+mailbox.connect_failed
 mailbox.copied
 mailbox.gateway_failed
 mailbox.gateway_finger

@@ -9,6 +9,7 @@ pub mod auth;
 mod chat;
 pub mod deliver;
 pub mod gateway;
+pub mod onward;
 pub mod paging;
 pub mod session;
 pub mod terminal;
@@ -16,6 +17,7 @@ pub mod totp;
 pub mod wp;
 
 pub use deliver::{Filed, Post, PostError, PostRules, Posted, post, post_all};
+pub use onward::{Onward, OnwardLink};
 pub use session::{Context, Ended, Identity, NodeInfo, SID, SID_B1, run};
 pub use terminal::Terminal;
 

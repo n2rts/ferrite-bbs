@@ -214,6 +214,9 @@ pub async fn run_until(
         )
         .await
     };
+    if let Some(n) = &node {
+        *mailbox.onward.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(n.clone()));
+    }
     let (kick_tx, kick_rx) = tokio::sync::mpsc::channel(4);
     registry.set_kick(kick_tx);
     let sched = forward::Scheduler {
