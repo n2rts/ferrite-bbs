@@ -32,8 +32,12 @@ impl Code {
 pub enum Mode {
     /// Every listener up, the store and every background worker running.
     Ready,
-    /// Mail waiting for a partner, by how long the oldest has waited.
+    /// Mail waiting for a partner, or as internet mail, by how long the
+    /// oldest has waited.
     Partners,
+    /// Mail held for the sysop to decide (held by a rule, or for a reason
+    /// this version doesn't know), by how long the earliest has waited.
+    Held,
     /// Each AXIP link's neighbor, by how long since it was last heard.
     Links,
     /// The convers host link, by how long it has been down.
@@ -110,6 +114,7 @@ pub fn evaluate(mode: Mode, r: &StatusReport, now: jiff::Timestamp, limits: Limi
     match mode {
         Mode::Ready => ready(r),
         Mode::Partners => partners(r, now, limits.warn.unwrap_or(120), limits.crit.unwrap_or(360)),
+        Mode::Held => held(r, now, limits.warn.unwrap_or(1440), limits.crit.unwrap_or(4320)),
         Mode::Links => links(r, now, limits.warn.unwrap_or(60), limits.crit.unwrap_or(180)),
         Mode::Convers => convers(r, now, limits.warn.unwrap_or(15), limits.crit.unwrap_or(60)),
         Mode::Aprs => aprs(r, now, limits.warn.unwrap_or(15), limits.crit.unwrap_or(60)),
@@ -185,7 +190,14 @@ fn partners(r: &StatusReport, now: jiff::Timestamp, warn: u64, crit: u64) -> Out
     let mut code = Code::Ok;
     let mut parts = Vec::new();
     let mut perf = Vec::new();
-    for p in &r.partners {
+    // Internet mail waits in its own queue, judged the same way.
+    let smtp = r.smtp_queue.as_ref().map(|q| crate::registry::PartnerInfo {
+        call: "SMTP".into(),
+        queued: q.queued,
+        waiting_since: q.waiting_since,
+        ..Default::default()
+    });
+    for p in r.partners.iter().chain(smtp.iter()) {
         perf.push(format!("{}={}", label(&format!("{}_queued", p.call)), p.queued));
         if p.queued == 0 {
             continue;
@@ -209,12 +221,48 @@ fn partners(r: &StatusReport, now: jiff::Timestamp, warn: u64, crit: u64) -> Out
         code = code.max(Code::Warning);
         parts.push(format!("queue counts can't be read: {e}"));
     }
-    let text = match (r.partners.is_empty(), parts.is_empty()) {
+    let text = match (r.partners.is_empty() && smtp.is_none(), parts.is_empty()) {
         (true, _) => "no forwarding partners".to_string(),
+        (false, true) if smtp.is_some() => {
+            format!("nothing waiting for {} partner(s) or as internet mail", r.partners.len())
+        }
         (false, true) => format!("nothing waiting for {} partner(s)", r.partners.len()),
         (false, false) => parts.join("; "),
     };
     Outcome { code, text, perf }
+}
+
+/// Holds that wait for the sysop: a rule's, or one this version doesn't
+/// know. Old bulletins held for age (an import brings many), loops, and the
+/// sysop's own holds are counted but never alarm.
+const DECIDE: &[&str] = &["rule", "other"];
+
+fn held(r: &StatusReport, now: jiff::Timestamp, warn: u64, crit: u64) -> Outcome {
+    let waiting: Vec<_> = r.held.iter().filter(|h| DECIDE.contains(&h.reason.as_str())).collect();
+    let count: i64 = waiting.iter().map(|h| h.count).sum();
+    let oldest = waiting.iter().filter_map(|h| h.oldest).min();
+    let perf = r.held.iter().map(|h| format!("{}={}", label(&h.reason), h.count)).collect();
+    let others: Vec<String> = r
+        .held
+        .iter()
+        .filter(|h| !DECIDE.contains(&h.reason.as_str()))
+        .map(|h| format!("{} {}", h.reason, h.count))
+        .collect();
+    let also = if others.is_empty() {
+        String::new()
+    } else {
+        format!(" (also held: {})", others.join(", "))
+    };
+    if count == 0 {
+        return Outcome { code: Code::Ok, text: format!("nothing held for the sysop{also}"), perf };
+    }
+    let (code, waited) = match oldest {
+        Some(t) => {
+            (by_age(age(now, t), warn, crit), format!(", the earliest {} ago", span(age(now, t))))
+        }
+        None => (Code::Ok, String::new()),
+    };
+    Outcome { code, text: format!("{count} held for the sysop{waited}{also}"), perf }
 }
 
 fn links(r: &StatusReport, now: jiff::Timestamp, warn: u64, crit: u64) -> Outcome {
@@ -435,6 +483,49 @@ mod tests {
         let tight = Limits { warn: Some(10), crit: Some(20), window: None };
         r.partners[0].waiting_since = Some(ago(15 * 60));
         assert_eq!(evaluate(Mode::Partners, &r, now(), tight).code, Code::Warning);
+    }
+
+    #[test]
+    fn internet_mail_waits_like_a_partner() {
+        let mut r = report();
+        r.smtp_queue = Some(QueueInfo { queued: 0, waiting_since: None });
+        assert_eq!(
+            run(Mode::Partners, &r).text,
+            "nothing waiting for 0 partner(s) or as internet mail"
+        );
+        r.smtp_queue = Some(QueueInfo { queued: 2, waiting_since: Some(ago(4 * 3600)) });
+        let o = run(Mode::Partners, &r);
+        assert_eq!(o.code, Code::Warning);
+        assert!(o.text.starts_with("SMTP 2 queued, oldest waiting 4h 0m"), "{}", o.text);
+    }
+
+    /// Held mail alarms only when it waits for a decision: an import's
+    /// thousand old bulletins held for age never do.
+    #[test]
+    fn held_for_the_sysop() {
+        let mut r = report();
+        assert_eq!(run(Mode::Held, &r).text, "nothing held for the sysop");
+        let held = |reason: &str, count, secs| HeldInfo {
+            reason: reason.into(),
+            count,
+            oldest: Some(ago(secs)),
+        };
+        r.held.push(held("age", 948, 400 * 86_400));
+        r.held.push(held("loop", 2, 3 * 86_400));
+        let o = run(Mode::Held, &r);
+        assert_eq!(o.code, Code::Ok);
+        assert_eq!(o.text, "nothing held for the sysop (also held: age 948, loop 2)");
+        r.held.push(held("rule", 1, 3600));
+        let o = run(Mode::Held, &r);
+        assert_eq!(o.code, Code::Ok, "an hour: not yet");
+        assert!(o.text.starts_with("1 held for the sysop, the earliest 1h 0m ago"), "{}", o.text);
+        r.held[2] = held("rule", 1, 2 * 86_400);
+        assert_eq!(run(Mode::Held, &r).code, Code::Warning);
+        r.held.push(held("other", 1, 4 * 86_400));
+        let o = run(Mode::Held, &r);
+        assert_eq!(o.code, Code::Critical);
+        assert!(o.text.starts_with("2 held for the sysop, the earliest 4d 0h ago"), "{}", o.text);
+        assert!(o.perf.contains(&"'age'=948".to_string()), "{:?}", o.perf);
     }
 
     #[test]

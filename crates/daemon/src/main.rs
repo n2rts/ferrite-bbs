@@ -1411,6 +1411,18 @@ fn print_status(r: &StatusReport) {
             println!("aprs-is    DOWN to {}{since}: {why}", a.server);
         }
     }
+    if let Some(q) = &r.smtp_queue {
+        let waiting = match q.waiting_since.filter(|_| q.queued > 0) {
+            Some(t) => format!("  (oldest waiting since {t})"),
+            None => String::new(),
+        };
+        println!("smtp       queued {:>4}  internet mail{waiting}", q.queued);
+    }
+    if !r.held.is_empty() {
+        let held: Vec<String> =
+            r.held.iter().map(|h| format!("{} {}", h.reason, h.count)).collect();
+        println!("held       {} (`LH` lists them)", held.join(", "));
+    }
     let errors: Vec<String> = r
         .events
         .iter()

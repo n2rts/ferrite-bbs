@@ -324,7 +324,10 @@ async fn publish(
     registry: &crate::registry::Registry,
 ) -> Result<(), String> {
     registry.reconcile_partners(partners);
-    let counts = match store.read(|s| s.forward_waiting()).await {
+    let (counts, held) = match store
+        .read(|s| Ok::<_, ferrite_store::StoreError>((s.forward_waiting()?, s.held_summary()?)))
+        .await
+    {
         Ok(Ok(c)) => c,
         Ok(Err(e)) => return Err(format!("reading queue counts: {e}")),
         Err(_) => return Err("the store isn't running".into()),
@@ -340,6 +343,20 @@ async fn publish(
             info.connect = connect.clone();
         });
     }
+    let at = |t: Option<i64>| t.and_then(|t| jiff::Timestamp::from_second(t).ok());
+    let smtp = counts.iter().find(|(q, ..)| q == ferrite_routing::SMTP_QUEUE).map_or_else(
+        Default::default,
+        |(_, n, t)| crate::registry::QueueInfo { queued: *n, waiting_since: at(*t) },
+    );
+    let held = held
+        .into_iter()
+        .map(|(reason, count, oldest)| crate::registry::HeldInfo {
+            reason,
+            count,
+            oldest: at(oldest),
+        })
+        .collect();
+    registry.set_queue_and_held(smtp, held);
     Ok(())
 }
 

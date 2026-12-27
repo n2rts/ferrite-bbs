@@ -941,6 +941,20 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Held filings, live ones only, by reason (`age`, `loop`, `rule`,
+    /// `manual`, `other`): how many, and when the earliest of them arrived
+    /// (unix seconds; none if no row says).
+    pub fn held_summary(&self) -> Result<Vec<(String, i64, Option<i64>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT ma.hold_reason, COUNT(*), MIN(m.received_at)
+             FROM message_areas ma JOIN messages m ON m.id = ma.message_id
+             WHERE ma.hold_reason IS NOT NULL AND ma.killed_at IS NULL
+             GROUP BY ma.hold_reason ORDER BY ma.hold_reason",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn user_by_login(&self, login: &str) -> Result<Option<User>> {
         let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE login = ?1");
         Ok(self.conn.query_row(&sql, [login], user_row).optional()?)

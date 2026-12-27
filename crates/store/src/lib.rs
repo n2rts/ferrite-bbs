@@ -1080,6 +1080,36 @@ mod tests {
     /// The sysop's queue listing: waiting deliveries only, by partner, with
     /// where each is filed (if anywhere live); one message's deliveries in
     /// every state.
+    /// Held filings by reason: how many, and the earliest arrival; killed
+    /// ones and released ones aren't counted.
+    #[test]
+    fn held_mail_is_summed_by_reason() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.transaction(|tx| {
+            let tech = tx.ensure_area("tech", None, AreaKind::Public, true)?;
+            let held = |bid: &str, at: i64| NewMessage { received_at: Some(at), ..msg(bid) };
+            for (bid, at, hold) in [
+                ("1_Q2XYZ", 5000, Hold::Rule("rewrite:9".into())),
+                ("2_Q2XYZ", 3000, Hold::Rule("rewrite:9".into())),
+                ("3_Q2XYZ", 1000, Hold::Age),
+            ] {
+                let m = tx.insert_message(&held(bid, at))?;
+                tx.add_to_area(m, tech, Some(&hold))?;
+            }
+            let gone = tx.insert_message(&held("4_Q2XYZ", 100))?;
+            let uid = tx.add_to_area(gone, tech, Some(&Hold::Rule("x".into())))?;
+            tx.kill(tech, uid)?;
+            let fine = tx.insert_message(&held("5_Q2XYZ", 100))?;
+            tx.add_to_area(fine, tech, None)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            s.held_summary().unwrap(),
+            [("age".to_string(), 1, Some(1000)), ("rule".to_string(), 2, Some(3000))]
+        );
+    }
+
     #[test]
     fn the_queue_is_listed_for_the_sysop() {
         let mut s = Store::open_in_memory().unwrap();

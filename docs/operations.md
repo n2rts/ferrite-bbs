@@ -509,7 +509,8 @@ CRITICAL; one this user may not ask is UNKNOWN (the check is set up wrong).
 | Mode | Watches | Warning, critical (default) |
 |---|---|---|
 | `ready` | every listener up, the store and every background worker running | critical when not |
-| `partners` | mail waiting for each partner, by how long the oldest has waited | 120, 360 minutes |
+| `partners` | mail waiting for each partner, and internet mail (the SMTP queue), by how long the oldest has waited | 120, 360 minutes |
+| `held` | mail held for the sysop to decide (by a rule, or for a reason ferrite doesn't know), by how long the earliest has waited; holds for age, loops, and the sysop's own are counted, not alarmed | 1440, 4320 minutes |
 | `links` | each AXIP link's neighbor, by how long since anything was heard from it | 60, 180 minutes |
 | `convers` | the convers host link, by how long it has been down | 15, 60 minutes |
 | `aprs` | the APRS-IS connection, by how long it has been down | 15, 60 minutes |
@@ -519,7 +520,9 @@ CRITICAL; one this user may not ask is UNKNOWN (the check is set up wrong).
 
 `--warn` and `--crit` change a mode's thresholds. ferrite calls a partner
 only when mail is waiting for it, so a last session hours ago is normal;
-`partners` watches the waiting mail instead. An idle AXIP link shows
+`partners` watches the waiting mail instead. Queue counts and held mail are
+read each forwarding round (`[forward] interval_minutes`), so they can be
+that far behind. An idle AXIP link shows
 `disconnected` in `status`, so `links` goes by when the neighbor was last
 heard (NODES broadcasts at least). `status` shows the same things: when
 each link's neighbor was last heard, how long the oldest mail has waited,

@@ -112,6 +112,32 @@ pub struct StatusReport {
     /// Warnings and errors since the start, by event (`docs/log-events.txt`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<EventInfo>,
+    /// Internet mail waiting to go (the SMTP queue), as of
+    /// `partners_refreshed_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smtp_queue: Option<QueueInfo>,
+    /// Held mail by reason, as of `partners_refreshed_at`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<HeldInfo>,
+}
+
+/// A queue's waiting mail.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueInfo {
+    pub queued: i64,
+    /// When the longest waiting became eligible to go.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_since: Option<jiff::Timestamp>,
+}
+
+/// Held mail with one reason: `age`, `loop`, `rule`, `manual`, or `other`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldInfo {
+    pub reason: String,
+    pub count: i64,
+    /// When the earliest of them arrived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest: Option<jiff::Timestamp>,
 }
 
 /// The convers host link.
@@ -295,6 +321,9 @@ pub struct Registry {
     chat: RwLock<Option<(Arc<ferrite_convers::Hub>, String)>>,
     /// The APRS-IS client's state and server, if it runs.
     aprs: RwLock<Option<(ferrite_aprs::Status, String)>>,
+    /// The SMTP queue and held mail, read with the partners' counts.
+    smtp_queue: RwLock<Option<QueueInfo>>,
+    held: RwLock<Vec<HeldInfo>>,
 }
 
 impl Registry {
@@ -333,7 +362,15 @@ impl Registry {
             ),
             chat: RwLock::new(None),
             aprs: RwLock::new(None),
+            smtp_queue: RwLock::new(None),
+            held: RwLock::new(Vec::new()),
         }
+    }
+
+    /// The SMTP queue and held mail, as the latest refresh read them.
+    pub fn set_queue_and_held(&self, smtp: QueueInfo, held: Vec<HeldInfo>) {
+        *self.smtp_queue.write().unwrap_or_else(|e| e.into_inner()) = Some(smtp);
+        *self.held.write().unwrap_or_else(|e| e.into_inner()) = held;
     }
 
     /// The convers hub whose host link to `target` status reports on.
@@ -676,6 +713,8 @@ impl Registry {
             stopped_workers: self.stopped_workers.read().unwrap_or_else(|e| e.into_inner()).clone(),
             convers: self.convers(),
             aprs: self.aprs(),
+            smtp_queue: self.smtp_queue.read().unwrap_or_else(|e| e.into_inner()).clone(),
+            held: self.held.read().unwrap_or_else(|e| e.into_inner()).clone(),
             events: crate::events::snapshot()
                 .into_iter()
                 .map(|(event, c)| EventInfo {
