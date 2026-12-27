@@ -121,11 +121,12 @@ sending mail.` `XG` is refused there (`XG invalid.`), so it isn't listed.
 | NTS traffic: routing and filing | Verified | Same replay |
 | NTS traffic: `LT`, `L> zip`, `L@ ntsxx` | Implemented | Section 2 |
 | `rewrite`, `alias`, `forward.bbs` | Verified | `translate-jnos`, replayed |
-| `!ng!` (newsgroup) alias targets | Missing | Skipped by the router; local areas and NNTP still work |
+| `!ng!` (newsgroup) alias targets | Retired | Ferrite's NNTP serves the areas as newsgroups (`[nntp]`); the router skips these targets. The station's JNOS posted to a news server it never ran |
 | Holds: loop, age, sysop | Implemented | |
 | White Pages exchange | Implemented | |
 | `mbox haddress`, `mbox register` | Implemented | |
-| `mbox newmail`, `third-party` | Not yet classified | What JNOS does with each needs checking against its documentation |
+| `third-party` | Implemented | JNOS's default (on): any account allowed to send may send anywhere. Off, JNOS's `S` delivers to local accounts only |
+| `mbox newmail` | Partial | JNOS lists the areas with new mail at login; ferrite's greeting gives only new personal mail, and `AN` lists the areas |
 
 ## 5. Forwarding
 
@@ -134,7 +135,7 @@ sending mail.` `XG` is refused there (`XG invalid.`), so it isn't listed.
 | FBB B1, both directions | Verified | Nine captured sessions replayed |
 | MBL/RLI ASCII | Verified | Against JNOS, LinBPQ, LinFBB in the harness |
 | Alternate connect lines | Implemented | |
-| A lost confirmation on a BBS partner | Partial | Logged (`forwarding.unconfirmed`), stays queued; not marked for `forward unresolved` as SMTP's are |
+| A lost confirmation on a BBS partner | Implemented | Logged (`forwarding.unconfirmed`), stays queued, offered again; a partner that has it refuses it by BID, so nothing is lost or doubled. SMTP, with no BID, lists such deliveries for `forward unresolved` instead |
 | Winlink (`mbox winlinkcalls`) | Missing | |
 
 ## 6. Internet mail, news, chat, APRS
@@ -147,7 +148,7 @@ sending mail.` `XG` is refused there (`XG invalid.`), so it isn't listed.
 | NNTP | Implemented | ferrite's own reader |
 | Convers hub link | Implemented | Unverified against a real hub |
 | APRS-IS login, beacons, packet log | Implemented | |
-| `aprs listen`, APRS messaging | Missing | |
+| APRS messaging | Missing | Answering `?PING?` and `?APRST`, acknowledging and keeping messages to the station's call, the `EMAIL` gateway. (`aprs listen` itself starts the APRS-IS client, which `[aprs]` is) |
 
 ## 7. Migration and rollback
 
