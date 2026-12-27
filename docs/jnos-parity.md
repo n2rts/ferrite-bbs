@@ -126,7 +126,7 @@ sending mail.` `XG` is refused there (`XG invalid.`), so it isn't listed.
 | White Pages exchange | Implemented | |
 | `mbox haddress`, `mbox register` | Implemented | |
 | `third-party` | Implemented | JNOS's default (on): any account allowed to send may send anywhere. Off, JNOS's `S` delivers to local accounts only |
-| `mbox newmail` | Partial | JNOS lists the areas with new mail at login; ferrite's greeting gives only new personal mail, and `AN` lists the areas |
+| `mbox newmail` | Implemented | At login, `New mail in:` and the areas with unread mail that came since the last login (held mail aside, only areas the user can read), as JNOS lists them; `AN` lists every area with unread mail |
 
 ## 5. Forwarding
 

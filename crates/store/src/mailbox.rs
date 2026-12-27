@@ -888,6 +888,24 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The areas with mail `user_id` hasn't read that arrived after `since`
+    /// (Unix seconds), held messages aside, by name, with each one's kind:
+    /// what JNOS's `mbox newmail` lists at login.
+    pub fn areas_new_since(&self, user_id: i64, since: i64) -> Result<Vec<(String, AreaKind)>> {
+        let sql = format!(
+            "SELECT a.name, a.kind FROM areas a
+             WHERE EXISTS (SELECT 1 FROM message_areas ma JOIN messages m ON m.id = ma.message_id
+                           WHERE ma.area_id = a.id AND ma.killed_at IS NULL
+                             AND ma.hold_reason IS NULL AND m.received_at > ?2 AND NOT {IS_READ})
+             ORDER BY a.name"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![user_id, since], |r| {
+            Ok((r.get(0)?, AreaKind::from_str(&r.get::<_, String>(1)?)))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Every area with message and unread counts for `user_id`.
     pub fn areas(&self, user_id: i64) -> Result<Vec<AreaSummary>> {
         let sql = format!(

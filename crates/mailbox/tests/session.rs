@@ -1254,3 +1254,42 @@ async fn sent_lists_what_was_sent_and_where_it_went() {
     let (_, out) = session(&cx, &["q1abc", "sysop-pw", &format!("SENT {n}"), "B"]).await;
     assert!(out.contains(&format!("You haven't sent a message {n}.")), "{out}");
 }
+
+/// `mbox newmail`: at login, the areas with mail that came since the last
+/// one and is still unread, as JNOS lists them; a held message doesn't
+/// count, nor an area the user can't read.
+#[tokio::test]
+async fn new_mail_areas_at_login() {
+    let (cx, store) = context(vec![]);
+    store
+        .call(|s| {
+            let now = jiff::Timestamp::now().as_second();
+            let id = s.user_by_login("Q3DEF")?.unwrap().id;
+            s.transaction(|tx| {
+                tx.touch_login(id, now - 3600)?;
+                let tech = tx.ensure_area("tech", Some("Technical"), AreaKind::Public, true)?;
+                let private = tx.ensure_area("q4ghi", None, AreaKind::Private, false)?;
+                let wx = tx.ensure_area("wx", None, AreaKind::Public, true)?;
+                for (area, hold) in
+                    [(tech, None), (private, None), (wx, Some(&ferrite_store::Hold::Manual))]
+                {
+                    let m = tx.insert_message(&ferrite_store::NewMessage {
+                        kind: Some('B'),
+                        received_at: Some(now),
+                        raw: b"Subject: x\r\n\r\nx\r\n".to_vec(),
+                        origin: "test".into(),
+                        ..Default::default()
+                    })?;
+                    tx.add_to_area(m, area, hold)?;
+                }
+                Ok(())
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, out) = session(&cx, &["q3def", "secret-3", "B"]).await;
+    let line =
+        out.lines().find(|l| l.starts_with("New mail in:")).unwrap_or_else(|| panic!("{out}"));
+    assert_eq!(line, "New mail in: tech", "not someone else's mailbox, not held: {out}");
+}

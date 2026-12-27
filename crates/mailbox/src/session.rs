@@ -619,6 +619,20 @@ impl<'a> Session<'a> {
                 write!(hello, ", you have {mine} new message{}", if mine == 1 { "" } else { "s" });
         }
         t.write_text(&format!("{hello}.\n")).await?;
+        // The areas with new mail since the last login, as JNOS's `mbox
+        // newmail` lists them (not on a first login, when all of it is).
+        if let Some(since) = self.user.last_login_at {
+            let uid = self.user.id;
+            let areas = self.read_store(move |s| s.areas_new_since(uid, since)).await?;
+            let names: Vec<String> = areas
+                .into_iter()
+                .filter(|(name, kind)| crate::access::may_read(&self.user, name, *kind))
+                .map(|(name, _)| name)
+                .collect();
+            if !names.is_empty() {
+                t.write_text(&format!("New mail in: {}\n", names.join("  "))).await?;
+            }
+        }
         if let Some(motd) = self.cx.config.get().motd.as_deref().filter(|m| !m.trim().is_empty()) {
             t.write_text(&format!("{}\n", motd.trim_end())).await?;
         }
