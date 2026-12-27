@@ -141,9 +141,12 @@ fn edit(
             Step::Continue
         }
         0x7f | 0x08 if pty => {
-            ferrite_mailbox::terminal::erase_char(line);
-            if show {
-                echo.extend_from_slice(b"\x08 \x08");
+            // Nothing typed: nothing to erase, and the prompt stays.
+            if !line.is_empty() {
+                ferrite_mailbox::terminal::erase_char(line);
+                if show {
+                    echo.extend_from_slice(b"\x08 \x08");
+                }
             }
             Step::Continue
         }
@@ -284,6 +287,10 @@ mod tests {
         let (lines, echo) = run(b"lx\x7f\r", true);
         assert_eq!(lines, vec![Some("l".into())]);
         assert_eq!(echo, "lx\x08 \x08\r\n");
+        // Backspace past the start erases nothing on screen: not the prompt.
+        let (lines, echo) = run(b"\x7f\x08a\x7f\x7f\r", true);
+        assert_eq!(lines, vec![Some(String::new())]);
+        assert_eq!(echo, "a\x08 \x08\r\n");
         let (lines, _) = run(b"r 1\r\n2\n", true);
         assert_eq!(lines, vec![Some("r 1".into()), Some("2".into())], "CRLF is one break");
         let (lines, _) = run("é\x7fa\r".as_bytes(), true);
