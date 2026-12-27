@@ -146,19 +146,34 @@ pub struct PortInfo {
 /// Where a sent message went, in words: each delivery (forwarded to a
 /// partner, emailed, waiting, held, refused) and each area it's filed in.
 fn sent_where(login: &str, filed: &[String], deliveries: &[ferrite_store::DeliveryRow]) -> String {
+    // Partners in the same state go together: "forwarded to Q2XYZ, Q3DEF".
+    let mut by_state: Vec<(&str, Vec<String>)> = Vec::new();
     let mut out: Vec<String> = Vec::new();
     for d in deliveries {
-        let email = d.partner == ferrite_routing::SMTP_QUEUE;
-        let to = if email { "email".to_string() } else { d.partner.clone() };
-        out.push(match (d.state.as_str(), email) {
-            ("sent", true) => "emailed".to_string(),
-            ("sent", false) => format!("forwarded to {to}"),
-            ("held", _) => format!("held for {to}"),
-            ("declined", _) => format!("{to} had it"),
-            ("rejected", _) => format!("refused by {to}"),
-            _ => format!("waiting for {to}"),
-        });
+        if d.partner == ferrite_routing::SMTP_QUEUE {
+            out.push(if d.state == "sent" { "emailed" } else { "waiting to be emailed" }.into());
+            continue;
+        }
+        let state = match d.state.as_str() {
+            "sent" => "forwarded to",
+            "held" => "held for",
+            "declined" => "declined by",
+            "rejected" => "refused by",
+            _ => "waiting for",
+        };
+        match by_state.iter_mut().find(|(s, _)| *s == state) {
+            Some((_, partners)) if !partners.contains(&d.partner) => {
+                partners.push(d.partner.clone())
+            }
+            Some(_) => {}
+            None => by_state.push((state, vec![d.partner.clone()])),
+        }
     }
+    let mut out: Vec<String> = by_state
+        .into_iter()
+        .map(|(state, partners)| format!("{state} {}", partners.join(", ")))
+        .chain(out)
+        .collect();
     for area in filed {
         out.push(if area.eq_ignore_ascii_case(login) {
             "in your mailbox".to_string()
