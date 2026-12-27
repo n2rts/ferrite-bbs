@@ -47,6 +47,13 @@ enum Cmd {
         dest: Address,
         reply: oneshot::Sender<Result<RadioTerminal, String>>,
     },
+    /// A direct AX.25 connection out: from `local` to `dest`, on `port`.
+    ConnectAx25 {
+        local: Address,
+        port: String,
+        dest: Address,
+        reply: oneshot::Sender<Result<RadioTerminal, String>>,
+    },
     /// From a terminal: `epoch` says which use of the circuit slot (or link)
     /// it belongs to, so a late command from an ended session can't reach a
     /// new one in the same place (F76).
@@ -83,6 +90,50 @@ impl NodeHandle {
             _ => Err(io::Error::new(io::ErrorKind::TimedOut, "circuit didn't connect")),
         }
     }
+
+    /// Opens a direct AX.25 connection from `local` to `dest` on the port
+    /// named `port`, waiting up to two minutes for it.
+    pub async fn connect_ax25(
+        &self,
+        local: Address,
+        port: &str,
+        dest: Address,
+    ) -> io::Result<RadioTerminal> {
+        let (reply, wait) = oneshot::channel();
+        let port = port.to_string();
+        self.cmd
+            .send(Cmd::ConnectAx25 { local, port, dest, reply })
+            .await
+            .map_err(|_| io::Error::other("node stopped"))?;
+        match tokio::time::timeout(Duration::from_secs(120), wait).await {
+            Ok(Ok(Ok(t))) => Ok(t),
+            Ok(Ok(Err(e))) => Err(io::Error::other(e)),
+            _ => Err(io::Error::new(io::ErrorKind::TimedOut, "link didn't connect")),
+        }
+    }
+}
+
+/// A terminal's bytes, both ways, for `C`.
+fn onward_link(mut radio: RadioTerminal) -> ferrite_mailbox::OnwardLink {
+    let (from_tx, from) = mpsc::channel::<Vec<u8>>(32);
+    let (to, mut to_rx) = mpsc::channel::<Vec<u8>>(32);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                data = radio.recv_any() => match data {
+                    Some(d) => if from_tx.send(d).await.is_err() { break },
+                    None => break,
+                },
+                out = to_rx.recv() => match out {
+                    Some(d) => if radio.write_bytes(&d).await.is_err() { break },
+                    None => break,
+                },
+            }
+        }
+        // Dropping the terminal closes the circuit (or link), behind what it
+        // has sent.
+    });
+    ferrite_mailbox::OnwardLink { from, to }
 }
 
 /// A NET/ROM circuit, or a direct AX.25 connection's text, as a mailbox
@@ -132,26 +183,22 @@ impl ferrite_mailbox::Onward for NodeHandle {
         Box::pin(async move {
             let user = user.ok_or_else(|| io::Error::other("not a callsign"))?;
             let dest = dest.ok_or_else(|| io::Error::other("not a node's call or alias"))?;
-            let mut radio = NodeHandle::connect(self, user, dest).await?;
-            let (from_tx, from) = mpsc::channel::<Vec<u8>>(32);
-            let (to, mut to_rx) = mpsc::channel::<Vec<u8>>(32);
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        data = radio.recv_any() => match data {
-                            Some(d) => if from_tx.send(d).await.is_err() { break },
-                            None => break,
-                        },
-                        out = to_rx.recv() => match out {
-                            Some(d) => if radio.write_bytes(&d).await.is_err() { break },
-                            None => break,
-                        },
-                    }
-                }
-                // Dropping the terminal closes the circuit, behind what it
-                // has sent.
-            });
-            Ok(ferrite_mailbox::OnwardLink { from, to })
+            Ok(onward_link(NodeHandle::connect(self, user, dest).await?))
+        })
+    }
+
+    /// `C port call`: from the user's call, straight to `dest` on `port`.
+    fn connect_on(
+        &self,
+        user: &str,
+        port: &str,
+        dest: &str,
+    ) -> ferrite_mailbox::onward::Connecting<'_> {
+        let (user, dest, port) = (Address::parse(user), Address::parse(dest), port.to_string());
+        Box::pin(async move {
+            let user = user.ok_or_else(|| io::Error::other("not a callsign"))?;
+            let dest = dest.ok_or_else(|| io::Error::other("not a callsign"))?;
+            Ok(onward_link(NodeHandle::connect_ax25(self, user, &port, dest).await?))
         })
     }
 }
@@ -306,6 +353,9 @@ struct Driver {
     abandoned: HashMap<Chan, Instant>,
     next_epoch: u64,
     connecting: HashMap<u8, (oneshot::Sender<Result<RadioTerminal, String>>, RadioTerminal)>,
+    /// Direct AX.25 connections out, waiting for their link.
+    connecting_links:
+        HashMap<LinkKey, (oneshot::Sender<Result<RadioTerminal, String>>, RadioTerminal)>,
     cmd_tx: mpsc::Sender<Cmd>,
     mailbox: Arc<Context>,
     fwd: Arc<Forwarder>,
@@ -495,6 +545,7 @@ pub async fn start(
         abandoned: HashMap::new(),
         next_epoch: 1,
         connecting: HashMap::new(),
+        connecting_links: HashMap::new(),
         cmd_tx: cmd_tx.clone(),
         mailbox,
         fwd,
@@ -1001,11 +1052,12 @@ impl Driver {
             }
             return;
         }
-        // The node's call, the station's (the mailbox, directly), or the
-        // ttylink call.
+        // The node's call, the station's (the mailbox, directly), the
+        // ttylink call, or the near end of a link opened from here.
         if f.dest != self.node.call
             && !self.mailbox_calls.contains(&f.dest)
             && self.ttylink_call.as_ref() != Some(&f.dest)
+            && !self.links.contains_key(&(f.dest.clone(), f.source.clone()))
         {
             return;
         }
@@ -1079,7 +1131,10 @@ impl Driver {
                 }
                 Event::Connected => {
                     tracing::info!(event = "ax25.link_up", %neighbor, %local, "ax25: link up");
-                    if !node_call && !self.direct.contains_key(key) {
+                    if let Some((reply, t)) = self.connecting_links.remove(key) {
+                        // Ours: its terminal was waiting for it.
+                        let _ = reply.send(Ok(t));
+                    } else if !node_call && !self.direct.contains_key(key) {
                         self.start_direct(key);
                     }
                 }
@@ -1092,6 +1147,9 @@ impl Driver {
                     // if it has one, reads the end and finishes, and the
                     // next link between the same two starts afresh (whether
                     // it carries NET/ROM is its own to show).
+                    if let Some((reply, _)) = self.connecting_links.remove(key) {
+                        let _ = reply.send(Err(why.to_string()));
+                    }
                     self.direct.remove(key);
                     self.closing.remove(key);
                     self.netrom_links.remove(key);
@@ -1349,6 +1407,52 @@ impl Driver {
         });
     }
 
+    /// A direct AX.25 connection out: the link from `local` to `dest` on
+    /// the port named `port`, its terminal handed over once it's up.
+    async fn open_link(
+        &mut self,
+        local: Address,
+        port: &str,
+        dest: Address,
+        reply: oneshot::Sender<Result<RadioTerminal, String>>,
+        now: Instant,
+    ) {
+        let Some(idx) = self.port_names.iter().position(|p| p.eq_ignore_ascii_case(port)) else {
+            let _ = reply.send(Err(format!("there's no port {port}")));
+            return;
+        };
+        // A neighbor is reached on its own port only: moving it would send
+        // its NET/ROM traffic the wrong way.
+        let elsewhere = self.neighbors.iter().any(|(n, _)| *n == dest)
+            && self.port_of.get(&dest).is_some_and(|&i| i != idx);
+        if elsewhere {
+            let _ = reply.send(Err(format!("{dest} is on another port")));
+            return;
+        }
+        let key: LinkKey = (local.clone(), dest.clone());
+        let busy = self.links.get(&key).is_some_and(|l| l.state() != State::Disconnected)
+            || self.direct.contains_key(&key);
+        if busy {
+            let _ = reply.send(Err(format!("already connected to {dest}")));
+            return;
+        }
+        // The port's neighbor's link settings: it's the same path.
+        let params = self
+            .neighbors
+            .iter()
+            .find(|(n, _)| self.port_of.get(n) == Some(&idx))
+            .and_then(|(n, _)| self.link_params.get(n))
+            .copied()
+            .unwrap_or_default();
+        self.port_of.insert(dest.clone(), idx);
+        let t = self.new_terminal(Chan::Link(key.clone()), format!("ax25 {dest} on {port}"));
+        self.connecting_links.insert(key.clone(), (reply, t));
+        let link =
+            self.links.entry(key.clone()).or_insert_with(|| Link::new(local, dest.clone(), params));
+        let evs = link.connect(now);
+        self.on_link_events(&key, evs).await;
+    }
+
     async fn on_cmd(&mut self, cmd: Cmd) {
         let now = Instant::now();
         match cmd {
@@ -1362,6 +1466,9 @@ impl Driver {
                     let _ = reply.send(Err(e.to_string()));
                 }
             },
+            Cmd::ConnectAx25 { local, port, dest, reply } => {
+                self.open_link(local, &port, dest, reply, now).await
+            }
             Cmd::Send { chan, epoch, data } => {
                 let current = self.current(&chan, epoch);
                 match chan {
@@ -1540,6 +1647,7 @@ mod tests {
             abandoned: HashMap::new(),
             next_epoch: 1,
             connecting: HashMap::new(),
+            connecting_links: HashMap::new(),
             cmd_tx,
             mailbox,
             fwd,
@@ -1982,6 +2090,68 @@ mod tests {
         pump(&mut d, &mut cmds).await;
         let got = heard(&peer).await;
         assert!(got.iter().any(is(Unnumbered::Disc)), "disconnected: {got:?}");
+    }
+
+    /// A direct AX.25 connection out (`connect = "ax25 PORT CALL"`, `C port
+    /// call`): SABM to the far end on the named port, the terminal once it
+    /// answers UA, its text both ways, and a disconnect when the terminal
+    /// goes, once what it sent is acknowledged.
+    #[tokio::test]
+    async fn a_direct_connection_out() {
+        let (bbs, far) = (Address::parse("Q1ABC").unwrap(), Address::parse("Q2XYZ").unwrap());
+        let (mut d, mut cmds, peer) = direct(&far).await;
+        d.port_names.push("TO-Q2".into());
+        let (reply, mut wait) = oneshot::channel();
+        let open =
+            Cmd::ConnectAx25 { local: bbs.clone(), port: "to-q2".into(), dest: far.clone(), reply };
+        d.on_cmd(open).await;
+        let got = heard(&peer).await;
+        let sabm = got.iter().find(|f| is(Unnumbered::Sabm)(f)).expect("SABM");
+        assert_eq!((sabm.dest.clone(), sabm.source.clone()), (far.clone(), bbs.clone()));
+        assert!(wait.try_recv().is_err(), "not before the far end answers");
+
+        let ua = Control::U { kind: Unnumbered::Ua, pf: true };
+        d.on_frame(0, frame(&bbs, &far, ua, b"")).await;
+        let mut t = wait.await.unwrap().expect("connected");
+        let i = Control::I { ns: 0, nr: 0, poll: false };
+        d.on_frame(0, frame(&bbs, &far, i, b"[JNOS-2.0r-rc-B1FHIM$]\r")).await;
+        assert_eq!(t.read_line().await.unwrap().as_deref(), Some("[JNOS-2.0r-rc-B1FHIM$]"));
+        t.write_text("B\n").await.unwrap();
+        pump(&mut d, &mut cmds).await;
+        let got = heard(&peer).await;
+        assert_eq!(text(&got).0, "B\r", "{got:?}");
+
+        drop(t);
+        pump(&mut d, &mut cmds).await;
+        let rr = Control::S { kind: ferrite_ax25::Supervisory::Rr, nr: 1, pf: false };
+        d.on_frame(0, frame(&bbs, &far, rr, b"")).await;
+        tokio::time::sleep(ABANDON_GRACE + Duration::from_millis(100)).await;
+        pump(&mut d, &mut cmds).await;
+        let got = heard(&peer).await;
+        assert!(got.iter().any(is(Unnumbered::Disc)), "disconnected: {got:?}");
+    }
+
+    /// Connections out that can't be made: no such port, and a neighbor on
+    /// a port that isn't its own.
+    #[tokio::test]
+    async fn a_direct_connection_out_is_refused_when_it_should_be() {
+        let far = Address::parse("Q2XYZ-7").unwrap();
+        let (mut d, _cmds, _peer) = direct(&far).await;
+        d.port_names.push("TO-Q2".into());
+        d.neighbors.push((far.clone(), "QXYZ".into()));
+        let ask = |port: &str, dest: &Address| {
+            let (reply, wait) = oneshot::channel();
+            let local = Address::parse("Q1ABC").unwrap();
+            (Cmd::ConnectAx25 { local, port: port.into(), dest: dest.clone(), reply }, wait)
+        };
+        let (cmd, wait) = ask("NOPE", &far);
+        d.on_cmd(cmd).await;
+        assert_eq!(wait.await.unwrap().unwrap_err(), "there's no port NOPE");
+        d.ports.push(d.ports[0].clone());
+        d.port_names.push("OTHER".into());
+        let (cmd, wait) = ask("OTHER", &far);
+        d.on_cmd(cmd).await;
+        assert_eq!(wait.await.unwrap().unwrap_err(), "Q2XYZ-7 is on another port");
     }
 
     /// The ttylink call (JNOS's `ax25 ttycall`): there's no console, so the

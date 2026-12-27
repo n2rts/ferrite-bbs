@@ -215,8 +215,9 @@ guest_login = true
 
 [netrom]
 # The NET/ROM node. Partners reached by NET/ROM use `connect = "netrom CALL-n"`
-# in routes.toml; incoming circuits get the mailbox, and BBS accounts that send
-# a SID are forwarded with.
+# in routes.toml (or `"ax25 PORT CALL"`, straight over AX.25 on one of the
+# [[axip]] ports); incoming circuits get the mailbox, and BBS accounts that
+# send a SID are forwarded with.
 # call = "Q1ABC-7"
 # alias = "QABC"
 # Direct AX.25 connections to the station's call are the mailbox; so are

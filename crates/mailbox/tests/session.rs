@@ -1025,6 +1025,16 @@ struct FarNode {
 }
 
 impl ferrite_mailbox::Onward for FarNode {
+    fn connect_on(
+        &self,
+        user: &str,
+        port: &str,
+        dest: &str,
+    ) -> ferrite_mailbox::onward::Connecting<'_> {
+        self.asked.lock().unwrap().push((user.into(), format!("{port} {dest}")));
+        Box::pin(async { Err(io::Error::other("no answer on that port")) })
+    }
+
     fn connect(&self, user: &str, dest: &str) -> ferrite_mailbox::onward::Connecting<'_> {
         self.asked.lock().unwrap().push((user.into(), dest.into()));
         let reachable = dest != "Q5JKL-7";
@@ -1178,4 +1188,19 @@ async fn registration_asks_and_white_pages_only_suggests() {
     assert!(out.contains("Your home BBS, MY HOME, isn't a BBS address."), "{out}");
     assert!(out.contains("Please register your home BBS: NH <its call>."), "{out}");
     assert!(out.contains("White Pages lists your home BBS as Q2XYZ.#NJ.USA.NOAM"), "{out}");
+}
+
+/// `C port call`: straight over AX.25 on a port, from the user's call, the
+/// call as given (no alias lookup); what the node says when it can't, the
+/// user is told.
+#[tokio::test]
+async fn connect_on_a_port() {
+    let (cx, _) = context(vec![]);
+    let node = Arc::new(FarNode::default());
+    *cx.onward.lock().unwrap() = Some(node.clone());
+    let (_, out) = session(&cx, &["q3def", "secret-3", "C TO-Q2 q5jkl", "C a b c", "B"]).await;
+    assert_eq!(node.asked.lock().unwrap().as_slice(), [("Q3DEF".into(), "TO-Q2 Q5JKL".into())]);
+    assert!(out.contains("Trying Q5JKL on TO-Q2..."), "{out}");
+    assert!(out.contains("Q5JKL: no answer on that port"), "{out}");
+    assert!(out.contains("or C port call"), "three words: the usage: {out}");
 }

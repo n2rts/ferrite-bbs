@@ -413,7 +413,7 @@ async fn call_partner_in_session(
         match open_link(fwd, node, p, c, round).await {
             Ok(link) => {
                 let (local, remote) = match &link {
-                    Link::Netrom(_) => (fwd.station.callsign.base().to_string(), c.to_string()),
+                    Link::Radio(_) => (fwd.station.callsign.base().to_string(), c.to_string()),
                     Link::Tcp { stream, .. } => (
                         stream.local_addr().map(|a| a.to_string()).unwrap_or_default(),
                         stream.peer_addr().map(|a| a.to_string()).unwrap_or_default(),
@@ -445,9 +445,10 @@ async fn call_partner_in_session(
     Err(std::io::Error::new(kind, failed.join("; ")))
 }
 
-/// A connection made to a partner, not yet logged in.
+/// A connection made to a partner, not yet logged in: over radio (a NET/ROM
+/// circuit or an AX.25 link), or TCP.
 enum Link {
-    Netrom(crate::node::RadioTerminal),
+    Radio(crate::node::RadioTerminal),
     Tcp { raw: bool, stream: TcpStream, addr: String, login: ForwardLogin },
 }
 
@@ -459,13 +460,21 @@ async fn open_link(
     c: &str,
     round: &crate::reload::ForwardSettings,
 ) -> std::io::Result<Link> {
+    if let Some((port, dest)) = ax25_target(c) {
+        let node = node.ok_or_else(|| {
+            std::io::Error::other("ax25 connect, but no node (and so no ports) is configured")
+        })?;
+        let local =
+            ferrite_ax25::Address::new(fwd.station.callsign.base(), 0).expect("station call");
+        return Ok(Link::Radio(node.connect_ax25(local, &port, dest).await?));
+    }
     if let Some(dest) = netrom_target(c) {
         let node = node.ok_or_else(|| {
             std::io::Error::other("netrom connect, but no NET/ROM node is configured")
         })?;
         let user =
             ferrite_ax25::Address::new(fwd.station.callsign.base(), 0).expect("station call");
-        return Ok(Link::Netrom(node.connect(user, dest).await?));
+        return Ok(Link::Radio(node.connect(user, dest).await?));
     }
     let (raw, addr) =
         ip_target(c).ok_or_else(|| std::io::Error::other("no usable connect string"))?;
@@ -488,7 +497,7 @@ async fn run_link(
     link: Link,
 ) -> std::io::Result<ferrite_fwd::Summary> {
     match link {
-        Link::Netrom(mut t) => fwd.call(&mut t, &p.call.to_uppercase()).await,
+        Link::Radio(mut t) => fwd.call(&mut t, &p.call.to_uppercase()).await,
         Link::Tcp { raw: true, stream, addr, login } => {
             call_raw(fwd, p, stream, &addr, &login).await
         }
@@ -512,6 +521,20 @@ async fn due(store: &StoreHandle, p: &Partner) -> Result<(), String> {
         Ok(Ok(false)) => Err("nothing queued".into()),
         _ => Err("store unavailable".into()),
     }
+}
+
+/// `ax25 PORT CALL`: the partner's BBS, straight over AX.25 on one of the
+/// node's `[[axip]]` ports.
+fn ax25_target(c: &str) -> Option<(String, ferrite_ax25::Address)> {
+    let mut w = c.split_whitespace();
+    if !w.next()?.eq_ignore_ascii_case("ax25") {
+        return None;
+    }
+    let (port, call) = (w.next()?, w.next()?);
+    if w.next().is_some() {
+        return None;
+    }
+    Some((port.to_string(), ferrite_ax25::Address::parse(call)?))
 }
 
 /// `netrom CALL-n`: the partner's node.
@@ -549,15 +572,16 @@ fn ip_target(c: &str) -> Option<(bool, String)> {
 /// How the scheduler reaches `p`, for `check-config`: for each connect
 /// line in order, `Ok` with a description or `Err` with what's wrong. None
 /// means it waits to be called. `login` is whether the secrets file has a
-/// login for it; `node` whether `[netrom]` is configured; `source` is
-/// `[forward] source`.
+/// login for it; `node` whether `[netrom]` is configured; `ports` the
+/// `[[axip]]` ports' names; `source` is `[forward] source`.
 pub fn describe_connect(
     p: &Partner,
     login: bool,
     node: bool,
+    ports: &[String],
     source: Option<std::net::IpAddr>,
 ) -> Vec<Result<String, String>> {
-    p.connects().map(|c| describe_one(p, c, login, node, source)).collect()
+    p.connects().map(|c| describe_one(p, c, login, node, ports, source)).collect()
 }
 
 fn describe_one(
@@ -565,8 +589,18 @@ fn describe_one(
     c: &str,
     login: bool,
     node: bool,
+    ports: &[String],
     source: Option<std::net::IpAddr>,
 ) -> Result<String, String> {
+    if let Some((port, dest)) = ax25_target(c) {
+        return if !node {
+            Err(format!("connect = {c:?} needs [netrom], which isn't configured"))
+        } else if !ports.iter().any(|p| p.eq_ignore_ascii_case(&port)) {
+            Err(format!("connect = {c:?}: there's no [[axip]] port {port}"))
+        } else {
+            Ok(format!("AX.25 to {dest} on {port}"))
+        };
+    }
     if let Some(dest) = netrom_target(c) {
         return if node {
             Ok(format!("NET/ROM to {dest}"))
@@ -591,7 +625,7 @@ fn describe_one(
         };
     }
     Err(format!(
-        "connect = {c:?} isn't understood: use \"telnet host:port\", \"tcp host:port\" or \"netrom CALL-n\""
+        "connect = {c:?} isn't understood: use \"telnet host:port\", \"tcp host:port\", \"netrom CALL-n\" or \"ax25 PORT CALL\""
     ))
 }
 
@@ -780,6 +814,32 @@ pub async fn expiry(
 #[cfg(test)]
 mod tests {
     use super::expiry_due;
+
+    /// `ax25 PORT CALL`: a port and the partner's call, nothing else; and
+    /// check-config says where it goes, or what's wrong.
+    #[test]
+    fn the_ax25_connect_line() {
+        let call = |s: &str| ferrite_ax25::Address::parse(s).unwrap();
+        assert_eq!(super::ax25_target("ax25 TO-Q2 Q2XYZ"), Some(("TO-Q2".into(), call("Q2XYZ"))));
+        assert_eq!(
+            super::ax25_target("AX25  TO-Q2  q2xyz-4"),
+            Some(("TO-Q2".into(), call("Q2XYZ-4")))
+        );
+        assert_eq!(super::ax25_target("ax25 TO-Q2"), None);
+        assert_eq!(super::ax25_target("ax25 TO-Q2 Q2XYZ extra"), None);
+        assert_eq!(super::ax25_target("netrom Q2XYZ-7"), None);
+        let p = ferrite_routing::Partner {
+            call: "Q2XYZ".into(),
+            connect: vec!["ax25 TO-Q2 Q2XYZ".into(), "ax25 TO-Q9 Q2XYZ".into()],
+            ..Default::default()
+        };
+        let ports = ["TO-Q2".to_string()];
+        let ways = super::describe_connect(&p, false, true, &ports, None);
+        assert_eq!(ways[0].as_deref(), Ok("AX.25 to Q2XYZ on TO-Q2"));
+        assert!(ways[1].as_ref().unwrap_err().contains("no [[axip]] port TO-Q9"), "{ways:?}");
+        let ways = super::describe_connect(&p, false, false, &ports, None);
+        assert!(ways[0].as_ref().unwrap_err().contains("needs [netrom]"), "{ways:?}");
+    }
 
     /// A station for these tests: `call`, with `partners` (call, connect).
     fn forwarder(call: &str, partners: &[(&str, &str)]) -> super::Forwarder {

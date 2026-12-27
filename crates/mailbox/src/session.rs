@@ -2092,10 +2092,17 @@ impl<'a> Session<'a> {
     /// `C node`: a NET/ROM circuit to another node, from this user's call,
     /// joined to the session until either end disconnects.
     async fn connect<T: Terminal>(&self, t: &mut T, rest: &str) -> io::Result<()> {
-        let want = rest.split_whitespace().next().unwrap_or_default();
-        if want.is_empty() {
-            return t.write_text("Usage: C node (a call or alias from N)\n").await;
-        }
+        // `C node` over NET/ROM, or `C port call` straight over AX.25.
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        let (port, want) = match words[..] {
+            [node] => (None, node),
+            [port, call] => (Some(port), call),
+            _ => {
+                return t
+                    .write_text("Usage: C node (a call or alias from N), or C port call\n")
+                    .await;
+            }
+        };
         if self.cx.isolated {
             return t.write_text("Connecting out is off while this station is isolated.\n").await;
         }
@@ -2111,24 +2118,35 @@ impl<'a> Session<'a> {
         let Some(onward) = onward else {
             return t.write_text("There's no NET/ROM node here.\n").await;
         };
-        // An alias from the node table, or a call as given.
-        let dest = self
-            .cx
-            .nodes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .find(|n| n.alias.eq_ignore_ascii_case(want) || n.call.eq_ignore_ascii_case(want))
-            .map(|n| n.call.clone())
-            .unwrap_or_else(|| want.to_ascii_uppercase());
+        // An alias from the node table, or a call as given; on a port, the
+        // call as given.
+        let dest = match port {
+            Some(_) => want.to_ascii_uppercase(),
+            None => self
+                .cx
+                .nodes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|n| n.alias.eq_ignore_ascii_case(want) || n.call.eq_ignore_ascii_case(want))
+                .map(|n| n.call.clone())
+                .unwrap_or_else(|| want.to_ascii_uppercase()),
+        };
         let user = call.base().to_string();
         tracing::info!(
             event = "mailbox.connect", user = %self.user.login, target = %dest,
             "mailbox: connecting out",
         );
-        t.write_text(&format!("Trying {dest}...\n")).await?;
+        match port {
+            Some(p) => t.write_text(&format!("Trying {dest} on {p}...\n")).await?,
+            None => t.write_text(&format!("Trying {dest}...\n")).await?,
+        }
         let started = std::time::Instant::now();
-        let mut link = match onward.connect(&user, &dest).await {
+        let opened = match port {
+            Some(p) => onward.connect_on(&user, p, &dest).await,
+            None => onward.connect(&user, &dest).await,
+        };
+        let mut link = match opened {
             Ok(link) => link,
             Err(e) => {
                 tracing::info!(

@@ -70,7 +70,7 @@ every mailbox command).
 | `MC`, `MM` | Implemented | Sysop copy and move |
 | `N`, `NODES`, `N node`, `NR` | Implemented | As JNOS: `N` lists nodes; a name is registered with `NAME` (and shown with `NAME` alone), not `N` |
 | `NRR` | Missing | NET/ROM route record |
-| `C` (connect onward) | Partial | `C node` (a call or an alias from `N`) opens a NET/ROM circuit from the user's call, until either end disconnects; accounts that may send only. No direct AX.25 out (`C port call`) |
+| `C` (connect onward) | Implemented | `C node` (a call or an alias from `N`) opens a NET/ROM circuit from the user's call, and `C port call` a direct AX.25 connection on one of the `[[axip]]` ports, until either end disconnects; accounts that may send only |
 | `T`, `TELNET host` | Partial | Named telnet gateways (`[[mailbox.gateway]]`), on every connection; no free `T host` |
 | `F`, `FINGER` | Partial | Named finger gateways; no `F user` or `F user@host` |
 | `J`, `JHEARD`, `IH` | Missing | No heard list |
@@ -110,7 +110,7 @@ sending mail.` `XG` is refused there (`XG invalid.`), so it isn't listed.
 | `netrom nodefilter` | Implemented | `[netrom] node_filter` (`none`, `accept`, `reject`) and `node_filter_neighbors`. A neighbor filtered out is still a destination itself |
 | `netrom g8bpq` | Implemented | `[netrom] g8bpq`: connect requests carry the round-trip time (two bytes, seconds, low first), and an extended request is answered with the TTL, as the station's JNOS sent them (capture, 2026-12-22) |
 | `mbox mailfor` ("mail for" beacons) | Implemented | `[netrom] mail_for_seconds`, `mail_for_ports` (`mbox mport`), `mail_for_exclude`: a UI frame to `MAIL`, `Mail for: ` and the mailboxes with unread mail, as stock JNOS 2.0r-rc sends it; none while nobody has mail |
-| Outgoing direct AX.25 forwarding | Missing | Partners are called by NET/ROM, telnet, or TCP |
+| Outgoing direct AX.25 forwarding | Implemented | `connect = "ax25 PORT CALL"` in a partner's `routes.toml` entry: from the station's call, on that `[[axip]]` port |
 | AX.25 link parameters (`maxframe`, `paclen`, `irtt`, `retries`) | Implemented | `[[axip]]` |
 
 ## 4. Mail and traffic

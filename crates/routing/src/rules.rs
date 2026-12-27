@@ -162,7 +162,8 @@ pub struct Partner {
     /// Hours when forwarding runs, `HH-HH` (inclusive), in UTC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hours: Option<String>,
-    /// How to connect: `netrom Q2XYZ-7`, `telnet host:port`, or `tcp host:port`
+    /// How to connect: `netrom Q2XYZ-7`, `ax25 PORT Q2XYZ` (straight over
+    /// AX.25 on an `[[axip]]` port), `telnet host:port`, or `tcp host:port`
     /// (a plain TCP connection, binary-clean, so B1 can run over it: LinBPQ's
     /// FBB port, FBB stations). One, or a list of alternates tried in order
     /// on each call: the first that connects is used, and the next is tried

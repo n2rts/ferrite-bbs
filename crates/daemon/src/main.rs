@@ -528,8 +528,11 @@ fn check_config(config_path: PathBuf, database: bool) -> anyhow::Result<ExitCode
                         // Each connect line: the usable ones in order (the
                         // first, then its alternates), a warning for each
                         // that isn't.
-                        let ways =
-                            ferrite_daemon::forward::describe_connect(p, login, node, source);
+                        let ports: Vec<String> =
+                            loaded.config.axip.iter().map(|a| a.name.clone()).collect();
+                        let ways = ferrite_daemon::forward::describe_connect(
+                            p, login, node, &ports, source,
+                        );
                         if ways.is_empty() {
                             println!(
                                 "  partner   {}: no connect line: waits to be called{relay}",

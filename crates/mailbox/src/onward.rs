@@ -22,6 +22,12 @@ pub trait Onward: Send + Sync + std::fmt::Debug {
     /// Opens a circuit from `user` (a callsign) to the node `dest` (its call
     /// with SSID), waiting until it connects or fails.
     fn connect(&self, user: &str, dest: &str) -> Connecting<'_>;
+
+    /// Opens a direct AX.25 connection from `user` to `dest` on the port
+    /// named `port` (JNOS's `C port call`). Not every node can.
+    fn connect_on(&self, _user: &str, _port: &str, _dest: &str) -> Connecting<'_> {
+        Box::pin(async { Err(io::Error::other("direct AX.25 connections aren't available")) })
+    }
 }
 
 /// An open circuit, as bytes each way.
