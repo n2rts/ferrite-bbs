@@ -53,7 +53,7 @@ pub(crate) async fn users(State(web): State<Web>, headers: HeaderMap) -> Respons
         let _ = write!(body, "<dt>{role}</dt><dd>{meaning}</dd>");
     }
     body.push_str(
-        "</dl><p>A change applies to the account's open sessions at their next command,          on every interface; a disabled account's sessions end there.</p>",
+        "</dl><p>A change applies to the account's open sessions at their next command, on every interface; a disabled account's sessions end there.</p>",
     );
     page(&web, "Users", Some(&me), &body).into_response()
 }
@@ -361,7 +361,7 @@ pub(crate) async fn queue(State(web): State<Web>, headers: HeaderMap) -> Respons
             );
         }
         body.push_str(
-            "</table><p>The partner may have these already, or refused them (too large,              say). To offer one again:              <code>ferrite-bbs forward requeue N --queue PARTNER</code>.</p>",
+            "</table><p>The partner may have these already, or refused them (too large, say). To offer one again: <code>ferrite-bbs forward requeue N --queue PARTNER</code>.</p>",
         );
     }
     // Internet mail whose outcome nobody confirmed (F120): kept apart from

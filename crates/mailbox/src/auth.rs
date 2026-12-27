@@ -300,7 +300,7 @@ pub const ROLE_MEANINGS: &[(&str, &str)] = &[
     ("no-read", "only its own mailbox, no public areas"),
     (
         "guest",
-        "made by a callsign's first login without an account; with no-send and no password,          logs in again by callsign alone",
+        "made by a callsign's first login without an account; with no-send and no password, logs in again by callsign alone",
     ),
     ("disabled", "can't log in"),
 ];

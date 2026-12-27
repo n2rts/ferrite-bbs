@@ -899,6 +899,10 @@ pub struct NetRom {
     /// (JNOS's `ax25 ttycall`, the ttylink call, e.g. "Q1ABC-1").
     #[serde(default)]
     pub ttylink_call: Option<String>,
+    /// A call whose direct AX.25 connections go straight into convers chat
+    /// (JNOS's `convers mycall`, e.g. "Q1ABC-11").
+    #[serde(default)]
+    pub convers_call: Option<String>,
     /// Seconds between "Mail for:" beacons, listing the mailboxes with unread
     /// mail, to `MAIL` (JNOS `mbox mailfor`). 0, the default, sends none.
     #[serde(default)]
@@ -1199,20 +1203,28 @@ pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
             )));
         }
     }
-    if let Some(call) = &config.netrom.ttylink_call {
+    // The ttylink and convers calls: each an AX.25 call of its own, not one
+    // the node, the mailbox, or the other answers.
+    for (name, call, other) in [
+        ("ttylink_call", &config.netrom.ttylink_call, &config.netrom.convers_call),
+        ("convers_call", &config.netrom.convers_call, &config.netrom.ttylink_call),
+    ] {
+        let Some(call) = call else { continue };
         if ferrite_ax25::Address::parse(call).is_none() {
             return Err(invalid(&format!(
-                "netrom.ttylink_call {call:?} isn't an AX.25 call: up to six letters and                  digits, then -SSID 0 to 15 (e.g. \"Q1ABC-1\")"
+                "netrom.{name} {call:?} isn't an AX.25 call: up to six letters and \
+                 digits, then -SSID 0 to 15 (e.g. \"Q1ABC-1\")"
             )));
         }
         let taken = std::iter::once(&config.netrom.call)
             .flatten()
             .chain(&config.netrom.mailbox_calls)
+            .chain(other)
             .chain(std::iter::once(&config.station.callsign.to_string()))
             .any(|c| c.eq_ignore_ascii_case(call));
         if taken {
             return Err(invalid(&format!(
-                "netrom.ttylink_call {call:?} is already the node's or the mailbox's call"
+                "netrom.{name} {call:?} is already another of the node's or the mailbox's calls"
             )));
         }
     }
@@ -1406,6 +1418,27 @@ mod tests {
         let loaded =
             load(&write(dir.path(), "ferrite.toml", "[station]\ncallsign = 'Q1ABC'\n")).unwrap();
         assert!(!loaded.config.imap.plaintext_auth() && !loaded.config.irc.plaintext_auth());
+    }
+
+    /// The ttylink and convers calls: AX.25 calls, each its own, and the
+    /// Mail-for ports: ones the config has.
+    #[test]
+    fn the_node_s_other_calls_are_checked() {
+        let base = "[station]\ncallsign = 'Q1ABC'\n[netrom]\ncall = 'Q1ABC-7'\n";
+        for (extra, says) in [
+            ("ttylink_call = 'not a call!'", "netrom.ttylink_call"),
+            ("convers_call = 'Q1ABC-7'", "already another of the node's"),
+            ("ttylink_call = 'Q1ABC-11'\nconvers_call = 'Q1ABC-11'", "already another"),
+            ("convers_call = 'Q1ABC'", "already another"),
+            ("mail_for_ports = ['NOPE']", "isn't one of the [[axip]] ports"),
+        ] {
+            let e = parse_err(&format!("{base}{extra}\n")).to_string();
+            assert!(e.contains(says), "{extra}: {e}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!("{base}ttylink_call = 'Q1ABC-1'\nconvers_call = 'Q1ABC-11'\n");
+        let loaded = load(&write(dir.path(), "ferrite.toml", &text)).unwrap();
+        assert_eq!(loaded.config.netrom.convers_call.as_deref(), Some("Q1ABC-11"));
     }
 
     #[test]

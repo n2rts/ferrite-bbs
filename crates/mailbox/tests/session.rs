@@ -1321,3 +1321,28 @@ async fn jheard_lists_who_was_heard() {
     assert!(first < out.find("Q3DEF ").unwrap(), "latest first: {out}");
     assert!(out.contains("just now") && out.contains("2 h ago") && out.contains("41"), "{out}");
 }
+
+/// The convers call (JNOS's `convers mycall`): the caller, by callsign, goes
+/// straight into chat, and leaving it ends the session; with no convers
+/// here, they're told so.
+#[tokio::test]
+async fn the_convers_call_goes_straight_into_chat() {
+    let (cx, _) = context(vec![]);
+    let caller: ferrite_core::Callsign = "Q3DEF".parse().unwrap();
+    let mut t = Script::new(&[]);
+    ferrite_mailbox::conference(&mut t, &cx, caller.clone()).await.unwrap();
+    assert!(t.output.contains("There's no convers here."), "{}", t.output);
+
+    let hub = ferrite_convers::Hub::new(ferrite_convers::Options {
+        host: "q1abc".into(),
+        linked: false,
+        default_channel: 0,
+        max_channels: 20,
+    });
+    let cx = cx.with_chat(hub.clone());
+    let mut t = Script::new(&["Good evening", "/q"]);
+    ferrite_mailbox::conference(&mut t, &cx, caller).await.unwrap();
+    assert!(!t.output.contains("login:"), "no login prompt: {}", t.output);
+    assert!(t.output.trim_end().ends_with("73!"), "{}", t.output);
+    assert!(hub.members(0).is_empty(), "gone from the channel once done");
+}

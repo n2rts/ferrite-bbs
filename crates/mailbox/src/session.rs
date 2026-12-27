@@ -225,6 +225,24 @@ impl Ended {
 }
 
 /// Runs one session to the end.
+/// The convers call (JNOS's `convers mycall`): the caller, by callsign as a
+/// radio login is, goes straight into convers chat, and the session ends
+/// when they leave it.
+pub async fn conference<T: Terminal>(t: &mut T, cx: &Context, caller: Callsign) -> io::Result<()> {
+    let Some(hub) = cx.chat.clone() else {
+        return t.write_text("There's no convers here.\n").await;
+    };
+    let user = match login(t, cx, Identity::Callsign(caller)).await? {
+        Ok(u) => u,
+        Err(_) => return Ok(()),
+    };
+    tracing::info!(
+        event = "mailbox.logged_in", user = %user.login, peer = %t.peer(), "mailbox: logged in",
+    );
+    crate::chat::run(t, cx, &hub, &user, "").await?;
+    t.write_text("73!\n").await
+}
+
 pub async fn run<T: Terminal>(t: &mut T, cx: &Context, identity: Identity) -> io::Result<Ended> {
     t.write_text(&format!("{} mailbox (ferrite-bbs {})\n", cx.own(), env!("CARGO_PKG_VERSION")))
         .await?;

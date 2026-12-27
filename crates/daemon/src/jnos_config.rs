@@ -379,6 +379,10 @@ pub fn convert_with_secrets(autoexec: &str, secrets_file: &str) -> Conversion {
             ("wp", "age") => s.wp_age = Some(arg(2)),
             ("wp", _) => {}
             ("convers", "host") => s.convers_host = w.get(2).cloned(),
+            // AX.25 callers to it go straight into chat.
+            ("convers", "mycall") if !arg(2).is_empty() => {
+                s.nr.push(("convers_call", q(&arg(2).to_ascii_uppercase()), src))
+            }
             ("convers", "channel") => s.convers_channel = w.get(2).cloned(),
             ("convers", "link") => match (w.get(2), w.get(3)) {
                 (Some(host), Some(port)) if s.convers_link.is_none() => {
@@ -720,6 +724,7 @@ aprs bc timer    10
 wp destinations  q2xyz
 wp update        12
 convers host     q1abc
+convers mycall   q1abc-11
 convers channel  68
 convers link     44.0.0.2 3600 Hub_X
 start convers
@@ -782,6 +787,7 @@ at now+0001 "MBOX KICK+"
         assert_eq!(nr.node_filter, ferrite_config::NodeFilterMode::Reject);
         assert_eq!(nr.node_filter_neighbors, ["Q5JKL-7"]);
         assert_eq!(nr.ttylink_call.as_deref(), Some("Q1ABC-1"));
+        assert_eq!(nr.convers_call.as_deref(), Some("Q1ABC-11"));
         assert_eq!(nr.mail_for_seconds, 600);
         assert_eq!(nr.mail_for_ports, ["TO-Q2"]);
         assert_eq!(nr.mail_for_exclude, ["hold", "nts_log"]);

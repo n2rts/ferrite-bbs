@@ -242,6 +242,9 @@ guest_login = true
 # connection to this call leaves the sysop a message (personal mail to the
 # station's call), account or not.
 # ttylink_call = "Q1ABC-1"
+# JNOS's `convers mycall`: a direct AX.25 connection to this call goes
+# straight into convers chat (with [convers] set up).
+# convers_call = "Q1ABC-11"
 # "Mail for:" beacons (JNOS `mbox mailfor`): every this many seconds, a UI
 # frame to MAIL naming the mailboxes with unread mail, on these [[axip]]
 # ports (all of them if none are named; JNOS `mbox mport`). 0 sends none.

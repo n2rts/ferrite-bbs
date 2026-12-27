@@ -898,7 +898,7 @@ fn unresolved(
         // Only what's stored: an attempt the log shows unconfirmed, or one a
         // hard stop cut off before its outcome was written, isn't here.
         println!(
-            "{queue}: no stored unresolved entries (check the log too:              forwarding.unconfirmed, smtp.outcome_unknown)"
+            "{queue}: no stored unresolved entries (check the log too: forwarding.unconfirmed, smtp.outcome_unknown)"
         );
         return Ok(ExitCode::SUCCESS);
     }

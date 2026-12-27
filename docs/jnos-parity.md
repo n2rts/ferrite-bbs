@@ -35,7 +35,7 @@ every mailbox command).
 | `start pop3` | Implemented | |
 | `start finger` | Implemented | |
 | `start forward` | Verified | Scheduler; partners call in or are called |
-| `start convers` (the convers server) | Partial | Users chat with `CONV` and IRC, and `[convers] link` joins a hub; clients that connected straight to JNOS's convers port have no server to reach |
+| `start convers` (the convers server) | Partial | Users chat with `CONV` and IRC, `[convers] link` joins a hub, and AX.25 callers to `[netrom] convers_call` (JNOS's `convers mycall`) go straight into chat; clients and hosts that connected to JNOS's convers port (3600) have no server to reach |
 | `start httpvnc` | Retired | ferrite's web interface |
 | `start ftp` | Missing | File transfer; see the file commands in section 2 |
 | `start ttylink` | Missing | Keyboard chat with the console; ferrite has no console |

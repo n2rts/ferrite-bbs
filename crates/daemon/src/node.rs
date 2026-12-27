@@ -379,10 +379,21 @@ struct Driver {
     /// `[netrom] ttylink_call`: direct connections to it leave the sysop a
     /// message.
     ttylink_call: Option<Address>,
+    /// `[netrom] convers_call`: direct connections to it go into chat.
+    convers_call: Option<Address>,
     /// Every station heard, by port: when last, and how many frames (the
     /// BBS's `JHEARD`). At most [`HEARD_PER_PORT`] a port; the longest
     /// unheard go first.
     heard_calls: HashMap<(usize, Address), (i64, u64)>,
+}
+
+/// What a session answers with: the mailbox, the ttylink call's message
+/// for the sysop, or the convers call's chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    Mailbox,
+    Ttylink,
+    Conference,
 }
 
 /// How many stations the heard list keeps for each port.
@@ -566,6 +577,7 @@ pub async fn start(
         every: Duration::from_secs(nr.broadcast_minutes.max(1) * 60),
         mail_for: None,
         ttylink_call: nr.ttylink_call.as_deref().and_then(Address::parse),
+        convers_call: nr.convers_call.as_deref().and_then(Address::parse),
         heard_calls: HashMap::new(),
     };
     driver.restore_routes(jiff::Timestamp::now().as_second());
@@ -1108,6 +1120,7 @@ impl Driver {
         if f.dest != self.node.call
             && !self.mailbox_calls.contains(&f.dest)
             && self.ttylink_call.as_ref() != Some(&f.dest)
+            && self.convers_call.as_ref() != Some(&f.dest)
             && !self.links.contains_key(&(f.dest.clone(), f.source.clone()))
         {
             return;
@@ -1223,8 +1236,14 @@ impl Driver {
             event = "ax25.incoming_session", %user, %local, "ax25: incoming session",
         );
         let t = self.new_terminal(Chan::Link(key.clone()), format!("ax25 {user} to {local}"));
-        let ttylink = self.ttylink_call.as_ref() == Some(local);
-        self.spawn_session(t, user.clone(), "ax25", ttylink);
+        let what = if self.ttylink_call.as_ref() == Some(local) {
+            Answer::Ttylink
+        } else if self.convers_call.as_ref() == Some(local) {
+            Answer::Conference
+        } else {
+            Answer::Mailbox
+        };
+        self.spawn_session(t, user.clone(), "ax25", what);
     }
 
     /// Text for `key`'s session; one that has gone ends the link.
@@ -1291,7 +1310,7 @@ impl Driver {
                         "netrom: incoming circuit",
                     );
                     let t = self.terminal(circuit, format!("netrom {user} via {node}"));
-                    self.spawn_session(t, user, "netrom", false);
+                    self.spawn_session(t, user, "netrom", Answer::Mailbox);
                 }
                 Out::Connected { circuit } => {
                     if let Some((reply, t)) = self.connecting.remove(&circuit) {
@@ -1413,7 +1432,7 @@ impl Driver {
         mut t: RadioTerminal,
         user: Address,
         service: &'static str,
-        ttylink: bool,
+        what: Answer,
     ) {
         use tracing::Instrument;
         let (cx, fwd, registry) = (self.mailbox.clone(), self.fwd.clone(), self.registry.clone());
@@ -1435,8 +1454,14 @@ impl Driver {
                     t.write_text("Not a callsign.\n").await?;
                     return Ok(());
                 };
-                if ttylink {
-                    return ferrite_mailbox::ttylink::leave_message(&mut t, &cx, call).await;
+                match what {
+                    Answer::Ttylink => {
+                        return ferrite_mailbox::ttylink::leave_message(&mut t, &cx, call).await;
+                    }
+                    Answer::Conference => {
+                        return ferrite_mailbox::conference(&mut t, &cx, call).await;
+                    }
+                    Answer::Mailbox => {}
                 }
                 match ferrite_mailbox::run(&mut t, &cx, Identity::Callsign(call)).await? {
                     Ended::Forwarding { login, sid } => {
@@ -1716,6 +1741,7 @@ mod tests {
             every: Duration::from_secs(30 * 60),
             mail_for: None,
             ttylink_call: Some(Address::parse("Q1ABC-1").unwrap()),
+            convers_call: Some(Address::parse("Q1ABC-11").unwrap()),
             heard_calls: HashMap::new(),
         };
         (d, cmd_rx)
@@ -2251,6 +2277,23 @@ mod tests {
         let (cmd, wait) = ask("OTHER", &far);
         d.on_cmd(cmd).await;
         assert_eq!(wait.await.unwrap().unwrap_err(), "Q2XYZ-7 is on another port");
+    }
+
+    /// The convers call (JNOS's `convers mycall`) is answered straight away,
+    /// with chat rather than the mailbox; this station has no convers hub, so
+    /// the caller is told so.
+    #[tokio::test]
+    async fn the_convers_call_is_chat_not_the_mailbox() {
+        let (conv, caller) =
+            (Address::parse("Q1ABC-11").unwrap(), Address::parse("Q3DEF").unwrap());
+        let (mut d, mut cmds, peer) = direct(&caller).await;
+        let mut nr = 0;
+        d.on_frame(0, frame(&conv, &caller, sabm(), b"")).await;
+        let got = converse(&mut d, &mut cmds, &peer, (&conv, &caller), &mut nr).await;
+        assert!(got.iter().any(is(Unnumbered::Ua)));
+        let (said, _) = text(&got);
+        assert!(said.contains("There's no convers here."), "{said:?}");
+        assert!(!said.contains("Hello"), "not the mailbox: {said:?}");
     }
 
     /// The ttylink call (JNOS's `ax25 ttycall`): there's no console, so the
