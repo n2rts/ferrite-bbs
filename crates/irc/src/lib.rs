@@ -91,6 +91,33 @@ fn chan(c: u16) -> String {
     format!("#{c}")
 }
 
+/// An IRC mask: `*` is any run, `?` any one character; case doesn't matter.
+fn wildcard(mask: &str, s: &str) -> bool {
+    let (m, s): (Vec<char>, Vec<char>) = (
+        mask.chars().map(|c| c.to_ascii_lowercase()).collect(),
+        s.chars().map(|c| c.to_ascii_lowercase()).collect(),
+    );
+    let (mut i, mut j) = (0, 0);
+    // The last `*` seen, and where in `s` it was tried from.
+    let mut star: Option<(usize, usize)> = None;
+    while j < s.len() {
+        if i < m.len() && (m[i] == '?' || m[i] == s[j]) {
+            i += 1;
+            j += 1;
+        } else if i < m.len() && m[i] == '*' {
+            star = Some((i, j));
+            i += 1;
+        } else if let Some((si, sj)) = star {
+            i = si + 1;
+            j = sj + 1;
+            star = Some((si, sj + 1));
+        } else {
+            return false;
+        }
+    }
+    m[i..].iter().all(|&c| c == '*')
+}
+
 fn server_time() -> String {
     let now = jiff::Timestamp::now();
     format!("{}.{:03}Z", now.strftime("%Y-%m-%dT%H:%M:%S"), now.subsec_millisecond())
@@ -919,6 +946,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Conn<'_, S> {
         let host = self.server.hostname.clone();
         let hub = self.server.hub.clone();
         let target = target.to_string();
+        // A user's first channel, as servers show for a mask: or `*`.
+        let row = |u: ferrite_convers::UserInfo| {
+            let c = u.channels.first().map_or("*".to_string(), |c| chan(*c));
+            (c, u.who, false, u.text)
+        };
         let rows: Vec<(String, Who, bool, String)> = match channel(&target) {
             Some(c) => hub
                 .members(c)
@@ -928,11 +960,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Conn<'_, S> {
                     (chan(c), m.who, m.op, text)
                 })
                 .collect(),
-            None => hub
-                .whois(&target)
-                .map(|u| ("*".to_string(), u.who, false, u.text))
+            // No mask, `*` or `0`: everyone, here and on the network.
+            None if matches!(target.as_str(), "*" | "0") => {
+                hub.users().into_iter().map(row).collect()
+            }
+            None if target.contains(['*', '?']) => hub
+                .users()
                 .into_iter()
+                .filter(|u| wildcard(&target, &u.who.nick) || wildcard(&target, &u.who.name))
+                .map(row)
                 .collect(),
+            None => hub.whois(&target).map(row).into_iter().collect(),
         };
         for (c, who, op, text) in rows {
             let flags = if op { "H@" } else { "H" };
@@ -1059,7 +1097,19 @@ fn pack(items: &[String], room: usize) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::pack;
+    use super::{pack, wildcard};
+
+    #[test]
+    fn who_masks() {
+        assert!(wildcard("q3*", "Q3DEF"));
+        assert!(wildcard("*def", "q3def"));
+        assert!(wildcard("q?d*f", "q3def"));
+        assert!(wildcard("*", ""));
+        assert!(wildcard("*a*b*", "xxaxxbxx"));
+        assert!(!wildcard("q3*", "q1abc"));
+        assert!(!wildcard("q?def", "q33def"));
+        assert!(!wildcard("*ab", "abx"));
+    }
 
     #[test]
     fn names_pack_by_length() {

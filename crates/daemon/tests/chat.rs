@@ -141,6 +141,29 @@ async fn irc_bbs_and_the_host_link() {
     let names = expect(&mut ir, " 353 ").await;
     assert!(names.contains("q1abc") && names.contains("q3def"), "{names}");
     expect(&mut ir, " 403 q1abc #ham ").await;
+    // WHO with no mask lists everyone, here and on the network; a mask, those
+    // it matches.
+    for (who, want, not) in
+        [("WHO", &["q1abc", "q3def"][..], None), ("WHO q3*", &["q3def"], Some("q1abc"))]
+    {
+        iw.write_all(format!("{who}\r\n").as_bytes()).await.unwrap();
+        let mut rows = Vec::new();
+        loop {
+            let line = expect(&mut ir, " ").await;
+            if line.contains(" 315 ") {
+                break;
+            }
+            if line.contains(" 352 ") {
+                rows.push(line);
+            }
+        }
+        for w in want {
+            assert!(rows.iter().any(|r| r.contains(&format!(" {w} H"))), "{who}: {w} in {rows:?}");
+        }
+        if let Some(n) = not {
+            assert!(!rows.iter().any(|r| r.contains(&format!(" {n} H"))), "{who}: {rows:?}");
+        }
+    }
     // The hub hears the join and the message.
     let user = expect(&mut hr, "USER").await;
     assert!(user.contains("USER q1abc q1abc ") && user.ends_with(" -1 9090"), "{user}");
