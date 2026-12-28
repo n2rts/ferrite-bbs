@@ -31,6 +31,7 @@ aprs_is.receive_only_login
 ax25.data_after_end
 ax25.frame_from_another_port
 ax25.incoming_session
+ax25.late_answer_disconnected
 ax25.link_down
 ax25.link_up
 ax25.mail_for_sent

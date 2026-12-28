@@ -175,6 +175,16 @@ struct Gone {
     until: Instant,
 }
 
+/// A call given up before its answer came: kept a while so a late Connect
+/// Ack is answered with a disconnect, rather than leaving the far end a
+/// circuit nobody here will use.
+#[derive(Debug)]
+struct Cancelled {
+    index: u8,
+    id: u8,
+    until: Instant,
+}
+
 #[derive(Debug)]
 pub struct Node {
     pub call: Address,
@@ -187,6 +197,7 @@ pub struct Node {
     next_index: u8,
     next_id: u8,
     gone: Vec<Gone>,
+    cancelled: Vec<Cancelled>,
 }
 
 impl Node {
@@ -200,6 +211,7 @@ impl Node {
             next_index: 0,
             next_id: 1,
             gone: Vec::new(),
+            cancelled: Vec::new(),
         }
     }
 
@@ -548,9 +560,13 @@ impl Node {
     pub fn abort(&mut self, circuit: Circuit, now: Instant) -> Vec<Out> {
         let timeout = self.params.timeout;
         let Some(c) = self.circuits.get_mut(&circuit) else { return vec![] };
-        // Before ConnectAck we have no remote circuit numbers. A DISC
-        // addressed to the placeholders would be for the wrong circuit.
+        // Before the Connect Ack there are no far-end circuit numbers to
+        // send a disconnect to: the call is dropped, and remembered for as
+        // long as the far end could still be answering it.
         if c.state == CState::Connecting {
+            let until = now + timeout * (self.params.retries + 1);
+            self.cancelled.retain(|k| k.until > now);
+            self.cancelled.push(Cancelled { index: circuit, id: c.id, until });
             self.circuits.remove(&circuit);
             return vec![Out::Closed { circuit, reason: "connect cancelled" }];
         }
@@ -708,6 +724,21 @@ impl Node {
                     .get_mut(&p.index)
                     .filter(|c| c.id == p.id && c.state == CState::Connecting)
                 else {
+                    // The answer to a call given up meanwhile: the far end
+                    // has a circuit for it now, so it's told to let go, with
+                    // the numbers the ack gave.
+                    self.cancelled.retain(|k| k.until > now);
+                    let late = self.cancelled.iter().any(|k| k.index == p.index && k.id == p.id);
+                    if late && p.flags & CHOKE == 0 {
+                        let disc = self.packet(
+                            &p.origin,
+                            Hdr(p.tx, p.rx, 0, 0),
+                            Opcode::DisconnectRequest,
+                            0,
+                            vec![],
+                        );
+                        out.push(Out::Send { neighbor: neighbor.clone(), packet: disc });
+                    }
                     return out;
                 };
                 if p.flags & CHOKE != 0 {
@@ -1576,7 +1607,7 @@ mod tests {
     }
 
     #[test]
-    fn lifecycle_retry_uses_remaining_route_after_withdrawal() {
+    fn a_retried_call_takes_the_route_left_after_one_is_withdrawn() {
         let mut x = Node::new(a("Q1ABC-7"), "A", Params::default());
         let (dest, primary, backup) = (a("Q3DEF-7"), a("Q2XYZ-7"), a("Q4GHI-7"));
         let advertise = |x: &mut Node, via: &Address, quality: u8| {
@@ -1624,7 +1655,7 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_call_ignores_a_late_acceptance_and_can_redial() {
+    fn a_cancelled_call_answers_a_late_acceptance_and_can_redial() {
         let (mut x, mut y) = pair();
         let now = Instant::now();
         let (c, outs) = x.connect(&a("Q3DEF"), &y.call, now).unwrap();
@@ -1633,9 +1664,19 @@ mod tests {
         let Out::Send { packet, .. } = &replies[0] else { panic!() };
         assert_eq!(x.close(c, now), vec![Out::Closed { circuit: c, reason: "connect cancelled" }]);
         let (next, _) = x.connect(&a("Q3DEF"), &y.call, now).unwrap();
-        assert!(x.receive(&y.call, packet, now).is_empty());
+        // The late acceptance: the far end is told to let go, with its own
+        // numbers, and the new call is untouched.
+        let late = x.receive(&y.call, packet, now);
+        let [Out::Send { neighbor, packet: disc }] = &late[..] else { panic!("{late:?}") };
+        assert_eq!(neighbor, &y.call);
         assert_eq!(x.circuits[&next].state, CState::Connecting);
         assert_eq!(x.circuits.len(), 1);
+        let closed = y.receive(&x.call, disc, now);
+        assert!(closed.iter().any(|o| matches!(o, Out::Closed { .. })), "{closed:?}");
+        assert!(y.circuits.is_empty(), "the far end let go");
+        // Long after, a stray ack for it is just ignored.
+        let later = now + Params::default().timeout * (Params::default().retries + 2);
+        assert!(x.receive(&y.call, packet, later).is_empty());
     }
 
     /// F71: a neighbor's advertisement below the minimum quality drops its

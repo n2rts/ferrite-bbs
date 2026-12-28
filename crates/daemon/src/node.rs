@@ -394,6 +394,12 @@ struct Driver {
     /// BBS's `JHEARD`). At most [`HEARD_PER_PORT`] a port; the longest
     /// unheard go first.
     heard_calls: HashMap<(usize, Address), (i64, u64)>,
+    /// AX.25 links out given up before their UA came: the port each was on,
+    /// and until when a late UA is still its answer. AX.25 2.2 (figure
+    /// C4.2) requeues a disconnect asked for while awaiting connection, to
+    /// be done once connected: so a late UA brings the link up, with no
+    /// session, only to disconnect it.
+    cancelled_links: HashMap<LinkKey, (usize, Instant)>,
 }
 
 /// What a session answers with: the mailbox, the ttylink call's message
@@ -592,6 +598,7 @@ pub async fn start(
         next_epoch: 1,
         connecting: HashMap::new(),
         connecting_links: HashMap::new(),
+        cancelled_links: HashMap::new(),
         cmd_tx: cmd_tx.clone(),
         mailbox,
         fwd,
@@ -1176,6 +1183,9 @@ impl Driver {
             }
             return;
         }
+        if self.late_answer(port, &f).await {
+            return;
+        }
         // The node's call, the station's (the mailbox, directly), the
         // ttylink call, or the near end of a link opened from here.
         if f.dest != self.node.call
@@ -1350,13 +1360,16 @@ impl Driver {
         self.spawn_session(t, user.clone(), "ax25", what);
     }
 
-    /// A dropped receiver can still have writes ahead of its Close in
-    /// the command queue. Only Close or the abandonment sweep retires it.
+    /// Text for `key`'s direct session. A session that has gone isn't ended
+    /// here: its last writes and its Close may still be in the command
+    /// queue, so only the Close or the abandonment sweep ends it.
     fn deliver_direct(&mut self, key: &LinkKey, data: Vec<u8>) {
         let Some((tx, _)) = self.direct.get(key) else { return };
         self.deliver(tx, data);
     }
 
+    /// Hands `data` to a session, counted in the backlog until it's read
+    /// (not counted if the session has gone).
     fn deliver(&self, tx: &mpsc::UnboundedSender<Vec<u8>>, data: Vec<u8>) {
         let n = data.len();
         self.queued.fetch_add(n, Ordering::Relaxed);
@@ -1392,9 +1405,11 @@ impl Driver {
         }
     }
 
-    // A NET/ROM request can still be waiting for its AX.25 link to open
-    // or its window to clear. Withdraw unsent copies on retry or completion.
-    // Leave transit packets and other calls on the same link alone.
+    /// Takes back the copies of this node's connect request for `circuit`
+    /// still queued on a link (waiting for it to open, or for its window),
+    /// when the call is retried or ends; transit packets and other calls on
+    /// the same link stay. A link that was opening only for it is dropped,
+    /// unless it's where the retry goes (`retry_via`).
     fn discard_request(&mut self, circuit: u8, retry_via: Option<&Address>) {
         let here = &self.node.call;
         let mut idle = Vec::new();
@@ -1538,8 +1553,9 @@ impl Driver {
         self.close_abandoned_at(Instant::now()).await;
     }
 
-    // While opening, we hold the terminal ourselves. Only the oneshot
-    // receiver tells us whether anyone is still waiting for it.
+    /// Gives up the connects whose callers have stopped waiting (their
+    /// reply channel closed: while a connect is opening, the driver holds
+    /// its terminal, so that's the only sign).
     async fn cancel_opens(&mut self, now: Instant) {
         let cancelled: Vec<_> = self
             .connecting
@@ -1562,9 +1578,46 @@ impl Driver {
                 self.connecting_links.remove(&key);
                 self.direct.remove(&key);
             } else {
+                // No more SABM; but its answer may be on the way already.
+                if let Some(&port) = self.link_port.get(&key) {
+                    self.cancelled_links.retain(|_, (_, until)| *until > now);
+                    let until = now + 2 * self.params_on(port).t1;
+                    self.cancelled_links.insert(key.clone(), (port, until));
+                }
                 self.on_link_events(&key, vec![Event::Disconnected("connect cancelled")]).await;
             }
         }
+    }
+
+    /// The UA to a link out given up before it came, if `f` is one: the far
+    /// end has the link up, so it's taken up here and disconnected at once
+    /// (with the link's own retries), with no session on it.
+    async fn late_answer(&mut self, port: usize, f: &Frame) -> bool {
+        if !matches!(f.control, Control::U { kind: Unnumbered::Ua, .. }) {
+            return false;
+        }
+        let key: LinkKey = (f.dest.clone(), f.source.clone());
+        let now = Instant::now();
+        let ours = self.cancelled_links.get(&key).is_some_and(|&(on, until)| {
+            on == port && until > now && !self.links.contains_key(&key)
+        });
+        if !ours {
+            return false;
+        }
+        self.cancelled_links.remove(&key);
+        tracing::info!(
+            event = "ax25.late_answer_disconnected", neighbor = %f.source, local = %f.dest,
+            "ax25: answer to a connect given up; disconnecting",
+        );
+        let mut link = Link::new(key.0.clone(), key.1.clone(), self.params_on(port));
+        // Its SABM went before; up on the UA (no session), then DISC.
+        let _ = link.connect(now);
+        let _ = link.receive(f, now);
+        let evs = link.disconnect(now);
+        self.links.insert(key.clone(), link);
+        self.link_port.insert(key.clone(), port);
+        self.on_link_events(&key, evs).await;
+        true
     }
 
     async fn close_abandoned_at(&mut self, now: Instant) {
@@ -1701,6 +1754,7 @@ impl Driver {
             return;
         }
         let params = self.params_on(idx);
+        self.cancelled_links.remove(&key);
         self.link_port.insert(key.clone(), idx);
         let t = self.new_terminal(Chan::Link(key.clone()), format!("ax25 {dest} on {port}"));
         self.connecting_links.insert(key.clone(), (reply, t));
@@ -1907,6 +1961,7 @@ mod tests {
             next_epoch: 1,
             connecting: HashMap::new(),
             connecting_links: HashMap::new(),
+            cancelled_links: HashMap::new(),
             cmd_tx,
             mailbox,
             fwd,
@@ -2744,7 +2799,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lifecycle_duplicate_disc_does_not_reserve_the_old_port() {
+    async fn a_repeated_disc_does_not_hold_the_old_port() {
         let (node, caller) = (Address::parse("Q1ABC-7").unwrap(), Address::parse("Q3DEF").unwrap());
         let (mut d, _cmds) = driver();
         let peers = two_ports(&mut d).await;
@@ -2761,7 +2816,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lifecycle_late_input_preserves_the_ax25_goodbye() {
+    async fn late_input_does_not_cut_off_the_ax25_goodbye() {
         let (bbs, caller) = (Address::parse("Q1ABC").unwrap(), Address::parse("Q3DEF").unwrap());
         let (mut d, mut cmds, peer) = direct(&caller).await;
         let mut nr = 0;
@@ -2791,7 +2846,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lifecycle_late_input_preserves_the_netrom_write() {
+    async fn late_input_does_not_cut_off_the_last_netrom_write() {
         use ferrite_netrom::{Opcode, Packet};
         let far = Address::parse("Q2XYZ-7").unwrap();
         let (mut d, mut cmds, peer) = direct(&far).await;
@@ -2837,7 +2892,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lifecycle_new_link_observes_existing_receiver_busy() {
+    async fn a_new_link_is_told_the_receiver_is_busy() {
         let (node, caller) = (Address::parse("Q1ABC-7").unwrap(), Address::parse("Q3DEF").unwrap());
         let (mut d, _cmds, peer) = direct(&caller).await;
         d.queued.store(BUSY_HIGH + 1, Ordering::Relaxed);
@@ -2866,7 +2921,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lifecycle_cancelled_ax25_open_stops_calling() {
+    async fn a_cancelled_ax25_open_stops_calling() {
         let (bbs, far) = (Address::parse("Q1ABC").unwrap(), Address::parse("Q2XYZ").unwrap());
         let (mut d, _cmds) = driver();
         let peers = two_ports(&mut d).await;
@@ -2900,8 +2955,47 @@ mod tests {
         assert!(heard(&peers[1]).await.iter().any(is(Unnumbered::Sabm)), "redial was blocked");
     }
 
+    /// A UA to a link out given up meanwhile: the far end has it up, so
+    /// it's disconnected at once, with no session; once, on its own port,
+    /// and only while the answer can still be the SABM's.
     #[tokio::test]
-    async fn lifecycle_cancelled_netrom_open_stops_calling() {
+    async fn a_late_answer_to_a_cancelled_open_is_disconnected() {
+        let (bbs, far) = (Address::parse("Q1ABC").unwrap(), Address::parse("Q2XYZ").unwrap());
+        let (mut d, _cmds) = driver();
+        let peers = two_ports(&mut d).await;
+        let ua = Control::U { kind: Unnumbered::Ua, pf: true };
+        let key = (bbs.clone(), far.clone());
+        // Opened, then its caller gone.
+        let (reply, wait) = oneshot::channel();
+        d.open_link(bbs.clone(), "FIRST", far.clone(), reply, Instant::now()).await;
+        assert!(heard(&peers[0]).await.iter().any(is(Unnumbered::Sabm)));
+        drop(wait);
+        d.close_abandoned().await;
+        assert!(!d.links.contains_key(&key));
+        // Its UA on the other port isn't its answer.
+        d.on_frame(1, frame(&bbs, &far, ua, b"")).await;
+        assert!(!heard(&peers[1]).await.iter().any(is(Unnumbered::Disc)));
+        // On its own: DISC, and no session.
+        d.on_frame(0, frame(&bbs, &far, ua, b"")).await;
+        assert!(heard(&peers[0]).await.iter().any(is(Unnumbered::Disc)));
+        assert!(!d.direct.contains_key(&key), "a session on a link nobody wanted");
+        // The far end's UA to the DISC ends it.
+        d.on_frame(0, frame(&bbs, &far, ua, b"")).await;
+        assert!(!d.links.contains_key(&key));
+        assert!(heard(&peers[0]).await.is_empty(), "disconnected once");
+        // Too late: a stray UA is nothing to answer.
+        let (reply, wait) = oneshot::channel();
+        d.open_link(bbs.clone(), "FIRST", far.clone(), reply, Instant::now()).await;
+        drop(wait);
+        d.close_abandoned().await;
+        let _ = heard(&peers[0]).await;
+        d.cancelled_links.get_mut(&key).unwrap().1 = Instant::now();
+        d.on_frame(0, frame(&bbs, &far, ua, b"")).await;
+        assert!(!heard(&peers[0]).await.iter().any(is(Unnumbered::Disc)));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_netrom_open_stops_calling() {
         let far = Address::parse("Q2XYZ-7").unwrap();
         let (mut d, _cmds, _peer) = direct(&far).await;
         d.node.add_neighbor(&far, "QXYZ");
@@ -2951,7 +3045,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lifecycle_aged_neighbor_can_return_on_a_new_port() {
+    async fn an_aged_neighbor_can_come_back_on_another_port() {
         use ferrite_netrom::Nodes;
         let (mut d, _cmds) = driver();
         let peers = two_ports(&mut d).await;
@@ -2980,7 +3074,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lifecycle_text_during_drain_does_not_reopen_mailbox() {
+    async fn text_while_draining_does_not_start_the_mailbox_again() {
         let (bbs, caller) = (Address::parse("Q1ABC").unwrap(), Address::parse("Q3DEF").unwrap());
         let (mut d, mut cmds, peer) = direct(&caller).await;
         let mut nr = 0;
