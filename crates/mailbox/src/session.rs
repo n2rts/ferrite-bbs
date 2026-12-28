@@ -143,6 +143,31 @@ pub struct PortInfo {
     pub heard: Option<i64>,
 }
 
+/// Waits for a connection out (`C`, a telnet gateway) while reading what
+/// the user types: a line `A` abandons it (`None`), as does hanging up. Any
+/// other line is dropped with a reminder, so it isn't run as a command, or
+/// sent to the far end, once the wait is over. Enter alone is a line like
+/// any other: easy to press by accident, so it doesn't abort.
+async fn abortable<T: Terminal + ?Sized, F: std::future::Future>(
+    t: &mut T,
+    connecting: F,
+) -> io::Result<Option<F::Output>> {
+    tokio::pin!(connecting);
+    loop {
+        tokio::select! {
+            // A connection that's ready wins over a line typed meanwhile.
+            biased;
+            done = &mut connecting => return Ok(Some(done)),
+            // Cancel-safe, as Terminal requires.
+            line = t.read_line() => match line? {
+                None => return Ok(None),
+                Some(l) if l.trim().eq_ignore_ascii_case("a") => return Ok(None),
+                Some(_) => t.write_text("Still trying; A aborts.\n").await?,
+            },
+        }
+    }
+}
+
 /// What a withdrawal says of deliveries it caught in flight: being offered
 /// now, so they may go, but won't be tried again.
 pub fn in_flight_words(names: &[String]) -> String {
@@ -2452,13 +2477,20 @@ impl<'a> Session<'a> {
             "mailbox: connecting out",
         );
         match port {
-            Some(p) => t.write_text(&format!("Trying {dest} on {p}...\n")).await?,
-            None => t.write_text(&format!("Trying {dest}...\n")).await?,
+            Some(p) => t.write_text(&format!("Trying {dest} on {p}... (A aborts)\n")).await?,
+            None => t.write_text(&format!("Trying {dest}... (A aborts)\n")).await?,
         }
         let started = std::time::Instant::now();
-        let opened = match port {
-            Some(p) => onward.connect_on(&user, p, &dest).await,
-            None => onward.connect(&user, &dest).await,
+        let connecting = match port {
+            Some(p) => onward.connect_on(&user, p, &dest),
+            None => onward.connect(&user, &dest),
+        };
+        let Some(opened) = abortable(t, connecting).await? else {
+            tracing::info!(
+                event = "mailbox.connect_aborted", user = %self.user.login, target = %dest,
+                "mailbox: connecting out abandoned by the user",
+            );
+            return t.write_text("Aborted.\n").await;
         };
         let mut link = match opened {
             Ok(link) => link,
@@ -2529,12 +2561,18 @@ impl<'a> Session<'a> {
                     event = "mailbox.gateway_telnet", user = %self.user.login, gateway = %g.name,
                     target = %addr, "mailbox: gateway (telnet)",
                 );
-                t.write_text(&format!("Trying {addr}...\n")).await?;
-                let connect = tokio::time::timeout(
+                t.write_text(&format!("Trying {addr}... (A aborts)\n")).await?;
+                let connecting = tokio::time::timeout(
                     Duration::from_secs(30),
                     ferrite_net::connect(&addr, None),
-                )
-                .await;
+                );
+                let Some(connect) = abortable(t, connecting).await? else {
+                    tracing::info!(
+                        event = "mailbox.connect_aborted", user = %self.user.login,
+                        target = %addr, "mailbox: connecting out abandoned by the user",
+                    );
+                    return t.write_text("Aborted.\n").await;
+                };
                 match connect {
                     Ok(Ok(stream)) => {
                         t.write_text("Connected. Disconnect from the far end to come back.\n")

@@ -139,6 +139,7 @@ login.store_unavailable
 mailbox.b1_over_telnet
 mailbox.command
 mailbox.connect
+mailbox.connect_aborted
 mailbox.connect_ended
 mailbox.connect_failed
 mailbox.copied

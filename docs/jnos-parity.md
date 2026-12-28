@@ -71,7 +71,7 @@ every mailbox command).
 | `MC`, `MM` | Implemented | Sysop copy and move |
 | `N`, `NODES`, `N node`, `NR` | Implemented | As JNOS: `N` lists nodes; a name is registered with `NAME` (and shown with `NAME` alone), not `N` |
 | `NRR` | Not planned | NET/ROM route record: a diagnostic few nodes answer; `NR` and `N node` show the routes |
-| `C` (connect onward) | Implemented | `C node` (a call or an alias from `N`) opens a NET/ROM circuit from the user's call, and `C port call` a direct AX.25 connection on one of the `[[axip]]` ports (the link stays on that port while it lasts, whatever else connects), until either end disconnects; accounts that may send only |
+| `C` (connect onward) | Implemented | `C node` (a call or an alias from `N`) opens a NET/ROM circuit from the user's call, and `C port call` a direct AX.25 connection on one of the `[[axip]]` ports (the link stays on that port while it lasts, whatever else connects), until either end disconnects; accounts that may send only. While it's connecting, `A` on a line of its own gives up (Enter alone doesn't, nor does another line, which is dropped rather than run afterwards); the telnet gateway likewise |
 | `T`, `TELNET host` | Partial | Named telnet gateways (`[[mailbox.gateway]]`), on every connection. Not planned: `T` to any host, which would let any user open connections from the station to anywhere |
 | `F`, `FINGER` | Partial | Named finger gateways. Not planned: `F user@host` to any host, for the same reason as `T` |
 | `J`, `JHEARD` | Implemented | The stations heard on each AX.25 port, latest first: when, and how many frames (the last 100 a port) |

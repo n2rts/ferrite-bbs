@@ -1017,7 +1017,7 @@ async fn the_motd_follows_the_greeting() {
 }
 
 /// A node at the far end of `C`: greets, answers each line, and on BYE says
-/// 73 and disconnects. Q5JKL-7 can't be reached.
+/// 73 and disconnects. Q5JKL-7 can't be reached; Q4GHI-7 never answers.
 #[derive(Debug, Default)]
 struct FarNode {
     asked: std::sync::Mutex<Vec<(String, String)>>,
@@ -1037,6 +1037,9 @@ impl ferrite_mailbox::Onward for FarNode {
 
     fn connect(&self, user: &str, dest: &str) -> ferrite_mailbox::onward::Connecting<'_> {
         self.asked.lock().unwrap().push((user.into(), dest.into()));
+        if dest == "Q4GHI-7" {
+            return Box::pin(std::future::pending());
+        }
         let reachable = dest != "Q5JKL-7";
         let heard = self.heard.clone();
         Box::pin(async move {
@@ -1081,7 +1084,7 @@ async fn connect_through_the_node() {
         session(&cx, &["q3def", "secret-3", "C qxyz", "hello", "BYE", "(later)", "B"]).await;
     assert_eq!(*node.asked.lock().unwrap(), [("Q3DEF".to_string(), "Q2XYZ-7".to_string())]);
     assert_eq!(*node.heard.lock().unwrap(), [b"hello\r".to_vec(), b"BYE\r".to_vec()]);
-    assert!(out.contains("Trying Q2XYZ-7...\nConnected to Q2XYZ-7."), "{out}");
+    assert!(out.contains("Trying Q2XYZ-7... (A aborts)\nConnected to Q2XYZ-7."), "{out}");
     assert!(out.contains("Welcome to QXYZ\r\nq2xyz> "), "{out}");
     assert!(out.contains("you said hello\r\n"), "{out}");
     assert!(out.contains("73\r\n\nBack at Q1ABC."), "{out}");
@@ -1097,6 +1100,23 @@ q3def> 73! Thank you"
     // tried as given.
     let (_, out) = session(&cx, &["q3def", "secret-3", "C q5jkl-7", "B"]).await;
     assert!(out.contains("Q5JKL-7: no route to that node"), "{out}");
+}
+
+/// `C` to a node that doesn't answer: a line typed meanwhile isn't a
+/// command (nor Enter alone an abort); `A` gives up at once, and the
+/// session goes on.
+#[tokio::test]
+async fn a_connect_that_hangs_is_aborted_with_a() {
+    let (cx, _) = context(vec![]);
+    let node = Arc::new(FarNode::default());
+    *cx.onward.lock().unwrap() = Some(node.clone());
+    let (_, out) = session(&cx, &["q3def", "secret-3", "C q4ghi-7", "L", "", "a", "B"]).await;
+    assert!(out.contains("Trying Q4GHI-7... (A aborts)"), "{out}");
+    assert_eq!(out.matches("Still trying; A aborts.").count(), 2, "L and Enter: {out}");
+    assert!(out.contains("Aborted."), "{out}");
+    assert!(!out.contains("No messages") && !out.contains("Msg#"), "L wasn't run: {out}");
+    assert!(out.contains("73! Thank you"), "the session goes on: {out}");
+    assert!(node.heard.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
