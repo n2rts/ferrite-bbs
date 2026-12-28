@@ -175,14 +175,24 @@ struct Gone {
     until: Instant,
 }
 
-/// A call given up before its answer came: kept a while so a late Connect
-/// Ack is answered with a disconnect, rather than leaving the far end a
-/// circuit nobody here will use.
+/// A call given up before its answer came (cancelled, out of retries, or
+/// out of routes): kept a while so a late Connect Ack from its far end is
+/// answered with a disconnect, rather than leaving the far end a circuit
+/// nobody here will use.
 #[derive(Debug)]
 struct Cancelled {
     index: u8,
     id: u8,
+    /// The node called: only an answer from it is this call's.
+    remote: Address,
     until: Instant,
+}
+
+/// Whether a Connect Ack from `origin` answers a call to `remote`: from the
+/// call asked for, or from one with the same base (the node hosting it;
+/// see [`Node::claim`]), whichever neighbor it came through.
+fn answers_for(origin: &Address, remote: &Address) -> bool {
+    origin == remote || origin.call() == remote.call()
 }
 
 #[derive(Debug)]
@@ -561,14 +571,9 @@ impl Node {
         let timeout = self.params.timeout;
         let Some(c) = self.circuits.get_mut(&circuit) else { return vec![] };
         // Before the Connect Ack there are no far-end circuit numbers to
-        // send a disconnect to: the call is dropped, and remembered for as
-        // long as the far end could still be answering it.
+        // send a disconnect to.
         if c.state == CState::Connecting {
-            let until = now + timeout * (self.params.retries + 1);
-            self.cancelled.retain(|k| k.until > now);
-            self.cancelled.push(Cancelled { index: circuit, id: c.id, until });
-            self.circuits.remove(&circuit);
-            return vec![Out::Closed { circuit, reason: "connect cancelled" }];
+            return vec![self.retire(circuit, "connect cancelled", now)];
         }
         c.state = CState::Disconnecting;
         c.pending.clear();
@@ -581,6 +586,20 @@ impl Node {
             neighbor,
             packet: self.packet(&remote, Hdr(ti, tid, 0, 0), Opcode::DisconnectRequest, 0, vec![]),
         }]
+    }
+
+    /// Ends circuit `index` here. One still being called is remembered for
+    /// as long as its far end could still answer, so a late Connect Ack
+    /// gets a disconnect; however it ended, the caller hears `reason`.
+    fn retire(&mut self, index: u8, reason: &'static str, now: Instant) -> Out {
+        if let Some(c) = self.circuits.remove(&index)
+            && c.state == CState::Connecting
+        {
+            let until = now + self.params.timeout * (self.params.retries + 1);
+            self.cancelled.retain(|k| k.until > now);
+            self.cancelled.push(Cancelled { index, id: c.id, remote: c.remote, until });
+        }
+        Out::Closed { circuit: index, reason }
     }
 
     /// Handles a NET/ROM packet from a neighbor.
@@ -719,16 +738,18 @@ impl Node {
                 }
             }
             Opcode::ConnectAck => {
-                let Some(c) = self
-                    .circuits
-                    .get_mut(&p.index)
-                    .filter(|c| c.id == p.id && c.state == CState::Connecting)
-                else {
+                let Some(c) = self.circuits.get_mut(&p.index).filter(|c| {
+                    c.id == p.id
+                        && c.state == CState::Connecting
+                        && answers_for(&p.origin, &c.remote)
+                }) else {
                     // The answer to a call given up meanwhile: the far end
                     // has a circuit for it now, so it's told to let go, with
                     // the numbers the ack gave.
                     self.cancelled.retain(|k| k.until > now);
-                    let late = self.cancelled.iter().any(|k| k.index == p.index && k.id == p.id);
+                    let late = self.cancelled.iter().any(|k| {
+                        k.index == p.index && k.id == p.id && answers_for(&p.origin, &k.remote)
+                    });
                     if late && p.flags & CHOKE == 0 {
                         let disc = self.packet(
                             &p.origin,
@@ -899,16 +920,14 @@ impl Node {
             let Some(c) = self.circuits.get_mut(&index) else { continue };
             c.retries += 1;
             if c.retries > retries_max {
-                self.circuits.remove(&index);
-                out.push(Out::Closed { circuit: index, reason: "timed out" });
+                out.push(self.retire(index, "timed out", now));
                 continue;
             }
             // Keep the same circuit numbers and retry budget, but a
             // withdrawn first hop must not strand an unanswered call.
             if c.state == CState::Connecting {
                 let Some(best) = self.table.get(&c.remote).and_then(|d| d.routes.first()) else {
-                    self.circuits.remove(&index);
-                    out.push(Out::Closed { circuit: index, reason: "no route to that node" });
+                    out.push(self.retire(index, "no route to that node", now));
                     continue;
                 };
                 c.neighbor = best.neighbor.clone();
@@ -1677,6 +1696,61 @@ mod tests {
         // Long after, a stray ack for it is just ignored.
         let later = now + Params::default().timeout * (Params::default().retries + 2);
         assert!(x.receive(&y.call, packet, later).is_empty());
+    }
+
+    #[test]
+    fn a_late_acceptance_after_the_route_is_lost_is_let_go() {
+        let (mut x, mut y) = pair();
+        let now = Instant::now();
+        x.params.obsolescence = 1;
+        x.add_neighbor(&y.call, "QXYZ");
+        let (c, req) = x.connect(&a("Q3DEF"), &y.call, now).unwrap();
+        let Out::Send { packet, .. } = &req[0] else { panic!() };
+        let answer = y.receive(&x.call, packet, now);
+        let Out::Send { packet: ack, .. } = &answer[0] else { panic!() };
+        x.obsolesce();
+        let due = x.next_deadline().unwrap();
+        assert_eq!(x.tick(due), vec![Out::Closed { circuit: c, reason: "no route to that node" }]);
+        let late = x.receive(&y.call, ack, due + Duration::from_millis(1));
+        run(&mut x, &mut y, late, true, due, &mut |_| false);
+        assert!(y.circuits.is_empty(), "peer still has the accepted circuit after route loss");
+    }
+
+    #[test]
+    fn a_late_acceptance_after_the_last_retry_is_let_go() {
+        let (mut x, mut y) = pair();
+        x.params.timeout = Duration::from_secs(5);
+        x.params.retries = 1;
+        let now = Instant::now();
+        let (c, _) = x.connect(&a("Q3DEF"), &y.call, now).unwrap();
+        let retry = x.tick(now + Duration::from_secs(5));
+        let Out::Send { packet, .. } = &retry[0] else { panic!() };
+        let answer = y.receive(&x.call, packet, now + Duration::from_secs(9));
+        let Out::Send { packet: ack, .. } = &answer[0] else { panic!() };
+        let end = now + Duration::from_secs(10);
+        assert_eq!(x.tick(end), vec![Out::Closed { circuit: c, reason: "timed out" }]);
+        let late = x.receive(&y.call, ack, end + Duration::from_millis(1));
+        run(&mut x, &mut y, late, true, end, &mut |_| false);
+        assert!(
+            y.circuits.is_empty(),
+            "peer still has the accepted circuit after retry exhaustion"
+        );
+    }
+
+    #[test]
+    fn a_late_acceptance_counts_only_from_the_node_called() {
+        let (mut x, mut y) = pair();
+        let now = Instant::now();
+        let (c, req) = x.connect(&a("Q3DEF"), &y.call, now).unwrap();
+        let Out::Send { packet, .. } = &req[0] else { panic!() };
+        let answer = y.receive(&x.call, packet, now);
+        let Out::Send { packet: ack, .. } = &answer[0] else { panic!() };
+        x.close(c, now);
+        let mut unrelated = Packet::decode(ack).unwrap();
+        unrelated.origin = a("Q4GHI-7");
+        let unexpected = x.receive(&y.call, &unrelated.encode(), now);
+        assert!(unexpected.is_empty(), "sent DISC for another origin: {unexpected:?}");
+        assert_eq!(first_packet(&x.receive(&y.call, ack, now)).opcode, Opcode::DisconnectRequest);
     }
 
     /// F71: a neighbor's advertisement below the minimum quality drops its

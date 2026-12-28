@@ -85,8 +85,11 @@ and shows in `status`.
 Outgoing AX.25 and NET/ROM calls wait up to two minutes for an answer.
 If the caller gives up, ferrite stops retrying that call and withdraws
 its unsent requests. Other circuits sharing the same link stay up. An
-answer that comes anyway is told to let go: a NET/ROM Connect Ack gets a
-disconnect request, and an AX.25 UA a DISC, with no session started.
+answer that comes anyway, to a call given up for any reason (the caller
+left, the retries ran out, the route went), is told to let go: a NET/ROM
+Connect Ack from the node called gets a disconnect request, and an AX.25
+UA on the link's own port a DISC, with no session started. That DISC
+doesn't disturb a new link to the same station on another port.
 Each retry of an unanswered NET/ROM call uses the best route then
 available, keeping the same circuit numbers and retry limit. If no route
 remains, the call ends. Established circuits keep their original next hop.
