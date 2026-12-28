@@ -173,6 +173,55 @@ impl Drop for Daemon {
     }
 }
 
+/// A second daemon on the same database is refused before it touches
+/// anything: the running one's offer in flight stays its own. Once the
+/// first has stopped, a start recovers the offer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_start_leaves_the_running_stations_offers_alone() {
+    let mut d = Daemon::start("review-owner", true, "", None).await;
+    let loaded = ferrite_config::load(&d.config).unwrap();
+    let mut s = ferrite_store::Store::open(&loaded.config.paths.database()).unwrap();
+    // Seed exactly the state a running outbound session owns.
+    let id = s
+        .transaction(|tx| {
+            let id = tx.insert_message(&ferrite_store::NewMessage {
+                origin: "test".into(),
+                raw: b"Subject: test\r\n\r\nbody\r\n".to_vec(),
+                ..Default::default()
+            })?;
+            tx.queue_forward(id, "Q2XYZ")?;
+            Ok(id)
+        })
+        .unwrap();
+    let owner = s.next_offer_session().unwrap();
+    assert_eq!(s.claim_offers("Q2XYZ", 0, 1, owner).unwrap().len(), 1);
+    let result = ferrite_daemon::run_until(
+        loaded,
+        tokio::time::sleep(Duration::from_secs(3)),
+        Duration::from_secs(2),
+    )
+    .await;
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("already running"), "{err}");
+    assert!(d.request(&Request::Status).await.is_some());
+    let state = s.offer_state(id, "Q2XYZ").unwrap();
+    let active = s.has_offered("Q2XYZ", Some(owner)).unwrap();
+    d.stop.take().unwrap().send(()).unwrap();
+    d.task.take().unwrap().await.unwrap().unwrap();
+    assert_eq!((state.as_deref(), active), (Some("offered"), true), "{err}");
+
+    // A real restart after the first daemon exits still recovers the offer.
+    ferrite_daemon::run_until(
+        ferrite_config::load(&d.config).unwrap(),
+        tokio::time::sleep(Duration::from_millis(200)),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(s.offer_state(id, "Q2XYZ").unwrap().as_deref(), Some("pending"));
+    assert!(!s.has_offered("Q2XYZ", Some(owner)).unwrap());
+}
+
 fn isolated(s: &StatusReport) -> Option<bool> {
     s.config["station"]["isolated"].as_bool()
 }

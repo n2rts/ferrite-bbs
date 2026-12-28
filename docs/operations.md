@@ -499,6 +499,18 @@ new version), and all of its schema steps commit together or not at all: a
 failed upgrade leaves the file at its old version. The copies aren't
 removed for you; delete them once the upgrade has proved itself.
 
+**One station per database.** The daemon locks `ferrite.db.lock`, beside
+the database, before it opens it, and holds the lock until it has stopped;
+a second daemon on the same database is refused at once, before it reads
+or changes anything. Whoever holds the lock owns what's in flight: a
+forwarding offer, or an email attempt. A start (the lock now its own) puts
+back the BBS offers the last run left in flight, and marks its email
+attempts uncertain (`smtp.attempts_uncertain`) for `forward unresolved`.
+`forward requeue` never takes a delivery a running station has in flight;
+with no station running, it takes the lock and does the same recovery
+first. An older binary doesn't take the lock: stop it before starting a
+newer one.
+
 `packaging/test-install.sh` rehearses all of this (a failed stop, a failed
 backup, a failed start, a damaged or missing backup, a restore that can't be
 copied) against a scratch directory, without root. CI runs it.

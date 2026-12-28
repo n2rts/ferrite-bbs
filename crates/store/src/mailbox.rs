@@ -272,6 +272,9 @@ pub struct Unresolved {
     /// after the end of data (connection closed)"; with its time.
     pub unconfirmed: Option<String>,
     pub unconfirmed_at: Option<i64>,
+    /// Offered, and a session owns it: in flight in the running station, or
+    /// left so by one that stopped (its next start settles it).
+    pub in_flight: bool,
 }
 
 /// What the database holds, visible and retained (F138).
@@ -330,6 +333,10 @@ pub struct Requeued {
     pub address: String,
     pub was: String,
     pub requeued: bool,
+    /// Its state after: `pending`, or `held` while the message is held.
+    pub now: String,
+    /// Not put back because a session owns it: in flight.
+    pub in_flight: bool,
 }
 
 /// One delivery in the forward queue, without its message: the one way to
@@ -625,15 +632,20 @@ impl Store {
     /// One store call, so nothing can change it between the check and the
     /// claim (F98). A hold placed once an attempt is in flight doesn't stop
     /// that attempt: the hold applies to what hasn't been tried.
+    /// The attempt owns it (a session number) until its outcome is
+    /// recorded: a sysop's requeue leaves it alone meanwhile. One a stop
+    /// interrupts loses its owner at the next start
+    /// ([`recover_offers`](Tx::recover_offers)): its outcome is uncertain.
     pub fn claim_delivery(&mut self, key: &QueueKey, now: i64) -> Result<Option<QueuedMessage>> {
+        let by = self.next_offer_session()?;
         let claimed = self.transaction(|tx| {
             Ok(tx.tx.execute(
-                "UPDATE forward_queue SET state = 'offered',
+                "UPDATE forward_queue SET state = 'offered', offered_by = ?5,
                         updated_at = CAST(strftime('%s', 'now') AS INTEGER)
                  WHERE message_id = ?1 AND partner = ?2 AND recipient = ?3
                    AND state IN ('pending', 'deferred')
                    AND (next_attempt_at IS NULL OR next_attempt_at <= ?4)",
-                params![key.message_id, key.partner, key.column(), now],
+                params![key.message_id, key.partner, key.column(), now, by],
             )? == 1)
         })?;
         if !claimed {
@@ -847,7 +859,8 @@ impl Store {
     pub fn forward_unresolved(&self, partner: &str) -> Result<Vec<Unresolved>> {
         let mut stmt = self.conn.prepare(
             "SELECT q.message_id, COALESCE(NULLIF(q.recipient, ''), m.to_addr, ''),
-                    COALESCE(m.msgid, ''), q.state, q.unconfirmed, q.unconfirmed_at
+                    COALESCE(m.msgid, ''), q.state, q.unconfirmed, q.unconfirmed_at,
+                    q.state = 'offered' AND q.offered_by IS NOT NULL
              FROM forward_queue q JOIN messages m ON m.id = q.message_id
              WHERE q.partner = ?1
                AND (q.state = 'offered' OR (q.unconfirmed IS NOT NULL AND q.state <> 'sent'))
@@ -861,6 +874,7 @@ impl Store {
                 state: r.get(3)?,
                 unconfirmed: r.get(4)?,
                 unconfirmed_at: r.get(5)?,
+                in_flight: r.get(6)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1384,6 +1398,22 @@ impl Tx<'_> {
         )?)
     }
 
+    /// What a station does as it starts, holding the station lock, so no
+    /// session can own anything: BBS offers left in flight go back in their
+    /// queues ([`release_offers`](Self::release_offers)), and email attempts
+    /// left in flight lose their owner, their outcome unknown, for the sysop
+    /// (`forward unresolved`, then `forward requeue`). Returns how many of
+    /// each.
+    pub fn recover_offers(&self) -> Result<(usize, usize)> {
+        let released = self.release_offers(None, None)?;
+        let uncertain = self.tx.execute(
+            "UPDATE forward_queue SET offered_by = NULL
+             WHERE state = 'offered' AND offered_by IS NOT NULL",
+            [],
+        )?;
+        Ok((released, uncertain))
+    }
+
     /// Claims one waiting delivery for forwarding session `by`.
     fn claim_row(
         &self,
@@ -1823,21 +1853,27 @@ impl Tx<'_> {
         partner: &str,
         which: Requeue<'_>,
     ) -> Result<Vec<Requeued>> {
-        let rows: Vec<(String, String, String)> = {
+        // An offer a session owns is in flight (or left so by a stop, until
+        // the next start settles it): its session records its outcome, and
+        // nothing here may take it from it. An offered one without an owner
+        // was cut off by a stop, its outcome unknown: the sysop's to decide.
+        let rows: Vec<(String, String, String, bool)> = {
             let mut stmt = self.tx.prepare(
-                "SELECT q.recipient, COALESCE(NULLIF(q.recipient, ''), m.to_addr, ''), q.state
+                "SELECT q.recipient, COALESCE(NULLIF(q.recipient, ''), m.to_addr, ''), q.state,
+                        q.state = 'offered' AND q.offered_by IS NOT NULL
                  FROM forward_queue q JOIN messages m ON m.id = q.message_id
                  WHERE q.message_id = ?1 AND q.partner = ?2 ORDER BY q.recipient",
             )?;
             let rows = stmt.query_map(params![message_id, partner], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?;
             rows.collect::<rusqlite::Result<_>>()?
         };
-        let retryable = |state: &str| {
-            matches!(state, "offered" | "rejected" | "declined" | "deferred" | "withdrawn")
+        let retryable = |state: &str, owned: bool| {
+            !owned
+                && matches!(state, "offered" | "rejected" | "declined" | "deferred" | "withdrawn")
         };
-        let uncertain = rows.iter().filter(|(_, _, s)| s == "offered").count();
+        let uncertain = rows.iter().filter(|(_, _, s, owned)| s == "offered" && !owned).count();
         let single = rows.len() == 1;
         let chosen = |address: &str, state: &str| match which {
             Requeue::Uncertain if uncertain > 0 => state == "offered",
@@ -1846,13 +1882,14 @@ impl Tx<'_> {
             Requeue::All => true,
         };
         let mut out = Vec::with_capacity(rows.len());
-        for (recipient, address, state) in rows {
-            let requeued = retryable(&state) && chosen(&address, &state);
+        for (recipient, address, state, owned) in rows {
+            let requeued = retryable(&state, owned) && chosen(&address, &state);
+            let mut now = state.clone();
             if requeued {
                 // A sysop's requeue starts a new retry window (F129), or,
                 // while the message is held, waits for its release, which
                 // starts one.
-                self.tx.execute(
+                now = self.tx.query_row(
                     &format!(
                         "UPDATE forward_queue SET
                                 state = CASE WHEN {HELD} THEN 'held' ELSE 'pending' END,
@@ -1860,12 +1897,14 @@ impl Tx<'_> {
                                 updated_at = CAST(strftime('%s', 'now') AS INTEGER),
                                 eligible_at = CASE WHEN {HELD} THEN NULL
                                               ELSE CAST(strftime('%s', 'now') AS INTEGER) END
-                         WHERE message_id = ?1 AND partner = ?2 AND recipient = ?3"
+                         WHERE message_id = ?1 AND partner = ?2 AND recipient = ?3
+                         RETURNING state"
                     ),
                     params![message_id, partner, recipient],
+                    |r| r.get(0),
                 )?;
             }
-            out.push(Requeued { address, was: state, requeued });
+            out.push(Requeued { address, was: state, requeued, now, in_flight: owned });
         }
         Ok(out)
     }
@@ -2365,6 +2404,30 @@ mod tests {
             })
             .unwrap();
         assert_eq!(by.as_deref(), Some("stop"), "the sender's stop stands as it was");
+    }
+
+    /// A station starting recovers what it left in flight: BBS offers go
+    /// back; email attempts keep their state but lose their owner, so a
+    /// sysop may requeue them. A requeue never takes an owned one.
+    #[test]
+    fn a_start_settles_what_was_left_in_flight() {
+        let (mut s, _, _) = setup();
+        let key = QueueKey::new(1, "SMTP", Some("q3def@example.org"));
+        s.transaction(|tx| {
+            tx.queue_delivery(1, "SMTP", Some("q3def@example.org"), false)?;
+            tx.queue_forward(2, "Q2XYZ")
+        })
+        .unwrap();
+        assert!(s.claim_delivery(&key, i64::MAX).unwrap().is_some());
+        let owner = s.next_offer_session().unwrap();
+        assert_eq!(s.claim_offers("Q2XYZ", 0, 10, owner).unwrap().len(), 1);
+        let held = s.transaction(|tx| tx.requeue_deliveries(1, "SMTP", Requeue::All)).unwrap();
+        assert!(!held[0].requeued && held[0].in_flight, "an owned attempt isn't taken");
+        assert_eq!(s.transaction(|tx| tx.recover_offers()).unwrap(), (1, 1));
+        assert_eq!(state(&s, 2), "pending");
+        assert_eq!(s.delivery_state(&key).unwrap().as_deref(), Some("offered"));
+        let r = s.transaction(|tx| tx.requeue_deliveries(1, "SMTP", Requeue::Uncertain)).unwrap();
+        assert!(r[0].requeued && r[0].now == "pending", "{r:?}");
     }
 
     /// The same for email in flight: refused, and the attempt deferred, it's

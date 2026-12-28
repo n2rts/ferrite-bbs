@@ -132,7 +132,9 @@ async fn a_delivery_completed_mid_batch_isnt_sent() {
 
 /// F98: a hold placed once an attempt is in flight doesn't stop it; the
 /// attempt's outcome stands, and a later release doesn't send it again.
-/// And an outcome doesn't overwrite a sysop's requeue made meanwhile.
+/// And a sysop's requeue meanwhile leaves the attempt alone, so its outcome
+/// is still recorded (once, F98 had the requeue win, which lost the outcome
+/// of mail that had gone, and sent it again).
 #[test]
 fn claims_and_outcomes() {
     let mut s = Store::open_in_memory().unwrap();
@@ -158,13 +160,14 @@ fn claims_and_outcomes() {
     s.transaction(|tx| tx.release_all(area, None)).unwrap();
     assert_eq!(s.deliveries(id).unwrap()[0].state, "sent", "not queued again by the release");
 
-    // A requeue while in flight: the late outcome doesn't overwrite it.
+    // A requeue while in flight: it isn't taken, and the outcome stands.
     s.transaction(|tx| tx.set_delivery_state(&key, "deferred", None)).unwrap();
     assert!(s.claim_delivery(&key, i64::MAX).unwrap().is_some());
-    s.transaction(|tx| tx.requeue_deliveries(id, "SMTP", ferrite_store::Requeue::All).map(|_| ()))
-        .unwrap();
-    assert!(!s.transaction(|tx| tx.finish_delivery(&key, "rejected", None)).unwrap());
-    assert_eq!(s.deliveries(id).unwrap()[0].state, "pending");
+    let r =
+        s.transaction(|tx| tx.requeue_deliveries(id, "SMTP", ferrite_store::Requeue::All)).unwrap();
+    assert!(!r[0].requeued && r[0].in_flight, "{r:?}");
+    assert!(s.transaction(|tx| tx.finish_delivery(&key, "rejected", None)).unwrap());
+    assert_eq!(s.deliveries(id).unwrap()[0].state, "rejected");
 }
 
 type Session = BufReader<DuplexStream>;

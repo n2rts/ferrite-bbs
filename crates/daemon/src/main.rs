@@ -911,11 +911,23 @@ fn unresolved(
             println!("    {at}: {what}");
         }
         let advice = match u.state.as_str() {
+            "offered" if u.in_flight && queue == "SMTP" => {
+                "in flight in the running station, which records its outcome (or, if the \
+                 station stopped, marked uncertain when it starts again)"
+                    .into()
+            }
+            "offered" if u.in_flight => {
+                "in flight in the running station's session with this partner, which settles it \
+                 (or, if the station stopped, put back in the queue when it starts again)"
+                    .into()
+            }
             "offered" => format!(
                 "outcome unknown, not retried: check with the far end, then \
-                 `ferrite-bbs forward requeue {} --to {}` if it should go again",
+                 `ferrite-bbs forward requeue {} --queue {queue} --to {}` if it should go again",
                 u.message_id, u.address
             ),
+            "held" => "waiting for a hold's release".into(),
+            "withdrawn" => "withdrawn: not retried unless requeued".into(),
             "rejected" => "given up after an unconfirmed attempt: the far end may have it".into(),
             _ => {
                 "being retried; the far end may already have it, so a copy may arrive twice".into()
@@ -938,14 +950,30 @@ fn requeue(
         Some(d) => d,
         None => ferrite_config::load(config_path)?.config.paths.database(),
     };
+    // With no station running (the lock is free), whatever it left in
+    // flight is settled first, as its start would: then nothing is owned,
+    // and an interrupted email is uncertain, the sysop's to requeue. With a
+    // station running, what's in flight is its own, and stays so.
+    let station = ferrite_daemon::station_lock(&db)?;
     let mut store = ferrite_store::Store::open(&db)?;
+    if station.is_some() {
+        let (released, uncertain) = store.transaction(|tx| tx.recover_offers())?;
+        if released + uncertain > 0 {
+            println!(
+                "the station isn't running: {released} offers it left in flight put back, \
+                 {uncertain} interrupted emails marked uncertain"
+            );
+        }
+    }
     let queue = queue.to_ascii_uppercase();
     let report = store.transaction(|tx| tx.requeue_deliveries(message_id, &queue, which))?;
+    drop(station);
     if report.is_empty() {
         eprintln!("message {message_id} isn't in the {queue} queue");
         return Ok(ExitCode::FAILURE);
     }
-    let why = |was: &str| match was {
+    let why = |r: &ferrite_store::Requeued| match r.was.as_str() {
+        _ if r.in_flight => "offered: in flight in the running station, which settles it",
         "sent" => "sent: already delivered, so not sent again",
         "held" => "held: it waits for a hold to be released (see the hold queue)",
         "pending" => "pending: already waiting to go",
@@ -955,8 +983,11 @@ fn requeue(
     let put_back = report.iter().filter(|r| r.requeued).count();
     let mut lines = Vec::new();
     for r in &report {
-        let what =
-            if r.requeued { format!("{} -> pending", r.was) } else { why(&r.was).to_string() };
+        let what = match (r.requeued, r.now.as_str()) {
+            (false, _) => why(r).to_string(),
+            (true, "held") => format!("{} -> held: goes when the hold is released", r.was),
+            (true, now) => format!("{} -> {now}, with a new retry window from now", r.was),
+        };
         lines.push(format!(
             "  {}: {what}",
             if r.address.is_empty() { "(no address)" } else { &r.address }
@@ -969,10 +1000,7 @@ fn requeue(
         }
         return Ok(ExitCode::FAILURE);
     }
-    println!(
-        "message {message_id}: {put_back} put back in the {queue} queue, each with a new retry \
-         window from now"
-    );
+    println!("message {message_id}: {put_back} put back in the {queue} queue");
     for l in &lines {
         println!("{l}");
     }

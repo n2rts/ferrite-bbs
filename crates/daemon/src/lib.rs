@@ -121,22 +121,41 @@ pub async fn run_until(
     // Workers that shutdown waits for.
     let mut workers = workers::Workers::new();
 
-    // The store, on its own thread.
+    // The store, on its own thread. First the station lock: until it's
+    // ours, another daemon may be running on this database, and nothing
+    // here may change it (not even a migration, or the recovery below,
+    // which would take a running station's offers from it). Held until
+    // this function returns, after everything has stopped.
     let db = config.paths.database();
+    let Some(_station) = station_lock(&db)? else {
+        anyhow::bail!(
+            "another ferrite-bbs is already running on {} (it holds {})",
+            db.display(),
+            lock_path(&db).display()
+        );
+    };
     let mut store =
         ferrite_store::Store::open(&db).with_context(|| format!("opening {}", db.display()))?;
     tracing::info!(event = "store.open", path = %db.display(), "store: open");
-    // Offers to BBS partners left in flight when the station last stopped:
-    // back in their queues (the partner's BID check stops a duplicate), or
-    // withdrawn if that was asked for meanwhile.
-    let released = store
-        .transaction(|tx| tx.release_offers(None, None))
-        .context("putting back offers left in flight")?;
+    // What the station left in flight when it last stopped: offers to BBS
+    // partners go back in their queues (the partner's BID check stops a
+    // duplicate), or are withdrawn if that was asked for meanwhile; email
+    // attempts are marked uncertain, for the sysop.
+    let (released, uncertain) = store
+        .transaction(|tx| tx.recover_offers())
+        .context("recovering what was left in flight")?;
     if released > 0 {
         tracing::info!(
             event = "forwarding.offers_released",
             messages = released,
             "forwarding: offers left in flight put back",
+        );
+    }
+    if uncertain > 0 {
+        tracing::warn!(
+            event = "smtp.attempts_uncertain",
+            messages = uncertain,
+            "smtp: email attempts left in flight, outcome unknown (see forward unresolved)",
         );
     }
     let store = ferrite_store::StoreHandle::spawn(store);
@@ -879,6 +898,42 @@ async fn shutdown_signal() {
 /// doesn't depend on sending (F52); `age_days = 0` keeps entries forever.
 fn wp_tasks(wp: &ferrite_config::WhitePages) -> (bool, bool) {
     (!wp.destinations.is_empty() && wp.update_hours > 0, wp.age_days > 0)
+}
+
+/// Where the station lock for database `db` is: beside it, `<db>.lock`.
+/// The file stays; only the lock on it comes and goes.
+pub fn lock_path(db: &std::path::Path) -> std::path::PathBuf {
+    let mut name = db.file_name().unwrap_or_default().to_os_string();
+    name.push(".lock");
+    db.with_file_name(name)
+}
+
+/// Takes the station lock for database `db`, if nobody holds it: the
+/// running daemon holds it from before it opens the database until it has
+/// stopped. Whoever holds it owns every offer in flight there, and may
+/// recover what a stopped station left. `Ok(None)`: someone holds it (a
+/// running daemon). The lock goes with the file handle.
+pub fn station_lock(db: &std::path::Path) -> anyhow::Result<Option<std::fs::File>> {
+    let path = lock_path(db);
+    // Read-only once it exists: a lock needs no more, and a file another
+    // account made (a sysop's command run as root) still locks.
+    let file = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("creating {}", path.display()))?,
+        Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => {
+            Err(e).with_context(|| format!("locking {}", path.display()))
+        }
+    }
 }
 
 #[cfg(test)]

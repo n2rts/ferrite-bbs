@@ -4528,9 +4528,9 @@ mod tests {
     #[tokio::test]
     async fn a_crossed_call_leaves_the_calling_sessions_offers_alone() {
         use ferrite_store::{NewMessage, UserRecord};
-        let (mut d, _cmds) = driver();
+        let (mut d, mut cmds) = driver();
         let fwd = d.fwd.clone();
-        let _guard = fwd.sessions.begin("Q2XYZ").unwrap();
+        let guard = fwd.sessions.begin("Q2XYZ").unwrap();
         let id = fwd
             .store
             .call(|s| {
@@ -4569,6 +4569,27 @@ mod tests {
             Some("offered"),
             "incoming SID released the outgoing session's live claim"
         );
+        assert!(fwd.sessions.begin("Q2XYZ").is_none());
+        drop(incoming);
+        pump(&mut d, &mut cmds).await;
+        d.settle_credits();
+        assert!(d.circuits.is_empty() && d.credits.is_empty());
+        // The owner aborts. A subsequent call can retry exactly this offer.
+        fwd.store
+            .call(move |s| {
+                assert!(s.has_offered("Q2XYZ", Some(1)).unwrap());
+                assert_eq!(
+                    s.transaction(|tx| tx.release_offers(Some("Q2XYZ"), Some(1))).unwrap(),
+                    1
+                );
+                let due = s.forward_queue("Q2XYZ", 10).unwrap();
+                assert_eq!(due.len(), 1);
+                assert_eq!(due[0].message_id, id);
+            })
+            .await
+            .unwrap();
+        drop(guard);
+        assert!(fwd.sessions.begin("Q2XYZ").is_some());
     }
 
     /// Over the budget, a shared link loses only the ended session's text
@@ -4593,6 +4614,55 @@ mod tests {
         assert_eq!(link.backlog_of(PID_NONE), 0, "the text, none of it sent, all dropped");
         assert_eq!(link.state(), State::Connected, "the link stays up");
         assert!(d.retained().1 <= RETAINED_BUDGET);
+    }
+
+    /// A link reset (SABM) on a shared link: it drops the text frame out
+    /// awaiting acknowledgement and keeps the one not yet sent. The charge
+    /// comes back for what was dropped, once, however often it's settled;
+    /// the reset isn't taken for an acknowledgement; and a real one later
+    /// returns the rest, once.
+    #[tokio::test]
+    async fn a_reset_returns_only_what_it_dropped_and_only_once() {
+        let far = Address::parse("Q3DEF").unwrap();
+        let (mut d, _cmds, peer) = direct(&far).await;
+        let node = d.node.call.clone();
+        let key = (node.clone(), far.clone());
+        let chan = Chan::Link(key.clone());
+        d.on_frame(0, frame(&node, &far, sabm(), b"")).await;
+        d.on_frame(0, nr_ack(&node, &far, 0, 0)).await;
+        assert!(d.netrom_links.contains(&key));
+        let now = Instant::now();
+        let _ = heard(&peer).await;
+        // One text frame is outstanding. A busy indication keeps the second pending.
+        let ev = d.links.get_mut(&key).unwrap().send(PID_NONE, b"first", now);
+        d.on_link_events(&key, ev).await;
+        assert_eq!(text(&heard(&peer).await).1, 1);
+        let busy = Control::S { kind: ferrite_ax25::Supervisory::Rnr, nr: 0, pf: false };
+        d.on_frame(0, frame(&node, &far, busy, b"")).await;
+        let ev = d.links.get_mut(&key).unwrap().send(PID_NONE, b"second", now);
+        assert!(ev.is_empty());
+        assert_eq!(d.retained().1, 11);
+        let _t = d.new_terminal(chan.clone(), "Q3DEF".into());
+        let room = d.credits[&chan].room.clone();
+        assert_eq!(room.available_permits(), OUTPUT_ALLOWANCE - 11);
+        assert_eq!(d.retained().1, 0);
+
+        d.on_frame(0, frame(&node, &far, sabm(), b"")).await;
+        d.settle_credits();
+        d.settle_credits();
+        let got = heard(&peer).await;
+        assert_eq!(text(&got).1, 1);
+        assert!(got.iter().any(|f| f.info == b"second"));
+        assert_eq!(d.links[&key].acked_frames(), 0);
+        assert_eq!(d.links[&key].backlog_of(PID_NONE), 6);
+        assert_eq!(room.available_permits(), OUTPUT_ALLOWANCE - 6);
+
+        let ack = Control::S { kind: ferrite_ax25::Supervisory::Rr, nr: 1, pf: false };
+        d.on_frame(0, frame(&node, &far, ack, b"")).await;
+        d.settle_credits();
+        d.settle_credits();
+        assert_eq!(room.available_permits(), OUTPUT_ALLOWANCE);
+        assert_eq!(d.credits[&chan].owed, 0);
     }
 
     /// The charge a new session starts with for text left on its link comes

@@ -417,7 +417,10 @@ async fn an_unrecorded_delivery_survives_a_restart() {
     assert_eq!(delivered().await, 1);
     assert_eq!(smtp_state(&store, id).await, "offered", "in flight, durably");
 
-    // Restart: a fresh client.
+    // Restart: what the daemon's start does (the attempt loses its owner,
+    // its outcome uncertain), and a fresh client.
+    let recovered = store.call(|s| s.transaction(|tx| tx.recover_offers())).await.unwrap().unwrap();
+    assert_eq!(recovered, (0, 1));
     let after = client();
     assert_eq!(after.uncertain().await.unwrap(), [(id, "pat@elsewhere.example.org".to_string())]);
     assert_eq!(after.run_once().await, 0, "not sent again");

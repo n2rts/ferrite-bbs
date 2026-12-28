@@ -198,6 +198,7 @@ pop3.not_marked_read
 pop3.revoked
 routing.no_rules_file
 routing.rules_loaded
+smtp.attempts_uncertain
 smtp.authenticated
 smtp.changed_in_flight
 smtp.claim_failed

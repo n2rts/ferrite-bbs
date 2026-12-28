@@ -96,6 +96,60 @@ async fn session(caller: &Forwarder, answerer: &Forwarder) -> (Summary, Summary,
     (c, a, cw, aw)
 }
 
+/// A crossed call answered receive-only, with real mail: the caller's
+/// bulletin is filed once, and the answering side's claimed delivery and
+/// its waiting one are as they were.
+async fn receive_only<T: Terminal>(mut ta: T, mut tb: T, binary: bool) {
+    let caller = station("Q1ABC", "Q2XYZ");
+    let receiver = station("Q2XYZ", "Q1ABC");
+    post(&caller, "tech@ww", MessageType::Bulletin, "incoming", b"from caller").await;
+    post(&receiver, "tech@ww", MessageType::Bulletin, "claimed", b"busy").await;
+    post(&receiver, "tech@ww", MessageType::Bulletin, "waiting", b"later").await;
+    let guard = receiver.sessions.begin("Q1ABC").unwrap();
+    let id = receiver
+        .store
+        .call(|s| {
+            let owner = s.next_offer_session().unwrap();
+            s.claim_offers("Q1ABC", 0, 1, owner).unwrap()[0].message_id
+        })
+        .await
+        .unwrap();
+    let answer = async {
+        tb.write_text(&format!("{}\n>\n", ferrite_fwd::sid::ours_for(binary))).await.unwrap();
+        let sid = Sid::parse(&tb.read_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(sid.b1(), binary);
+        receiver.answer_receive_only(&mut tb, "Q1ABC", &sid).await.unwrap()
+    };
+    let call = async { caller.call(&mut ta, "Q2XYZ").await.unwrap() };
+    let (c, r) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(call, answer)
+    })
+    .await
+    .unwrap();
+    assert_eq!((c.sent, c.received, r.sent, r.received), (1, 0, 0, 1));
+    let filed = area_bodies(&receiver, "tech").await;
+    assert_eq!(filed.iter().filter(|m| m.contains("from caller")).count(), 1);
+    receiver
+        .store
+        .call(move |s| {
+            assert_eq!(s.offer_state(id, "Q1ABC").unwrap().as_deref(), Some("offered"));
+            assert_eq!(s.forward_queue("Q1ABC", 10).unwrap().len(), 1);
+        })
+        .await
+        .unwrap();
+    drop(guard);
+    assert!(receiver.sessions.begin("Q1ABC").is_some());
+}
+
+#[tokio::test]
+async fn a_crossed_call_receives_in_b1_and_ascii() {
+    let (a, b) = tokio::io::duplex(65536);
+    receive_only(Pipe::new(a), Pipe::new(b), true).await;
+    let (a, b) = tokio::io::duplex(65536);
+    use ferrite_telnet::TelnetTerminal;
+    receive_only(TelnetTerminal::new(a, "a"), TelnetTerminal::new(b, "b"), false).await;
+}
+
 async fn area_bodies(f: &Forwarder, area: &str) -> Vec<String> {
     let area = area.to_string();
     f.store

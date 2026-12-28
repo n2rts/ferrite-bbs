@@ -54,6 +54,118 @@ const MIXED: &[(&str, &str)] = &[
     ("three@example.org", "deferred"),
 ];
 
+/// A running station's session has a BBS offer in flight (the station
+/// holds its lock): `forward requeue` leaves it alone, so the partner's
+/// confirmation, after a sysop's hold, is still recorded as sent, and a
+/// release doesn't make it eligible again.
+#[test]
+fn requeue_leaves_a_running_stations_offer_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = queued(dir.path(), &[]);
+    let _station = ferrite_daemon::station_lock(&dir.path().join("station.db")).unwrap().unwrap();
+    let mut db = Store::open(&dir.path().join("station.db")).unwrap();
+    let (area, uid) = db
+        .transaction(|tx| {
+            let area = tx.ensure_area("tech", None, ferrite_store::AreaKind::Public, true)?;
+            let uid = tx.add_to_area(id, area, None)?;
+            tx.queue_forward(id, "Q2XYZ")?;
+            Ok((area, uid))
+        })
+        .unwrap();
+    let owner = db.next_offer_session().unwrap();
+    assert_eq!(db.claim_offers("Q2XYZ", 0, 1, owner).unwrap().len(), 1);
+    let out = requeue(dir.path(), id, &["--queue", "Q2XYZ"]);
+    // The partner confirms after a sysop places a hold.
+    db.transaction(|tx| tx.set_hold(area, uid, Some(&ferrite_store::Hold::Manual))).unwrap();
+    let recorded = db.transaction(|tx| tx.set_offer_state(id, "Q2XYZ", "sent")).unwrap();
+    db.transaction(|tx| tx.set_hold(area, uid, None)).unwrap();
+    let state = db.offer_state(id, "Q2XYZ").unwrap();
+    assert_eq!((recorded, state.as_deref()), (1, Some("sent")), "{}", text(&out));
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("in flight in the running station"), "{}", text(&out));
+}
+
+/// The same for an email attempt in flight: its outcome is the attempt's
+/// to record, not a requeue's to take, even by `--all`.
+#[test]
+fn requeue_leaves_a_running_stations_email_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = queued(dir.path(), &[("one@example.org", "pending")]);
+    let _station = ferrite_daemon::station_lock(&dir.path().join("station.db")).unwrap().unwrap();
+    let mut db = Store::open(&dir.path().join("station.db")).unwrap();
+    let key = ferrite_store::QueueKey::new(id, "SMTP", Some("one@example.org"));
+    assert!(db.claim_delivery(&key, i64::MAX).unwrap().is_some());
+    let out = requeue(dir.path(), id, &["--all"]);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(db.transaction(|tx| tx.finish_delivery(&key, "sent", None)).unwrap());
+    assert_eq!(db.delivery_state(&key).unwrap().as_deref(), Some("sent"));
+}
+
+/// With no station running, what one left in flight is settled first, as
+/// its start would: the BBS offer goes back in the queue, and the email
+/// attempt, its outcome unknown, is the sysop's to requeue, which works.
+#[test]
+fn requeue_with_the_station_stopped_settles_what_it_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = queued(dir.path(), &[("one@example.org", "pending")]);
+    let mut db = Store::open(&dir.path().join("station.db")).unwrap();
+    db.transaction(|tx| tx.queue_forward(id, "Q2XYZ")).unwrap();
+    let key = ferrite_store::QueueKey::new(id, "SMTP", Some("one@example.org"));
+    assert!(db.claim_delivery(&key, i64::MAX).unwrap().is_some());
+    let owner = db.next_offer_session().unwrap();
+    assert_eq!(db.claim_offers("Q2XYZ", 0, 1, owner).unwrap().len(), 1);
+    drop(db);
+    let out = requeue(dir.path(), id, &["--to", "one@example.org"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("1 offers it left in flight put back, 1 interrupted emails"));
+    let db = Store::open(&dir.path().join("station.db")).unwrap();
+    assert_eq!(db.delivery_state(&key).unwrap().as_deref(), Some("pending"));
+    assert_eq!(db.offer_state(id, "Q2XYZ").unwrap().as_deref(), Some("pending"));
+}
+
+/// A withdrawn delivery requeued while its message is held waits for the
+/// release, and the report says so, not "pending".
+#[test]
+fn requeue_reports_a_held_delivery_as_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = queued(dir.path(), &[]);
+    let mut db = Store::open(&dir.path().join("station.db")).unwrap();
+    db.transaction(|tx| {
+        let area = tx.ensure_area("tech", None, ferrite_store::AreaKind::Public, true)?;
+        let uid = tx.add_to_area(id, area, None)?;
+        tx.queue_forward(id, "Q2XYZ")?;
+        tx.withdraw_unsent(id)?;
+        tx.set_hold(area, uid, Some(&ferrite_store::Hold::Manual))?;
+        Ok(())
+    })
+    .unwrap();
+    let out = requeue(dir.path(), id, &["--queue", "Q2XYZ"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(db.offer_state(id, "Q2XYZ").unwrap().as_deref(), Some("held"));
+    let report = text(&out);
+    assert!(report.contains("held") && !report.contains("-> pending"), "{report}");
+}
+
+/// `forward unresolved` on a BBS queue: an offer a session owns is in
+/// flight, settled by the station, not an email to requeue.
+#[test]
+fn unresolved_says_a_bbs_offer_is_the_stations_to_settle() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = queued(dir.path(), &[]);
+    let mut db = Store::open(&dir.path().join("station.db")).unwrap();
+    db.transaction(|tx| tx.queue_forward(id, "Q2XYZ")).unwrap();
+    let owner = db.next_offer_session().unwrap();
+    assert_eq!(db.claim_offers("Q2XYZ", 0, 1, owner).unwrap().len(), 1);
+    let out = Command::new(env!("CARGO_BIN_EXE_ferrite-bbs"))
+        .args(["forward", "unresolved", "--queue", "Q2XYZ", "--db"])
+        .arg(dir.path().join("station.db"))
+        .output()
+        .unwrap();
+    let report = text(&out);
+    assert!(out.status.success() && report.contains("offered"), "{report}");
+    assert!(!report.contains("not retried") && !report.contains("forward requeue"), "{report}");
+}
+
 fn pair(a: &str, b: &str) -> (String, String) {
     (a.into(), b.into())
 }
