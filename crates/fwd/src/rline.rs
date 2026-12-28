@@ -1,5 +1,8 @@
 //! R: lines, the routing trail each forwarding station adds at the top of a
-//! message body: `R:250815/1854z @:Q2XYZ.#RICH.NY.USA.NOAM $:DXQK_Q2XYZ`.
+//! message body: `R:250815/1854z @:Q2XYZ.#RICH.NY.USA.NOAM $:DXQK_Q2XYZ`
+//! (JNOS, FBB, ferrite), or LinBPQ's `R:250815/1854Z 1556@Q2XYZ.#RICH.NY.USA.NOAM
+//! LinBPQ6.0.26`, with its message number and no BID. Either may carry free
+//! text and a software name after the address.
 //!
 //! The newest line is first; the last one is the originating station's.
 
@@ -29,7 +32,7 @@ pub fn parse(body: &[u8]) -> Vec<RLine> {
         let time = words.next().and_then(parse_stamp);
         let host = rest
             .split_whitespace()
-            .find_map(|w| w.strip_prefix("@:").or_else(|| w.strip_prefix('@')))
+            .find_map(ferrite_core::message::rline_host)
             .map(str::to_ascii_uppercase);
         let station = host.as_ref().map(|h| h.split('.').next().unwrap_or(h).to_string());
         out.push(RLine { time, station, host });
@@ -55,10 +58,17 @@ fn parse_stamp(s: &str) -> Option<i64> {
     jiff::tz::Offset::UTC.to_timestamp(d.to_datetime(t)).ok().map(|ts| ts.as_second())
 }
 
+/// What this station's R: lines say it runs, after the address, as JNOS
+/// puts its own (`jnos 2.0r`): where every BBS already reads past it.
+pub const SOFTWARE: &str = concat!("ferrite-bbs ", env!("CARGO_PKG_VERSION"));
+
 /// This station's R: line for a message passing through now.
 pub fn make(hierarchy: &str, bid: Option<&str>, now: jiff::Timestamp) -> String {
-    let mut line =
-        format!("R:{} @:{}", now.strftime("%y%m%d/%H%Mz"), hierarchy.to_ascii_uppercase());
+    let mut line = format!(
+        "R:{} @:{} {SOFTWARE}",
+        now.strftime("%y%m%d/%H%Mz"),
+        hierarchy.to_ascii_uppercase()
+    );
     if let Some(b) = bid {
         line.push_str(&format!(" $:{b}"));
     }
@@ -92,13 +102,36 @@ mod tests {
         assert_eq!(origin.to_string(), "2025-08-15T18:54:00Z");
     }
 
+    /// The forms seen on the air: JNOS's with free text and its software
+    /// before the BID, LinBPQ's (message number, software, no BID), and
+    /// FBB's (`#:` its message number, `[town]`), ending at the originating
+    /// FBB station.
+    #[test]
+    fn parses_jnos_and_linbpq_lines() {
+        let body = b"R:261228/0035z @:Q2XYZ.#RICH.NY.USA.NOAM $:1556_Q5JKL\r\n\
+            R:261228/0034z @:Q3DEF.#NNJ.NJ.USA.NOAM [via a mesh] jnos 2.0r $:1556_Q5JKL\r\n\
+            R:261228/0034Z 41327@Q4GHI.#SENC.NC.USA.NOAM LinBPQ6.0.24\r\n\
+            R:261228/0026Z 1556@Q5JKL.#EPA.PA.USA.NOAM LinBPQ6.0.26\r\n\
+            R:261228/0019Z @:Q1XYZ.#ZH1.NLD.EURO #:65139 [Springfield] $:3432-Q1XYZ\r\n\r\nHello\r\n";
+        let lines = parse(body);
+        let stations: Vec<_> = lines.iter().map(|l| l.station.as_deref().unwrap_or("?")).collect();
+        assert_eq!(stations, ["Q2XYZ", "Q3DEF", "Q4GHI", "Q5JKL", "Q1XYZ"]);
+        assert_eq!(lines[4].host.as_deref(), Some("Q1XYZ.#ZH1.NLD.EURO"), "the originator");
+        let origin = jiff::Timestamp::from_second(origin_time(&lines).unwrap()).unwrap();
+        assert_eq!(origin.to_string(), "2026-12-28T00:19:00Z");
+        // Not a station: a mail address in free text, a bare @.
+        let odd = parse(b"R:261228/0034z note to q3def@example.org @ $:X_Q1ABC\r\n");
+        assert_eq!(odd[0].station, None);
+    }
+
     #[test]
     fn makes_a_line() {
         let now: jiff::Timestamp = "2026-12-20T20:05:00Z".parse().unwrap();
         assert_eq!(
             make("q1abc.#nyc.ny.usa.noam", Some("1_Q1ABC"), now),
-            "R:261220/2005z @:Q1ABC.#NYC.NY.USA.NOAM $:1_Q1ABC"
+            format!("R:261220/2005z @:Q1ABC.#NYC.NY.USA.NOAM {SOFTWARE} $:1_Q1ABC")
         );
+        assert!(SOFTWARE.starts_with("ferrite-bbs ") && !SOFTWARE.contains(['@', '$']));
         let lines = parse(make("Q1ABC", None, now).as_bytes());
         assert_eq!(lines[0].station.as_deref(), Some("Q1ABC"));
         assert_eq!(lines[0].time, Some(now.as_second()));

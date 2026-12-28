@@ -155,16 +155,31 @@ pub fn body_of(raw: &[u8]) -> &[u8] {
     &raw[split(raw).body_start..]
 }
 
+/// The station's address in one word of an R: line, if the word is one:
+/// `@:CALL.HIER` (JNOS, FBB), `@CALL.HIER`, or `NNN@CALL.HIER`, LinBPQ's,
+/// with its own message number before the `@`. Anything else on the line
+/// (a time, `$:BID`, a software name, free text) isn't. Only a number may
+/// come before the `@`, so a mail address in free text isn't taken for one.
+pub fn rline_host(word: &str) -> Option<&str> {
+    if let Some(host) = word.strip_prefix("@:").or_else(|| word.strip_prefix('@')) {
+        return Some(host).filter(|h| !h.is_empty());
+    }
+    let (number, host) = word.split_once('@')?;
+    (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) && !host.is_empty())
+        .then_some(host)
+}
+
 /// The stations a message's R: lines say it has passed through, by base
-/// call, upper case: each `@:CALL` (or `@CALL`) in the run of `R:` lines at
-/// the top of its body. `R:261223/0608Z @:Q2XYZ.#NYC.NY.USA.NOAM ...`
-/// gives `Q2XYZ`.
+/// call, upper case: each station address ([`rline_host`]) in the run of
+/// `R:` lines at the top of its body. `R:261223/0608Z
+/// @:Q2XYZ.#NYC.NY.USA.NOAM ...` gives `Q2XYZ`, and so does LinBPQ's
+/// `R:261223/0608Z 1556@Q2XYZ.#NYC.NY.USA.NOAM LinBPQ6.0.26`.
 pub fn rline_calls(raw: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(body_of(raw));
     let mut calls = Vec::new();
     for line in text.lines().map(str::trim_start).take_while(|l| l.starts_with("R:")) {
         for word in line.split_whitespace() {
-            let Some(at) = word.strip_prefix("@:").or_else(|| word.strip_prefix('@')) else {
+            let Some(at) = rline_host(word) else {
                 continue;
             };
             let call = at.split(['.', '-']).next().unwrap_or("");
@@ -188,6 +203,21 @@ pub fn decode_text(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every R: line form names its station: JNOS's, FBB's, and OpenBCM's
+    /// `@:`, LinBPQ's `NNN@`; a mail address in free text doesn't.
+    #[test]
+    fn rline_calls_reads_every_form() {
+        let raw = b"Subject: x\r\n\r\n\
+            R:261228/0035z @:Q2XYZ.#RICH.NY.USA.NOAM [via a mesh] jnos 2.0r $:1_Q5JKL\r\n\
+            R:261228/0034Z 41327@Q4GHI.#SENC.NC.USA.NOAM LinBPQ6.0.24 see q3def@example.org\r\n\
+            R:261228/0026Z @:Q5JKL.#ZH1.NLD.EURO #:65139 [Springfield] $:1_Q5JKL\r\n\
+            R:261228/0021z @:Q3DEF.ITA.EU [Springfield] obcm1.13-38-g65b7\r\n\r\nHi\r\n";
+        assert_eq!(rline_calls(raw), ["Q2XYZ", "Q4GHI", "Q5JKL", "Q3DEF"]);
+        assert_eq!(rline_host("1556@Q4GHI.#EPA"), Some("Q4GHI.#EPA"));
+        assert_eq!(rline_host("q3def@example.org"), None);
+        assert_eq!(rline_host("@"), None);
+    }
 
     #[test]
     fn bodies_and_text() {
