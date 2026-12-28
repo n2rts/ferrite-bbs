@@ -578,6 +578,17 @@ impl Store {
         )?)
     }
 
+    /// Whether a delivery to `partner` is in flight (`offered`): what
+    /// [`release_offers`](Tx::release_offers) would put back. A read, so a
+    /// session with nothing to put back doesn't need to write to start.
+    pub fn has_offered(&self, partner: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM forward_queue WHERE partner = ?1 AND state = 'offered')",
+            [partner],
+            |r| r.get(0),
+        )?)
+    }
+
     /// The deliveries waiting for `partner`, as keys, in the order the
     /// queue is served (soonest due first with `due_by`, then by message), at
     /// most `limit`. No message bodies are read (F97).
@@ -653,6 +664,9 @@ impl Store {
         limit: i64,
     ) -> Result<Vec<QueuedMessage>> {
         let batch = self.queued(partner, None, after_id, limit)?;
+        if batch.is_empty() {
+            return Ok(batch);
+        }
         let claimed = self.transaction(|tx| {
             let mut claimed = Vec::with_capacity(batch.len());
             for m in &batch {

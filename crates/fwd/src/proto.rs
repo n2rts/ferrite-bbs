@@ -737,7 +737,7 @@ impl Drop for Offers {
         // Queued now, so it comes before anything the station does next.
         let partner = std::mem::take(&mut self.partner);
         self.store.call_later(move |s| {
-            if let Err(e) = s.transaction(|tx| tx.release_offers(Some(&partner))) {
+            if let Err(e) = release_in(s, &partner) {
                 tracing::warn!(
                     event = "forwarding.release_failed", %partner, error = %e,
                     "forwarding: unfinished offers not put back; the next session will",
@@ -750,10 +750,18 @@ impl Drop for Offers {
 async fn release_offers(store: &StoreHandle, partner: &str) -> io::Result<usize> {
     let p = partner.to_string();
     store
-        .call(move |s| s.transaction(|tx| tx.release_offers(Some(&p))))
+        .call(move |s| release_in(s, &p))
         .await
         .map_err(io::Error::other)?
         .map_err(io::Error::other)
+}
+
+/// Puts back `partner`'s unfinished offers, writing only if there are any.
+fn release_in(s: &mut ferrite_store::Store, partner: &str) -> ferrite_store::Result<usize> {
+    if !s.has_offered(partner)? {
+        return Ok(0);
+    }
+    s.transaction(|tx| tx.release_offers(Some(partner)))
 }
 
 /// Messages transmitted that the partner hasn't confirmed yet, as

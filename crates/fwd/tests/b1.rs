@@ -749,6 +749,23 @@ async fn a_stop_in_flight_that_loses_records_the_send() {
     assert_eq!(area_count(&b, "tech").await, 1);
 }
 
+/// A session with nothing to put back, send, or receive doesn't write:
+/// another writer holding the database (a backup, a sqlite3 shell) doesn't
+/// hold it up or fail it.
+#[tokio::test]
+async fn a_session_with_nothing_to_do_needs_no_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.db");
+    let a = station_with("Q1ABC", "Q2XYZ", Store::open(&path).unwrap());
+    let lock = ferrite_store::rusqlite::Connection::open(&path).unwrap();
+    lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let mut t = support::Script::new(format!("{}\r>\rFQ\r", ferrite_mailbox::SID_B1).as_bytes());
+    let started = std::time::Instant::now();
+    a.call(&mut t, "Q2XYZ").await.unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(2), "it waited on the lock");
+    lock.execute_batch("ROLLBACK").unwrap();
+}
+
 /// A sender's stop arriving the instant an offer is claimed: a trigger asks
 /// for it, as `KS` would then.
 fn stop_on_claim(path: &std::path::Path) {
