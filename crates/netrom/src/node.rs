@@ -219,6 +219,9 @@ pub struct Node {
     next_id: u8,
     gone: Vec<Gone>,
     cancelled: Vec<Cancelled>,
+    /// Stopping: a new circuit is refused, before anything is allocated
+    /// or acknowledged; open circuits go on (`stop_accepting`).
+    refusing: bool,
 }
 
 impl Node {
@@ -233,6 +236,7 @@ impl Node {
             next_id: 1,
             gone: Vec::new(),
             cancelled: Vec::new(),
+            refusing: false,
         }
     }
 
@@ -567,6 +571,14 @@ impl Node {
     /// far end keeps a session this node has forgotten, and LinBPQ 6.0.26.1
     /// takes the next connect from the same user as part of it (no Connect
     /// Ack; its old data instead).
+    /// From now on, a request for a new circuit is refused (a choked
+    /// Connect Ack, as when no circuit is free), so its caller hears no,
+    /// not a connection that's then dropped. Circuits already open, and a
+    /// repeated request for one, are handled as before. For a stop.
+    pub fn stop_accepting(&mut self) {
+        self.refusing = true;
+    }
+
     pub fn abort_all(&mut self, now: Instant) -> Vec<Out> {
         let open: Vec<Circuit> = self
             .circuits
@@ -694,7 +706,8 @@ impl Node {
                 let (index, id, w, fresh) = match existing {
                     Some((i, id, w)) => (i, id, w, false),
                     None => {
-                        let Some((i, id)) = self.alloc() else {
+                        let free = if self.refusing { None } else { self.alloc() };
+                        let Some((i, id)) = free else {
                             let refuse = self.packet(
                                 &p.origin,
                                 Hdr(p.index, p.id, 0, 0),
@@ -1785,6 +1798,29 @@ mod tests {
             "sent DISC for another origin: {unexpected:?}"
         );
         assert_eq!(first_packet(&x.receive(&y.call, ack, now)).opcode, Opcode::DisconnectRequest);
+    }
+
+    /// Stopping: a new circuit is refused (choked ack, nothing allocated),
+    /// while one already open still has its repeated request answered.
+    #[test]
+    fn a_node_that_stops_accepting_refuses_only_new_circuits() {
+        let (mut x, mut y) = pair();
+        let now = Instant::now();
+        let (_, req) = x.connect(&a("Q3DEF"), &y.call, now).unwrap();
+        let Out::Send { packet: open, .. } = &req[0] else { panic!() };
+        let first = y.receive(&x.call, open, now);
+        assert!(first.iter().any(|o| matches!(o, Out::Incoming { .. })));
+        y.stop_accepting();
+        // The same request again (our ack lost): answered as before.
+        let again = first_packet(&y.receive(&x.call, open, now));
+        assert_eq!((again.opcode, again.flags & CHOKE), (Opcode::ConnectAck, 0));
+        // A new one: refused, and nothing taken for it.
+        let (c, req) = x.connect(&a("Q4GHI"), &y.call, now).unwrap();
+        let Out::Send { packet: new, .. } = &req[0] else { panic!() };
+        let refusal = y.receive(&x.call, new, now);
+        assert_eq!(y.circuits.len(), 1);
+        let Out::Send { packet: no, .. } = &refusal[0] else { panic!("{refusal:?}") };
+        assert_eq!(x.receive(&y.call, no, now), [Out::Closed { circuit: c, reason: "refused" }]);
     }
 
     /// A Connect Ack with the call's numbers from another SSID of the node

@@ -976,6 +976,9 @@ impl Driver {
     ) {
         let started = Instant::now();
         self.stopping = true;
+        // A new circuit is refused by the node itself, before it's
+        // acknowledged.
+        self.node.stop_accepting();
         self.waiting.clear();
         self.cancelled_links.clear();
         let outs = self.node.abort_all(started);
@@ -1684,11 +1687,6 @@ impl Driver {
                     }
                     evs.extend(link.send(PID_NETROM, &packet, now));
                     Box::pin(self.on_link_events(&key, evs)).await;
-                }
-                Out::Incoming { circuit, .. } if self.stopping => {
-                    // Stopping: told no at once.
-                    let outs = self.node.abort(circuit, now);
-                    Box::pin(self.on_node(outs)).await;
                 }
                 Out::Incoming { circuit, user, node } => {
                     tracing::info!(
@@ -3706,6 +3704,49 @@ mod tests {
         d.on_frame(0, delayed_ua(&here, &far, true)).await;
         assert!(heard(&peer).await.is_empty(), "opened a link for a call given up");
         assert!(d.links.is_empty());
+    }
+
+    /// A stopping node refuses a new circuit asked for over a link that's
+    /// still open (here, in the frame that acknowledges its last output):
+    /// the caller hears refused, never connected.
+    #[tokio::test]
+    async fn a_stopping_node_refuses_a_new_circuit_on_an_open_link() {
+        let far = Address::parse("Q2XYZ-7").unwrap();
+        let (mut d, _cmds, socket) = direct(&far).await;
+        let here = d.node.call.clone();
+        d.on_frame(0, frame(&here, &far, sabm(), b"")).await;
+        let outstanding = nr_ack(&far, &here, 0, 0).info;
+        d.on_node(vec![Out::Send { neighbor: far.clone(), packet: outstanding }]).await;
+        let sent = heard(&socket).await;
+        assert!(sent.iter().any(|f| f.pid == Some(PID_NETROM)));
+
+        let mut caller = Node::new(far.clone(), "QXYZ", NodeParams::default());
+        caller.add_neighbor(&here, "QABC");
+        let (circuit, request) =
+            caller.connect(&Address::parse("Q3DEF").unwrap(), &here, Instant::now()).unwrap();
+        let Out::Send { packet, .. } = &request[0] else { panic!() };
+        let mut incoming = frame(&here, &far, Control::I { ns: 0, nr: 1, poll: false }, packet);
+        incoming.pid = Some(PID_NETROM);
+        let (_cmd_tx, mut cmds) = mpsc::channel(4);
+        let (tx, mut frames) = mpsc::channel(4);
+        tx.send((0, incoming)).await.unwrap();
+        // End the link after the response, independent of the response length.
+        let mut dm = frame(&here, &far, Control::U { kind: Unnumbered::Dm, pf: true }, b"");
+        dm.command = false;
+        tx.send((0, dm)).await.unwrap();
+        d.wind_down(&mut cmds, &mut frames).await;
+
+        let mut events = Vec::new();
+        for f in heard(&socket).await {
+            if f.pid == Some(PID_NETROM) {
+                events.extend(caller.receive(&here, &f.info, Instant::now()));
+            }
+        }
+        assert!(
+            !events.contains(&Out::Connected { circuit }),
+            "caller saw success during shutdown: {events:?}"
+        );
+        assert!(events.contains(&Out::Closed { circuit, reason: "refused" }), "{events:?}");
     }
 
     fn delayed_ua(local: &Address, remote: &Address, final_bit: bool) -> Frame {
