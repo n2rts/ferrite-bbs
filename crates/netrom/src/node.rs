@@ -949,8 +949,20 @@ impl Node {
         self.circuits.values().filter_map(|c| c.deadline).min()
     }
 
-    /// Runs timers: retransmits, or gives up after `retries`.
+    /// When the first of the circuits remembered after they ended (calls
+    /// given up, circuits the peer disconnected) may be forgotten: a
+    /// [`tick`](Self::tick) then drops it, so an idle node keeps none past
+    /// its time.
+    pub fn forget_by(&self) -> Option<Instant> {
+        let cancelled = self.cancelled.iter().map(|k| k.until);
+        cancelled.chain(self.gone.iter().map(|g| g.until)).min()
+    }
+
+    /// Runs timers: retransmits, or gives up after `retries`; and forgets
+    /// what's remembered past its time ([`forget_by`](Self::forget_by)).
     pub fn tick(&mut self, now: Instant) -> Vec<Out> {
+        self.cancelled.retain(|k| k.until > now);
+        self.gone.retain(|g| g.until > now);
         let mut out = Vec::new();
         let mut probe = Vec::new();
         let due: Vec<u8> = self
@@ -1700,6 +1712,55 @@ mod tests {
         let Out::Send { packet: original, .. } = &first[0] else { unreachable!() };
         assert_eq!(packet, original, "the retry must identify the same call");
         assert_eq!(x.circuits[&c].neighbor, backup);
+    }
+
+    /// N18: a call retried by another route may be answered by both: the
+    /// first ack connects it, the other (same numbers) is nothing more,
+    /// whichever path's comes first.
+    #[test]
+    fn a_call_answered_by_both_routes_connects_once() {
+        let (dest, primary, backup) = (a("Q3DEF-7"), a("Q2XYZ-7"), a("Q4GHI-7"));
+        for primary_first in [true, false] {
+            let mut x = Node::new(a("Q1ABC-7"), "A", Params::default());
+            let advertise = |x: &mut Node, via: &Address, quality: u8| {
+                let entry = NodesEntry {
+                    dest: dest.clone(),
+                    alias: "DEST".into(),
+                    neighbor: dest.clone(),
+                    quality,
+                };
+                x.receive_nodes(via, &Nodes { alias: "VIA".into(), entries: vec![entry] })
+            };
+            advertise(&mut x, &primary, 255);
+            advertise(&mut x, &backup, 240);
+            let now = Instant::now();
+            let (c, _) = x.connect(&a("Q5JKL"), &dest, now).unwrap();
+            advertise(&mut x, &primary, 100);
+            let retry = x.tick(x.next_deadline().unwrap());
+            assert!(matches!(&retry[0], Out::Send { neighbor, .. } if *neighbor == backup));
+            // The far node took the request (and its repeat) as one circuit.
+            let ack = Packet {
+                origin: dest.clone(),
+                dest: x.call.clone(),
+                ttl: 7,
+                index: c,
+                id: x.circuits[&c].id,
+                tx: 9,
+                rx: 42,
+                opcode: Opcode::ConnectAck,
+                flags: 0,
+                payload: vec![4],
+            }
+            .encode();
+            let (first, second) =
+                if primary_first { (&primary, &backup) } else { (&backup, &primary) };
+            let one = x.receive(first, &ack, now);
+            assert_eq!(one, [Out::Connected { circuit: c }], "primary_first {primary_first}");
+            let two = x.receive(second, &ack, now);
+            assert!(two.is_empty(), "primary_first {primary_first}: a second outcome {two:?}");
+            assert_eq!(x.circuits.len(), 1);
+            assert_eq!(x.circuits[&c].state, CState::Connected);
+        }
     }
 
     #[test]

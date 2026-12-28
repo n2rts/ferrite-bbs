@@ -922,6 +922,8 @@ impl Driver {
                 .chain(self.releasing.values())
                 .filter_map(Link::next_deadline)
                 .chain(self.node.next_deadline())
+                .chain(self.node.forget_by())
+                .chain(self.cancelled_links.values().copied())
                 .chain(self.abandoned.values().map(|since| *since + ABANDON_GRACE))
                 .min()
                 .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
@@ -1506,6 +1508,12 @@ impl Driver {
                     if let Some((reply, _)) = self.connecting_links.remove(key) {
                         let _ = reply.send(Err(why.to_string()));
                     }
+                    // Its SABMs went unanswered to the last: an answer may
+                    // still be on its way, and gets a DISC, as for an open
+                    // given up.
+                    if why == "no answer" {
+                        self.remember_cancelled(key, Instant::now());
+                    }
                     self.direct.remove(key);
                     self.closing.remove(key);
                     self.netrom_links.remove(key);
@@ -1774,6 +1782,8 @@ impl Driver {
     /// reply channel closed: while a connect is opening, the driver holds
     /// its terminal, so that's the only sign).
     async fn cancel_opens(&mut self, now: Instant) {
+        // Cancelled opens past their time are forgotten.
+        self.cancelled_links.retain(|_, until| *until > now);
         let cancelled: Vec<_> = self
             .connecting
             .iter()
@@ -3747,6 +3757,144 @@ mod tests {
             "caller saw success during shutdown: {events:?}"
         );
         assert!(events.contains(&Out::Closed { circuit, reason: "refused" }), "{events:?}");
+    }
+
+    /// C09: the far end's SABM took over from an open given up; the old
+    /// SABM's UA, arriving after, is nothing to the link that's up, and
+    /// the next text reaches its one session.
+    #[tokio::test]
+    async fn an_old_answer_after_a_takeover_leaves_the_new_link_alone() {
+        let (bbs, far) = (Address::parse("Q1ABC").unwrap(), Address::parse("Q2XYZ").unwrap());
+        let (mut d, _cmds) = driver();
+        let peers = two_ports(&mut d).await;
+        let (reply, wait) = oneshot::channel();
+        d.open_link(bbs.clone(), "FIRST", far.clone(), reply, Instant::now()).await;
+        drop(wait);
+        d.close_abandoned().await;
+        d.on_frame(0, frame(&bbs, &far, sabm(), b"")).await;
+        let key = (bbs.clone(), far.clone());
+        assert_eq!(d.direct.len(), 1, "one session on the far end's link");
+        let _ = heard(&peers[0]).await;
+        d.on_frame(0, delayed_ua(&bbs, &far, true)).await;
+        d.on_frame(0, frame(&bbs, &far, Control::I { ns: 0, nr: 0, poll: false }, b"hi\r")).await;
+        let got = heard(&peers[0]).await;
+        assert!(!got.iter().any(is(Unnumbered::Disc)), "old cleanup tore it down: {got:?}");
+        assert_eq!(d.links[&key].state(), State::Connected);
+        assert_eq!(d.direct.len(), 1);
+        assert!(d.releasing.is_empty() && d.cancelled_links.is_empty());
+    }
+
+    /// C10: an old port's release whose DISC is never answered retries on
+    /// that port alone, then ends, while the new link on the other port
+    /// carries its data throughout.
+    #[tokio::test]
+    async fn an_unanswered_release_retries_only_on_its_own_port() {
+        let (local, far) = (Address::parse("Q1ABC").unwrap(), Address::parse("Q2XYZ").unwrap());
+        let (mut d, mut cmds) = driver();
+        let peers = two_ports(&mut d).await;
+        let (reply, wait) = oneshot::channel();
+        d.open_link(local.clone(), "FIRST", far.clone(), reply, Instant::now()).await;
+        drop(wait);
+        d.close_abandoned().await;
+        let (reply, next) = oneshot::channel();
+        d.open_link(local.clone(), "SECOND", far.clone(), reply, Instant::now()).await;
+        d.on_frame(0, delayed_ua(&local, &far, true)).await;
+        d.on_frame(1, delayed_ua(&local, &far, true)).await;
+        let mut terminal = next.await.unwrap().unwrap();
+        let (_, _) = (heard(&peers[0]).await, heard(&peers[1]).await);
+        // A's DISC never answered: each retry on A, none on B.
+        let slot = ((local.clone(), far.clone()), 0);
+        let mut discs = 0;
+        while let Some(due) = d.releasing.get(&slot).and_then(Link::next_deadline) {
+            d.tick_releasing(due).await;
+            discs += heard(&peers[0]).await.iter().filter(|f| is(Unnumbered::Disc)(f)).count();
+            assert!(!heard(&peers[1]).await.iter().any(is(Unnumbered::Disc)));
+        }
+        assert!(discs > 0, "A's DISC was retried");
+        assert!(d.releasing.is_empty(), "A's release ended");
+        // B is up and carries data.
+        terminal.write_text("still here\n").await.unwrap();
+        pump(&mut d, &mut cmds).await;
+        assert_eq!(text(&heard(&peers[1]).await).0, "still here\r");
+        assert_eq!(d.links[&(local, far)].state(), State::Connected);
+    }
+
+    /// C11: the waiter gone and the UA arriving on the same turn, either
+    /// way round: no session without an owner, and nothing left after.
+    #[tokio::test]
+    async fn a_waiter_gone_as_the_answer_comes_leaves_nothing() {
+        let (bbs, far) = (Address::parse("Q1ABC").unwrap(), Address::parse("Q2XYZ").unwrap());
+        let key = (bbs.clone(), far.clone());
+        for ua_first in [true, false] {
+            let (mut d, mut cmds) = driver();
+            let peers = two_ports(&mut d).await;
+            let (reply, wait) = oneshot::channel();
+            d.open_link(bbs.clone(), "FIRST", far.clone(), reply, Instant::now()).await;
+            let _ = heard(&peers[0]).await;
+            drop(wait);
+            if ua_first {
+                // Up, but its terminal has no one: the sweep ends it.
+                d.on_frame(0, delayed_ua(&bbs, &far, true)).await;
+                let later = Instant::now() + ABANDON_GRACE;
+                d.close_abandoned().await;
+                d.close_abandoned_at(later).await;
+                pump(&mut d, &mut cmds).await;
+            } else {
+                d.close_abandoned().await;
+                d.on_frame(0, delayed_ua(&bbs, &far, true)).await;
+            }
+            let got = heard(&peers[0]).await;
+            assert!(got.iter().any(is(Unnumbered::Disc)), "ua_first {ua_first}: {got:?}");
+            d.on_frame(0, delayed_ua(&bbs, &far, true)).await;
+            assert!(
+                d.links.is_empty()
+                    && d.releasing.is_empty()
+                    && d.direct.is_empty()
+                    && d.connecting_links.is_empty()
+                    && d.cancelled_links.is_empty(),
+                "ua_first {ua_first}: something left"
+            );
+            assert!(!d.link_port.contains_key(&key));
+        }
+    }
+
+    /// C12: an open given up and never answered is forgotten once its time
+    /// is past, with nothing else happening; a UA after that is no answer.
+    #[tokio::test]
+    async fn a_cancelled_open_is_forgotten_on_time() {
+        let (bbs, far) = (Address::parse("Q1ABC").unwrap(), Address::parse("Q2XYZ").unwrap());
+        let (mut d, _cmds) = driver();
+        let peers = two_ports(&mut d).await;
+        let (reply, wait) = oneshot::channel();
+        d.open_link(bbs.clone(), "FIRST", far.clone(), reply, Instant::now()).await;
+        drop(wait);
+        d.close_abandoned().await;
+        let _ = heard(&peers[0]).await;
+        let until = *d.cancelled_links.values().next().expect("remembered");
+        assert!(until <= Instant::now() + 2 * LinkParams::default().t1);
+        d.cancel_opens(until).await;
+        assert!(d.cancelled_links.is_empty(), "kept past its time");
+    }
+
+    /// C13: an open whose SABMs all went unanswered is remembered as one
+    /// given up: a UA just after gets a DISC.
+    #[tokio::test]
+    async fn an_answer_just_after_the_last_sabm_is_let_go() {
+        let (bbs, far) = (Address::parse("Q1ABC").unwrap(), Address::parse("Q2XYZ").unwrap());
+        let (mut d, _cmds) = driver();
+        let peers = two_ports(&mut d).await;
+        let (reply, wait) = oneshot::channel();
+        d.open_link(bbs.clone(), "FIRST", far.clone(), reply, Instant::now()).await;
+        let key = (bbs.clone(), far.clone());
+        while let Some(due) = d.links.get(&key).and_then(Link::next_deadline) {
+            let evs = d.links.get_mut(&key).unwrap().tick(due);
+            d.on_link_events(&key, evs).await;
+        }
+        assert_eq!(wait.await.unwrap().err().as_deref(), Some("no answer"));
+        let _ = heard(&peers[0]).await;
+        d.on_frame(0, delayed_ua(&bbs, &far, true)).await;
+        assert!(heard(&peers[0]).await.iter().any(is(Unnumbered::Disc)));
+        assert!(!d.direct.contains_key(&key), "no session on it");
     }
 
     fn delayed_ua(local: &Address, remote: &Address, final_bit: bool) -> Frame {
