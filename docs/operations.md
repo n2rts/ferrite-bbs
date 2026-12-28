@@ -500,7 +500,8 @@ failed upgrade leaves the file at its old version. The copies aren't
 removed for you; delete them once the upgrade has proved itself.
 
 **One station per database.** The daemon locks `ferrite.db.lock`, beside
-the database, before it opens it, and holds the lock until it has stopped;
+the database, before it opens it, and holds the lock until the database
+is closed, its last write done (even past a stop that ran out of time);
 a second daemon on the same database is refused at once, before it reads
 or changes anything. Whoever holds the lock owns what's in flight: a
 forwarding offer, or an email attempt. A start (the lock now its own) puts

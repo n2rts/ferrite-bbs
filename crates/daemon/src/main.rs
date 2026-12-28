@@ -968,6 +968,9 @@ fn requeue(
     }
     let queue = queue.to_ascii_uppercase();
     let report = store.transaction(|tx| tx.requeue_deliveries(message_id, &queue, which))?;
+    // The database closed (its last write, a checkpoint, done) before the
+    // station is let go.
+    drop(store);
     drop(station);
     if report.is_empty() {
         eprintln!("message {message_id} isn't in the {queue} queue");

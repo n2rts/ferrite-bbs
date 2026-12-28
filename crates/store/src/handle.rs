@@ -111,7 +111,30 @@ impl StoreHandle {
     }
 
     /// [`spawn`](Self::spawn), with room for `capacity` jobs at once.
-    pub fn spawn_with(mut store: Store, capacity: usize) -> Self {
+    pub fn spawn_with(store: Store, capacity: usize) -> Self {
+        Self::spawn_inner(store, capacity, || {})
+    }
+
+    /// Keep the owner's guard until the store thread has finished its last
+    /// admitted write and closed the database. Dropping the receiver (for
+    /// example at the shutdown deadline) cannot release the guard early.
+    pub fn spawn_guarded(
+        store: Store,
+        guard: impl Send + 'static,
+    ) -> (Self, oneshot::Receiver<()>) {
+        let (done, closed) = oneshot::channel();
+        let handle = Self::spawn_inner(store, DEFAULT_CAPACITY, move || {
+            drop(guard);
+            let _ = done.send(());
+        });
+        (handle, closed)
+    }
+
+    fn spawn_inner(
+        mut store: Store,
+        capacity: usize,
+        on_close: impl FnOnce() + Send + 'static,
+    ) -> Self {
         let (tx, rx) = mpsc::channel::<Msg>();
         let alive = Arc::new(AtomicBool::new(true));
         let running = Running(alive.clone());
@@ -145,6 +168,8 @@ impl StoreHandle {
                         }
                     }
                 }
+                drop(store);
+                on_close();
             })
             .expect("spawning the store thread");
         let capacity = capacity.max(1);

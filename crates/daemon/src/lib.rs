@@ -124,10 +124,10 @@ pub async fn run_until(
     // The store, on its own thread. First the station lock: until it's
     // ours, another daemon may be running on this database, and nothing
     // here may change it (not even a migration, or the recovery below,
-    // which would take a running station's offers from it). Held until
-    // this function returns, after everything has stopped.
+    // which would take a running station's offers from it). The store
+    // thread keeps the lock until it has closed the database.
     let db = station_path(&config.paths.database())?;
-    let Some(_station) = station_lock(&db)? else {
+    let Some(station_guard) = station_lock(&db)? else {
         anyhow::bail!(
             "another ferrite-bbs is already running on {} (it holds {})",
             db.display(),
@@ -158,7 +158,7 @@ pub async fn run_until(
             "smtp: email attempts left in flight, outcome unknown (see forward unresolved)",
         );
     }
-    let store = ferrite_store::StoreHandle::spawn(store);
+    let (store, store_closed) = ferrite_store::StoreHandle::spawn_guarded(store, station_guard);
 
     // Routing rules.
     let routes_path = &config.paths.routes_file;
@@ -176,6 +176,8 @@ pub async fn run_until(
         );
         ferrite_routing::Routes::default()
     };
+    #[cfg(test)]
+    let _ = OBSERVE_STORE.try_with(|capture| capture.send(store.clone()));
     let station = ferrite_routing::Station {
         callsign: config.station.callsign.clone(),
         hosts: config.station.hostname.iter().map(|h| h.to_lowercase()).collect(),
@@ -832,11 +834,12 @@ pub async fn run_until(
         );
     }
     drain_work(&registry, &mut workers, drain).await;
-    // What the store was given before this finishes first; then it closes.
-    if tokio::time::timeout(drain, store.read(|_| ())).await.is_err() {
+    // Stop follows the writes already admitted. A timeout ends the wait,
+    // but the store still owns the station until its last write finishes.
+    store.shutdown();
+    if tokio::time::timeout(drain, store_closed).await.is_err() {
         tracing::warn!(event = "store.drain_overdue", "store: didn't finish in time");
     }
-    store.shutdown();
     tracing::info!(event = "daemon.stopped", "daemon: stopped");
     match fatal {
         Some(e) => Err(e),
@@ -961,6 +964,124 @@ pub fn station_lock(db: &std::path::Path) -> anyhow::Result<Option<std::fs::File
         Err(std::fs::TryLockError::Error(e)) => {
             Err(e).with_context(|| format!("locking {}", path.display()))
         }
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static OBSERVE_STORE: tokio::sync::mpsc::UnboundedSender<ferrite_store::StoreHandle>;
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    /// D06: the store overruns the shutdown deadline with results still
+    /// queued. The daemon returns on time, but the station stays the old
+    /// store's until its last write is done: no successor can take the
+    /// lock and reclaim what those results then overwrite. Afterwards the
+    /// lock is free.
+    #[tokio::test]
+    async fn overdue_store_retains_station_ownership_until_its_last_write() {
+        use ferrite_store::{NewMessage, QueueKey, Store};
+        use std::time::Duration;
+        use tokio::sync::oneshot;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("bbs.toml");
+        let endpoint = if cfg!(windows) {
+            std::path::PathBuf::from(format!(r"\\.\pipe\ferrite-drain-{}", std::process::id()))
+        } else {
+            dir.path().join("admin.sock")
+        };
+        std::fs::write(&config, format!(
+            "[station]\ncallsign = 'Q1ABC'\nisolated = true\n[paths]\ndata_dir = '.'\n[admin]\nsocket = '{}'\n",
+            endpoint.display()
+        )).unwrap();
+        let loaded = ferrite_config::load(&config).unwrap();
+        let db = loaded.config.paths.database();
+        let (capture, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(super::OBSERVE_STORE.scope(
+            capture,
+            super::run_until(loaded, async { stopped.await.unwrap() }, Duration::from_millis(100)),
+        ));
+        let handle = received.recv().await.unwrap();
+        let (id, key) = handle
+            .call(|s| {
+                let id = s
+                    .transaction(|tx| {
+                        let id = tx.insert_message(&NewMessage {
+                            origin: "test".into(),
+                            raw: b"Subject: held commit\r\n\r\nbody\r\n".to_vec(),
+                            ..Default::default()
+                        })?;
+                        tx.queue_forward(id, "Q2XYZ")?;
+                        tx.queue_forward(id, "SMTP")?;
+                        Ok(id)
+                    })
+                    .unwrap();
+                let owner = s.next_offer_session().unwrap();
+                assert_eq!(s.claim_offers("Q2XYZ", 0, 1, owner).unwrap().len(), 1);
+                let key = QueueKey::new(id, "SMTP", None);
+                assert!(s.claim_delivery(&key, i64::MAX).unwrap().is_some());
+                (id, key)
+            })
+            .await
+            .unwrap();
+        // Stall a job before either outcome reaches SQLite. Both writes
+        // have been admitted to the real store before shutdown starts.
+        let (resume, wait) = std::sync::mpsc::channel();
+        let (entered, blocked) = oneshot::channel();
+        handle.call_later(move |_| {
+            entered.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(15)).unwrap();
+        });
+        blocked.await.unwrap();
+        let (result, completed) = oneshot::channel();
+        let old_key = key.clone();
+        handle.call_later(move |s| {
+            let changed = s
+                .transaction(|tx| {
+                    Ok((
+                        tx.set_offer_state(id, "Q2XYZ", "sent")?,
+                        tx.finish_delivery(&old_key, "sent", None)?,
+                    ))
+                })
+                .unwrap();
+            result.send(changed).unwrap();
+        });
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap();
+        assert!(handle.is_alive());
+        let second = super::station_lock(&db).unwrap();
+        // Model a successor only if the actual station lock was handed out.
+        if second.is_some() {
+            let mut s = Store::open(&db).unwrap();
+            assert_eq!(s.transaction(|tx| tx.recover_offers()).unwrap(), (1, 1));
+            let owner = s.next_offer_session().unwrap();
+            assert_eq!(s.claim_offers("Q2XYZ", 0, 1, owner).unwrap().len(), 1);
+            let report = s
+                .transaction(|tx| tx.requeue_deliveries(id, "SMTP", ferrite_store::Requeue::All))
+                .unwrap();
+            assert!(report[0].requeued);
+            assert!(s.claim_delivery(&key, i64::MAX).unwrap().is_some());
+        }
+        resume.send(()).unwrap();
+        assert_eq!(completed.await.unwrap(), (1, true));
+        let check = Store::open_existing(&db).unwrap();
+        let bbs = check.offer_state(id, "Q2XYZ").unwrap();
+        let smtp = check.delivery_state(&key).unwrap();
+        assert!(
+            second.is_none(),
+            "lock handed out early, replacement rows after old results: BBS {bbs:?}, SMTP {smtp:?}"
+        );
+        assert_eq!((bbs.as_deref(), smtp.as_deref()), (Some("sent"), Some("sent")));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while super::station_lock(&db).unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 }
 
