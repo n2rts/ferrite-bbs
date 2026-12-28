@@ -553,6 +553,17 @@ impl Node {
         sends
     }
 
+    /// Circuits closing (their sessions ended) with data still to go, and
+    /// how much: what the node keeps for sessions that are gone.
+    pub fn closing(&self) -> Vec<(Circuit, usize)> {
+        self.circuits
+            .iter()
+            .filter(|(_, c)| c.state == CState::Closing)
+            .map(|(&i, _)| (i, self.backlog(i)))
+            .filter(|(_, n)| *n > 0)
+            .collect()
+    }
+
     /// Closes a circuit gracefully: what's queued is still sent and
     /// acknowledged (bounded by the usual retries), then it disconnects.
     pub fn close(&mut self, circuit: Circuit, now: Instant) -> Vec<Out> {

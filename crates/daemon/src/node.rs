@@ -29,7 +29,7 @@ use ferrite_fwd::Forwarder;
 use ferrite_mailbox::terminal::MAX_LINE;
 use ferrite_mailbox::{Context, Ended, Identity, Terminal};
 use ferrite_netrom::{Node, Nodes, Opcode, Out, Packet, Params as NodeParams, Route};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
 /// An AX.25 link, by its two ends: (ours, theirs). Ours is the node's call
 /// or the station's.
@@ -161,6 +161,11 @@ pub struct RadioTerminal {
     /// Bytes received for all circuits and not yet read: shared with the
     /// driver, which sets the links busy when it grows too large.
     queued: Arc<AtomicUsize>,
+    /// What this terminal may still write before the far end has taken
+    /// some ([`OUTPUT_ALLOWANCE`]): the driver gives it back as the link or
+    /// circuit's data is acknowledged, and closes it when the connection
+    /// ends.
+    credit: Arc<Semaphore>,
 }
 
 impl RadioTerminal {
@@ -209,11 +214,28 @@ impl ferrite_mailbox::Onward for NodeHandle {
 }
 
 impl RadioTerminal {
+    /// Writes `data` as the far end takes it: in pieces of at most
+    /// [`WRITE_CHUNK`], each waiting until this terminal's allowance has
+    /// room for it. A writer faster than the link waits here, not with its
+    /// data queued in the node.
     async fn send(&self, data: Vec<u8>) -> io::Result<()> {
-        self.cmd
-            .send(Cmd::Send { chan: self.chan.clone(), epoch: self.epoch, data })
-            .await
-            .map_err(|_| io::Error::other("node stopped"))
+        for piece in data.chunks(WRITE_CHUNK) {
+            let room =
+                self.credit.acquire_many(piece.len() as u32).await.map_err(|_| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "the connection ended")
+                })?;
+            self.cmd
+                .send(Cmd::Send {
+                    chan: self.chan.clone(),
+                    epoch: self.epoch,
+                    data: piece.to_vec(),
+                })
+                .await
+                .map_err(|_| io::Error::other("node stopped"))?;
+            // The driver has it, and counts it until it's acknowledged.
+            room.forget();
+        }
+        Ok(())
     }
 }
 
@@ -453,6 +475,29 @@ struct Driver {
     /// Each link in `closing` with data still to go: its acknowledged-frame
     /// count when last seen to move, and since when ([`DRAIN_STALL`]).
     draining: HashMap<LinkKey, (u64, Instant)>,
+    /// Each terminal's output allowance ([`OUTPUT_ALLOWANCE`]), by where it
+    /// writes: what it has written that's still to be acknowledged.
+    credits: HashMap<Chan, Credit>,
+}
+
+/// What one ended session keeps: its bytes, and its draining link or its
+/// closing circuit.
+type Kept = (usize, Option<LinkKey>, Option<u8>);
+
+/// A terminal's output allowance, as the driver keeps it. Dropped (the
+/// terminal gone, or its connection ended), it's closed: a writer waiting
+/// on it is told the connection ended.
+struct Credit {
+    room: Arc<Semaphore>,
+    epoch: u64,
+    /// Written and not yet acknowledged.
+    owed: usize,
+}
+
+impl Drop for Credit {
+    fn drop(&mut self) {
+        self.room.close();
+    }
 }
 
 /// What a session answers with: the mailbox, the ttylink call's message
@@ -589,6 +634,26 @@ const ABANDON_GRACE: Duration = Duration::from_secs(5);
 /// would take many more at 1200 baud).
 const DRAIN_STALL: Duration = Duration::from_secs(5 * 60);
 
+/// How much a radio terminal (a circuit's session, or a direct link's) may
+/// have written that the far end hasn't acknowledged: written, waiting in
+/// the node, or sent and unacknowledged. A writer past it waits. Well above
+/// a window's worth (7 frames of 256 bytes on a link, 4 of 236 on a
+/// circuit), so a moving link never waits on it; small enough that a far
+/// end that stops taking data holds little: what a session can't get out
+/// waits in the session.
+const OUTPUT_ALLOWANCE: usize = 16 * 1024;
+
+/// The largest piece a terminal's write goes to the node in, each waiting
+/// for room in its allowance.
+const WRITE_CHUNK: usize = 4 * 1024;
+
+/// What the node may keep for sessions that have ended, all told: links
+/// disconnecting once their last data is acknowledged, and circuits closing
+/// the same way. Each holds at most its terminal's [`OUTPUT_ALLOWANCE`]
+/// when the session ended; past this, the largest is cut off (the far end
+/// keeps the session's end, without its last words).
+const RETAINED_BUDGET: usize = 256 * 1024;
+
 /// How long a stopping node goes on reading and answering frames while its
 /// links disconnect: well inside the daemon's own wait for its workers.
 const STOP_DRAIN: Duration = Duration::from_secs(3);
@@ -673,6 +738,7 @@ pub async fn start(
         waiting: HashMap::new(),
         stopping: false,
         draining: HashMap::new(),
+        credits: HashMap::new(),
         cmd_tx: cmd_tx.clone(),
         mailbox,
         fwd,
@@ -961,6 +1027,7 @@ impl Driver {
             self.mail_for.as_ref().map_or(Duration::from_secs(3600), |m| m.every),
         );
         loop {
+            self.settle_credits();
             self.close_abandoned().await;
             self.close_drained().await;
             self.check_busy().await;
@@ -1157,6 +1224,29 @@ impl Driver {
             .collect();
         *self.mailbox.ports.lock().unwrap_or_else(|e| e.into_inner()) = ports;
         self.registry.set_links(links);
+        let (ended, kept) = self.retained();
+        self.registry.set_radio_output(crate::registry::RadioOutput {
+            sessions: self.credits.len(),
+            held: self.credits.values().map(|c| c.owed).sum(),
+            allowance: OUTPUT_ALLOWANCE,
+            ended: ended.len(),
+            kept,
+            budget: RETAINED_BUDGET,
+        });
+    }
+
+    /// What's kept for ended sessions: each draining link or closing
+    /// circuit with data left, and its bytes; and the total.
+    fn retained(&self) -> (Vec<Kept>, usize) {
+        let kept: Vec<Kept> = self
+            .closing
+            .iter()
+            .filter_map(|k| self.links.get(k).map(|l| (l.backlog(), Some(k.clone()), None)))
+            .chain(self.node.closing().into_iter().map(|(c, n)| (n, None, Some(c))))
+            .filter(|(n, _, _)| *n > 0)
+            .collect();
+        let total = kept.iter().map(|(n, _, _)| n).sum();
+        (kept, total)
     }
 
     /// Saves the node table ([`ROUTES_FILE`]), all of it or none: written
@@ -1632,6 +1722,74 @@ impl Driver {
     /// disconnected anyway, and what it still held is said in the log.
     async fn close_drained(&mut self) {
         self.close_drained_at(Instant::now()).await;
+        self.keep_to_budget(Instant::now()).await;
+    }
+
+    /// Counts what a terminal's write handed over, until it's acknowledged.
+    fn owe(&mut self, chan: &Chan, bytes: usize) {
+        if let Some(c) = self.credits.get_mut(chan) {
+            c.owed += bytes;
+        }
+    }
+
+    /// Gives each terminal back the allowance its acknowledged data used,
+    /// and closes the allowance of each whose connection ended (its writer,
+    /// if waiting, is told).
+    fn settle_credits(&mut self) {
+        let (circuits, direct, links, node) =
+            (&self.circuits, &self.direct, &self.links, &self.node);
+        self.credits.retain(|chan, credit| {
+            let (now, left) = match chan {
+                Chan::Circuit(c) => (circuits.get(c), node.backlog(*c)),
+                Chan::Link(key) => {
+                    (direct.get(key), links.get(key).map_or(0, |l| l.backlog_of(PID_NONE)))
+                }
+            };
+            if !now.is_some_and(|(_, epoch)| *epoch == credit.epoch) {
+                return false;
+            }
+            if credit.owed > left {
+                credit.room.add_permits(credit.owed - left);
+                credit.owed = left;
+            }
+            true
+        });
+    }
+
+    /// What's kept for ended sessions, all told: draining links and closing
+    /// circuits. Past [`RETAINED_BUDGET`], the largest are cut off until
+    /// it fits.
+    async fn keep_to_budget(&mut self, now: Instant) {
+        let (mut kept, mut total) = self.retained();
+        if total <= RETAINED_BUDGET {
+            return;
+        }
+        kept.sort_by_key(|k| std::cmp::Reverse(k.0));
+        for (bytes, link, circuit) in kept {
+            if total <= RETAINED_BUDGET {
+                break;
+            }
+            total -= bytes;
+            if let Some(key) = link {
+                tracing::warn!(
+                    event = "ax25.drain_over_budget", neighbor = %key.1, local = %key.0, bytes,
+                    "ax25: too much kept for ended sessions; disconnected with data left",
+                );
+                self.closing.remove(&key);
+                self.draining.remove(&key);
+                let evs = self.links.get_mut(&key).map(|l| l.disconnect(now)).unwrap_or_default();
+                self.on_link_events(&key, evs).await;
+            } else if let Some(circuit) = circuit {
+                tracing::warn!(
+                    event = "netrom.drain_over_budget",
+                    circuit,
+                    bytes,
+                    "netrom: too much kept for ended sessions; circuit cut off with data left",
+                );
+                let outs = self.node.abort(circuit, now);
+                self.on_node(outs).await;
+            }
+        }
     }
 
     async fn close_drained_at(&mut self, now: Instant) {
@@ -1832,7 +1990,10 @@ impl Driver {
             Chan::Circuit(c) => self.circuits.insert(*c, (tx, epoch)),
             Chan::Link(key) => self.direct.insert(key.clone(), (tx, epoch)),
         };
+        let room = Arc::new(Semaphore::new(OUTPUT_ALLOWANCE));
+        self.credits.insert(chan.clone(), Credit { room: room.clone(), epoch, owed: 0 });
         RadioTerminal {
+            credit: room,
             chan,
             epoch,
             rx,
@@ -2184,6 +2345,7 @@ impl Driver {
                         "netrom: data from an ended session; dropped",
                     ),
                     Chan::Circuit(circuit) => {
+                        self.owe(&Chan::Circuit(circuit), data.len());
                         let outs = self.node.send(circuit, &data, now);
                         self.on_node(outs).await;
                     }
@@ -2192,6 +2354,7 @@ impl Driver {
                         "ax25: data from an ended session; dropped",
                     ),
                     Chan::Link(key) => {
+                        self.owe(&Chan::Link(key.clone()), data.len());
                         let evs = self
                             .links
                             .get_mut(&key)
@@ -2258,6 +2421,7 @@ mod tests {
             cut: None,
             peer: "test".into(),
             queued: Arc::new(AtomicUsize::new(n)),
+            credit: Arc::new(Semaphore::new(OUTPUT_ALLOWANCE)),
         };
         (t, commands)
     }
@@ -2380,6 +2544,7 @@ mod tests {
             waiting: HashMap::new(),
             stopping: false,
             draining: HashMap::new(),
+            credits: HashMap::new(),
             cmd_tx,
             mailbox,
             fwd,
@@ -2465,13 +2630,13 @@ mod tests {
         d.on_node(vec![Out::Closed { circuit: 5, reason: "disconnected by peer" }]).await;
         let second = d.terminal(5, "second".into());
         assert_ne!(first.epoch, second.epoch);
-        // The first session writes, then ends.
-        first.write_bytes(b"late").await.unwrap();
+        // The first session writes, and is told its connection ended
+        // (nothing of it reaches the node), then ends.
+        assert!(first.write_bytes(b"late").await.is_err());
         drop(first);
-        for _ in 0..2 {
-            let cmd = cmds.recv().await.unwrap();
-            d.on_cmd(cmd).await;
-        }
+        let cmd = cmds.recv().await.unwrap();
+        assert!(matches!(cmd, Cmd::Close { .. }));
+        d.on_cmd(cmd).await;
         assert!(d.current(&Chan::Circuit(5), second.epoch), "the second still has circuit 5");
         // The second's own close does close it.
         drop(second);
@@ -4041,6 +4206,215 @@ mod tests {
             }
             assert!(!d.closing.contains(&key) && d.draining.is_empty());
         }
+    }
+
+    /// S12: far ends that stop taking data (busy) make their writers wait,
+    /// rather than the node keep what they write: at most
+    /// [`OUTPUT_ALLOWANCE`] of each session's is held, however much it
+    /// writes (eight 124 KiB writes each, here). Meanwhile another
+    /// session's words still go. Once the writers end, what's kept is what
+    /// they had out, and a drain that goes nowhere ends with nothing kept.
+    #[tokio::test]
+    async fn a_writer_waits_once_the_far_end_stops_taking_data() {
+        let (mut d, mut cmds) = driver();
+        let peers = two_ports(&mut d).await;
+        let node = d.node.call.clone();
+        let (mut keys, mut writers) = (Vec::new(), Vec::new());
+        for (i, call) in ["Q3DEF", "Q4GHI"].into_iter().enumerate() {
+            let far = Address::parse(call).unwrap();
+            d.on_frame(i, frame(&node, &far, sabm(), b"")).await;
+            let rnr = Control::S { kind: ferrite_ax25::Supervisory::Rnr, nr: 0, pf: false };
+            d.on_frame(i, frame(&node, &far, rnr, b"")).await;
+            let key = (node.clone(), far);
+            let mut t = d.new_terminal(Chan::Link(key.clone()), call.into());
+            keys.push(key);
+            writers.push(tokio::spawn(async move {
+                let block = "X".repeat(124 * 1024);
+                for _ in 0..8 {
+                    t.write_text(&block).await?;
+                }
+                io::Result::Ok(())
+            }));
+        }
+        pump(&mut d, &mut cmds).await;
+        d.settle_credits();
+        for (key, w) in keys.iter().zip(&writers) {
+            assert!(!w.is_finished(), "the writer waits");
+            let held = d.links[key].backlog();
+            assert!(held > 0 && held <= OUTPUT_ALLOWANCE, "held {held}");
+        }
+        assert!(cmds.is_empty(), "nothing waits in the command queue either");
+
+        // A session on a link that's moving still gets its words out.
+        let other = Address::parse("Q5JKL").unwrap();
+        d.on_frame(0, frame(&node, &other, sabm(), b"")).await;
+        let _ = heard(&peers[0]).await;
+        let mut t = d.new_terminal(Chan::Link((node.clone(), other.clone())), "Q5JKL".into());
+        t.write_text("still here\n").await.unwrap();
+        pump(&mut d, &mut cmds).await;
+        assert!(text(&heard(&peers[0]).await).0.contains("still here"));
+
+        // The writers end: kept for them, only what they had out.
+        for w in &writers {
+            w.abort();
+        }
+        for w in writers {
+            let _ = w.await;
+        }
+        pump(&mut d, &mut cmds).await;
+        d.settle_credits();
+        assert_eq!(d.credits.len(), 1, "only the live session has an allowance");
+        let kept: usize = keys.iter().map(|k| d.links[k].backlog()).sum();
+        assert!(kept <= 2 * OUTPUT_ALLOWANCE, "kept {kept}");
+        assert!(keys.iter().all(|k| d.closing.contains(k)));
+        // `status` says so.
+        d.publish_links();
+        let o = d.registry.status().radio_output.unwrap();
+        assert_eq!((o.sessions, o.ended, o.kept), (1, 2, kept), "{o:?}");
+        // Nothing acknowledged for DRAIN_STALL: disconnected, nothing kept.
+        d.close_drained_at(Instant::now() + DRAIN_STALL + Duration::from_secs(1)).await;
+        assert!(keys.iter().all(|k| !d.closing.contains(k)));
+        let kept: usize = keys.iter().map(|k| d.links.get(k).map_or(0, Link::backlog)).sum();
+        assert_eq!(kept, 0);
+        drop(t);
+    }
+
+    /// The allowance comes back as the far end acknowledges: a writer with
+    /// far more than it to send gets all of it out, in order, on a link
+    /// that's moving, and the link never holds more than the allowance.
+    #[tokio::test]
+    async fn a_writer_goes_on_as_its_data_is_acknowledged() {
+        let caller = Address::parse("Q3DEF").unwrap();
+        let (mut d, mut cmds, peer) = direct(&caller).await;
+        let node = d.node.call.clone();
+        d.on_frame(0, frame(&node, &caller, sabm(), b"")).await;
+        let key = (node.clone(), caller.clone());
+        let mut t = d.new_terminal(Chan::Link(key.clone()), "Q3DEF".into());
+        let sent: Vec<u8> = (0..48 * 1024).map(|i| b'a' + (i % 26) as u8).collect();
+        let body = sent.clone();
+        let writer = tokio::spawn(async move {
+            t.write_bytes(&body).await.unwrap();
+            t
+        });
+        let (mut got, mut nr, mut buf) = (Vec::new(), 0u8, [0u8; 2048]);
+        for _ in 0..2000 {
+            tokio::task::yield_now().await;
+            while let Ok(cmd) = cmds.try_recv() {
+                d.on_cmd(cmd).await;
+            }
+            assert!(d.links[&key].backlog() <= OUTPUT_ALLOWANCE);
+            d.settle_credits();
+            let mut new = 0;
+            while let Ok(Ok((n, _))) =
+                tokio::time::timeout(Duration::from_millis(5), peer.recv_from(&mut buf)).await
+            {
+                let f = Frame::decode_with_fcs(&buf[..n]).unwrap();
+                if matches!(f.control, Control::I { .. }) && f.pid == Some(PID_NONE) {
+                    got.extend_from_slice(&f.info);
+                    new += 1;
+                }
+            }
+            if new > 0 {
+                nr = (nr + new) % 8;
+                let rr = Control::S { kind: ferrite_ax25::Supervisory::Rr, nr, pf: false };
+                d.on_frame(0, frame(&node, &caller, rr, b"")).await;
+            }
+            if writer.is_finished() && got.len() == sent.len() {
+                break;
+            }
+        }
+        assert!(writer.is_finished(), "the writer got everything out");
+        assert_eq!(got, sent, "all of it, in order, once");
+        d.settle_credits();
+        assert_eq!(d.credits[&Chan::Link(key)].owed, 0, "nothing still counted against it");
+        drop(writer.await.unwrap());
+    }
+
+    /// A NET/ROM circuit that takes nothing (no acknowledgement) holds at
+    /// most a session's allowance; the writer waits.
+    #[tokio::test]
+    async fn a_circuit_holds_at_most_the_allowance() {
+        use ferrite_netrom::{Opcode, Packet};
+        let far = Address::parse("Q2XYZ-7").unwrap();
+        let (mut d, mut cmds, peer) = direct(&far).await;
+        let local = d.node.call.clone();
+        d.on_frame(0, frame(&local, &far, sabm(), b"")).await;
+        d.node.add_neighbor(&far, "QXYZ");
+        let (reply, wait) = oneshot::channel();
+        d.on_cmd(Cmd::Connect { user: Address::parse("Q3DEF").unwrap(), dest: far.clone(), reply })
+            .await;
+        let req = heard(&peer).await.into_iter().find_map(|f| Packet::decode(&f.info)).unwrap();
+        let ack = Packet {
+            origin: far.clone(),
+            dest: local.clone(),
+            ttl: 9,
+            index: req.index,
+            id: req.id,
+            tx: 3,
+            rx: 4,
+            opcode: Opcode::ConnectAck,
+            flags: 0,
+            payload: vec![4],
+        };
+        let mut f = frame(&local, &far, Control::I { ns: 0, nr: 1, poll: false }, &ack.encode());
+        f.pid = Some(PID_NETROM);
+        d.on_frame(0, f).await;
+        let mut t =
+            tokio::time::timeout(Duration::from_secs(1), wait).await.unwrap().unwrap().unwrap();
+        let Chan::Circuit(circuit) = t.chan else { panic!("a circuit") };
+        let writer = tokio::spawn(async move {
+            let block = vec![b'X'; 124 * 1024];
+            for _ in 0..8 {
+                t.write_bytes(&block).await?;
+            }
+            io::Result::Ok(())
+        });
+        pump(&mut d, &mut cmds).await;
+        d.settle_credits();
+        assert!(!writer.is_finished(), "the writer waits");
+        let held = d.node.backlog(circuit);
+        assert!(held > 0 && held <= OUTPUT_ALLOWANCE, "held {held}");
+        writer.abort();
+        let _ = writer.await;
+        pump(&mut d, &mut cmds).await;
+        d.settle_credits();
+        assert!(d.credits.is_empty());
+        assert!(d.node.backlog(circuit) <= OUTPUT_ALLOWANCE, "kept for its last words, no more");
+    }
+
+    /// What's kept for ended sessions is bounded all told: past
+    /// [`RETAINED_BUDGET`], the largest are cut off until it fits.
+    #[tokio::test]
+    async fn what_ended_sessions_keep_has_a_budget() {
+        let (mut d, _cmds) = driver();
+        let _peers = two_ports(&mut d).await;
+        let node = d.node.call.clone();
+        let now = Instant::now();
+        let mut keys = Vec::new();
+        // Twenty ended sessions, one allowance each (the last a KiB more):
+        // 321 KiB in all.
+        let calls =
+            (1..=15).map(|n| format!("Q3DEF-{n}")).chain((1..=5).map(|n| format!("Q4GHI-{n}")));
+        for (i, call) in calls.enumerate() {
+            let far = Address::parse(&call).unwrap();
+            d.on_frame(0, frame(&node, &far, sabm(), b"")).await;
+            let rnr = Control::S { kind: ferrite_ax25::Supervisory::Rnr, nr: 0, pf: false };
+            d.on_frame(0, frame(&node, &far, rnr, b"")).await;
+            let key = (node.clone(), far);
+            let n = OUTPUT_ALLOWANCE + usize::from(i == 19) * 1024;
+            d.links.get_mut(&key).unwrap().send(PID_NONE, &vec![b'X'; n], now);
+            d.closing.insert(key.clone());
+            keys.push(key);
+        }
+        let kept = |d: &Driver| -> usize {
+            keys.iter().filter(|k| d.closing.contains(*k)).map(|k| d.links[k].backlog()).sum()
+        };
+        assert!(kept(&d) > RETAINED_BUDGET);
+        d.keep_to_budget(now).await;
+        assert!(kept(&d) <= RETAINED_BUDGET, "kept {}", kept(&d));
+        assert!(!d.closing.contains(&keys[19]), "the largest goes first");
+        // 321 KiB less the largest and three more is 256 KiB: no more cut.
+        assert_eq!(d.closing.len(), 16);
     }
 
     fn delayed_ua(local: &Address, remote: &Address, final_bit: bool) -> Frame {

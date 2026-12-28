@@ -108,7 +108,18 @@ has taken everything it was sent (a long listing on a slow path can take
 many minutes), then disconnects. If none of that data is acknowledged for
 five minutes (a far end that only keeps answering busy, say), the link is
 disconnected anyway and `ax25.drain_abandoned` says how many bytes were
-left. An input line over 4,096 bytes keeps its first 4,096, and the rest
+left.
+
+A radio session (a NET/ROM circuit's, or a direct link's) may have at
+most 16 KiB written that the far end hasn't acknowledged; past that, the
+session waits until the far end takes some, so a slow or busy station
+holds back only its own session. A session that ends leaves at most that
+much to finish sending, and what all ended sessions leave is held to
+256 KiB in all: past it, the largest is cut off
+(`ax25.drain_over_budget`, `netrom.drain_over_budget`). The `radio` line
+of `ferrite-bbs status` shows both totals.
+
+An input line over 4,096 bytes keeps its first 4,096, and the rest
 up to its line ending is dropped (`ax25.line_cut_short`,
 `netrom.line_cut_short`), as over telnet.
 

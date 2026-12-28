@@ -1370,6 +1370,13 @@ fn print_status(r: &StatusReport) {
         println!("  {:<8} {:<5} {:<40} {state}", l.name, l.transport, l.address);
     }
     print!("{}", links_text(&r.links));
+    if let Some(o) = &r.radio_output {
+        println!(
+            "radio      {} sessions hold {} bytes to send (at most {} each); \
+             {} ended keep {} (at most {} all told)",
+            o.sessions, o.held, o.allowance, o.ended, o.kept, o.budget
+        );
+    }
     if r.partners.is_empty() {
         println!("partners   none");
     } else {

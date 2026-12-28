@@ -390,11 +390,14 @@ impl Link {
         vec![self.u(true, Unnumbered::Sabm, true)]
     }
 
-    /// Starts an orderly disconnect.
+    /// Starts an orderly disconnect. What's still waiting to go is dropped
+    /// (SDL, Connected: DL-DISCONNECT request, "Discard I frame queue"):
+    /// none of it is sent once the DISC is.
     pub fn disconnect(&mut self, now: Instant) -> Vec<Event> {
         if self.state == State::Disconnected {
             return vec![];
         }
+        self.pending.clear();
         self.state = State::AwaitingRelease;
         self.retries = 0;
         self.rej_deadline = None;
@@ -414,6 +417,13 @@ impl Link {
     pub fn backlog(&self) -> usize {
         self.unacked.iter().map(|(_, _, d)| d.len()).sum::<usize>()
             + self.pending.iter().map(|(_, d)| d.len()).sum::<usize>()
+    }
+
+    /// [`backlog`](Self::backlog), of frames with this PID only: a direct
+    /// session's text (0xF0) apart from NET/ROM (0xCF) on the same link.
+    pub fn backlog_of(&self, pid: u8) -> usize {
+        self.unacked.iter().filter(|(_, p, _)| *p == pid).map(|(_, _, d)| d.len()).sum::<usize>()
+            + self.pending.iter().filter(|(p, _)| *p == pid).map(|(_, d)| d.len()).sum::<usize>()
     }
 
     /// Withdraw queued frames that have not yet been assigned a sequence

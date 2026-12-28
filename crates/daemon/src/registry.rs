@@ -80,6 +80,9 @@ pub struct StatusReport {
     /// AX.25 links to NET/ROM neighbors.
     #[serde(default)]
     pub links: Vec<LinkInfo>,
+    /// What the radio holds to send, all told, when the node is running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radio_output: Option<RadioOutput>,
     /// Forwarding partners.
     #[serde(default)]
     pub partners: Vec<PartnerInfo>,
@@ -204,6 +207,26 @@ pub struct StoreQueue {
     pub refused: u64,
 }
 
+/// What the radio holds to send, all told: for live sessions (each within
+/// its allowance), and kept for sessions that have ended (within the
+/// budget), on every link and circuit, not just the neighbors'.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RadioOutput {
+    /// Radio sessions (circuits and direct links) with a terminal.
+    pub sessions: usize,
+    /// What they've written that the far end hasn't acknowledged, in bytes.
+    pub held: usize,
+    /// Each session's most.
+    pub allowance: usize,
+    /// Links and circuits whose sessions have ended, still sending their
+    /// last words.
+    pub ended: usize,
+    /// What those hold, in bytes.
+    pub kept: usize,
+    /// Their most, all told.
+    pub budget: usize,
+}
+
 /// An AX.25 link to a neighbor.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkInfo {
@@ -301,6 +324,7 @@ pub struct Registry {
     sessions: RwLock<std::collections::BTreeMap<u64, SessionInfo>>,
     next_session: std::sync::atomic::AtomicU64,
     links: RwLock<Vec<LinkInfo>>,
+    radio_output: RwLock<Option<RadioOutput>>,
     partners: RwLock<std::collections::BTreeMap<String, PartnerInfo>>,
     /// Which partners are in session now, from the forwarder.
     forward_sessions: RwLock<Option<ferrite_fwd::Sessions>>,
@@ -345,6 +369,7 @@ impl Registry {
             sessions: RwLock::new(std::collections::BTreeMap::new()),
             next_session: std::sync::atomic::AtomicU64::new(1),
             links: RwLock::new(Vec::new()),
+            radio_output: RwLock::new(None),
             partners: RwLock::new(std::collections::BTreeMap::new()),
             forward_sessions: RwLock::new(None),
             controls: std::sync::Mutex::new(Controls::default()),
@@ -460,6 +485,10 @@ impl Registry {
 
     pub fn set_links(&self, links: Vec<LinkInfo>) {
         *self.links.write().unwrap_or_else(|e| e.into_inner()) = links;
+    }
+
+    pub fn set_radio_output(&self, output: RadioOutput) {
+        *self.radio_output.write().unwrap_or_else(|e| e.into_inner()) = Some(output);
     }
 
     /// Updates (creating if needed) a partner's entry.
@@ -678,6 +707,7 @@ impl Registry {
             forward_generation: *self.forward_generation.read().unwrap_or_else(|e| e.into_inner()),
             listeners,
             links: self.links.read().unwrap_or_else(|e| e.into_inner()).clone(),
+            radio_output: self.radio_output.read().unwrap_or_else(|e| e.into_inner()).clone(),
             partners: {
                 let in_session = self.forward_sessions.read().unwrap_or_else(|e| e.into_inner());
                 self.partners
