@@ -166,6 +166,95 @@ fn unresolved_says_a_bbs_offer_is_the_stations_to_settle() {
     assert!(!report.contains("not retried") && !report.contains("forward requeue"), "{report}");
 }
 
+/// A symlink to the station's database names the same station: requeue
+/// through it finds the running station's lock, and takes nothing it has in
+/// flight, email or BBS.
+#[cfg(unix)]
+#[test]
+fn requeue_through_a_symlink_finds_the_running_station() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = queued(dir.path(), &[("one@example.org", "pending")]);
+    let path = dir.path().join("station.db");
+    let alias = dir.path().join("current.db");
+    std::os::unix::fs::symlink("station.db", &alias).unwrap();
+    let _station = ferrite_daemon::station_lock(&path).unwrap().unwrap();
+    let mut db = Store::open(&path).unwrap();
+    db.transaction(|tx| tx.queue_forward(id, "Q2XYZ")).unwrap();
+    let by = db.next_offer_session().unwrap();
+    assert_eq!(db.claim_offers("Q2XYZ", 0, 1, by).unwrap().len(), 1);
+    let key = ferrite_store::QueueKey::new(id, "SMTP", Some("one@example.org"));
+    assert!(db.claim_delivery(&key, i64::MAX).unwrap().is_some());
+
+    let out = Command::new(env!("CARGO_BIN_EXE_ferrite-bbs"))
+        .args(["forward", "requeue", &id.to_string(), "--db"])
+        .arg(&alias)
+        .args(["--queue", "SMTP", "--to", "one@example.org"])
+        .output()
+        .unwrap();
+    let bbs = db.offer_state(id, "Q2XYZ").unwrap();
+    let email = db.delivery_state(&key).unwrap();
+    assert_eq!(
+        (bbs.as_deref(), email.as_deref(), db.has_offered("Q2XYZ", Some(by)).unwrap()),
+        (Some("offered"), Some("offered"), true),
+        "{}",
+        text(&out)
+    );
+    assert!(!out.status.success());
+}
+
+/// Every way of choosing (the default, `--all`, `--to`), on either queue,
+/// leaves a running station's live email attempt and BBS offer alone; both
+/// outcomes are then recorded.
+#[test]
+fn no_requeue_choice_takes_what_is_in_flight() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = queued(dir.path(), &[("one@example.org", "pending")]);
+    let path = dir.path().join("station.db");
+    let _station = ferrite_daemon::station_lock(&path).unwrap().unwrap();
+    let mut db = Store::open(&path).unwrap();
+    db.transaction(|tx| tx.queue_forward(id, "Q2XYZ")).unwrap();
+    let by = db.next_offer_session().unwrap();
+    assert_eq!(db.claim_offers("Q2XYZ", 0, 1, by).unwrap().len(), 1);
+    let key = ferrite_store::QueueKey::new(id, "SMTP", Some("one@example.org"));
+    assert!(db.claim_delivery(&key, i64::MAX).unwrap().is_some());
+    for (queue, address) in [("Q2XYZ", "team"), ("SMTP", "one@example.org")] {
+        for choice in [vec![], vec!["--all"], vec!["--to", address]] {
+            let mut args = vec!["--queue", queue];
+            args.extend(choice);
+            let out = requeue(dir.path(), id, &args);
+            assert!(!out.status.success() && text(&out).contains("in flight"), "{}", text(&out));
+            assert!(db.has_offered("Q2XYZ", Some(by)).unwrap());
+            assert!(db.forward_unresolved("SMTP").unwrap()[0].in_flight);
+        }
+    }
+    assert!(db.transaction(|tx| tx.finish_delivery(&key, "sent", None)).unwrap());
+    assert_eq!(db.transaction(|tx| tx.set_offer_state(id, "Q2XYZ", "sent")).unwrap(), 1);
+    assert!(db.deliveries(id).unwrap().iter().all(|d| d.state == "sent"));
+}
+
+/// The lock file, made by whoever comes first, is readable by everyone,
+/// whatever their umask: the station's account must be able to open it to
+/// lock it, even if a command run as root with umask 077 made it.
+#[cfg(unix)]
+#[test]
+fn the_lock_file_is_readable_whatever_the_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let id = queued(dir.path(), &[("one@example.org", "rejected")]);
+    let db = dir.path().join("station.db");
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg("umask 077; exec \"$0\" \"$@\"")
+        .arg(env!("CARGO_BIN_EXE_ferrite-bbs"))
+        .args(["forward", "requeue", &id.to_string(), "--all", "--db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    let mode = std::fs::metadata(ferrite_daemon::lock_path(&db)).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o644);
+}
+
 fn pair(a: &str, b: &str) -> (String, String) {
     (a.into(), b.into())
 }

@@ -126,7 +126,7 @@ pub async fn run_until(
     // here may change it (not even a migration, or the recovery below,
     // which would take a running station's offers from it). Held until
     // this function returns, after everything has stopped.
-    let db = config.paths.database();
+    let db = station_path(&config.paths.database())?;
     let Some(_station) = station_lock(&db)? else {
         anyhow::bail!(
             "another ferrite-bbs is already running on {} (it holds {})",
@@ -900,6 +900,22 @@ fn wp_tasks(wp: &ferrite_config::WhitePages) -> (bool, bool) {
     (!wp.destinations.is_empty() && wp.update_hours > 0, wp.age_days > 0)
 }
 
+/// Resolve the database before choosing either the lock or the SQLite path.
+/// An absent database is normal at first start. A dangling symlink is not.
+pub fn station_path(db: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
+    match std::fs::canonicalize(db) {
+        Ok(path) => Ok(path),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(db)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(db.to_owned())
+        }
+        Err(e) => Err(e).with_context(|| format!("resolving database {}", db.display())),
+    }
+}
+
 /// Where the station lock for database `db` is: beside it, `<db>.lock`.
 /// The file stays; only the lock on it comes and goes.
 pub fn lock_path(db: &std::path::Path) -> std::path::PathBuf {
@@ -914,17 +930,29 @@ pub fn lock_path(db: &std::path::Path) -> std::path::PathBuf {
 /// recover what a stopped station left. `Ok(None)`: someone holds it (a
 /// running daemon). The lock goes with the file handle.
 pub fn station_lock(db: &std::path::Path) -> anyhow::Result<Option<std::fs::File>> {
-    let path = lock_path(db);
+    let path = lock_path(&station_path(db)?);
     // Read-only once it exists: a lock needs no more, and a file another
     // account made (a sysop's command run as root) still locks.
     let file = match std::fs::File::open(&path) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .with_context(|| format!("creating {}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let f = std::fs::File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+                .with_context(|| format!("creating {}", path.display()))?;
+            // Readable by all, whatever the umask of whoever made it (root
+            // with 077, say): the station's own account must be able to
+            // open it to lock it. It holds nothing.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(std::fs::Permissions::from_mode(0o644))
+                    .with_context(|| format!("setting the mode of {}", path.display()))?;
+            }
+            f
+        }
         Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
     };
     match file.try_lock() {

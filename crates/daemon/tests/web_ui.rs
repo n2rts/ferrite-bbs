@@ -258,6 +258,55 @@ async fn user_and_sysop_pages() {
     assert!(r.contains("no reply after the end of data"), "{r}");
 }
 
+/// The web forward queue calls an email attempt in flight in flight, and
+/// only one a stop cut off (after the next start) stopped mid-delivery; the
+/// message's own page says the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_web_queue_tells_a_live_email_from_an_interrupted_one() {
+    let (addr, store) = server().await;
+    let op = Http::login(addr, "q1abc").await;
+    let id = store
+        .call(|s| {
+            let id = s
+                .transaction(|tx| {
+                    let id = tx.insert_message(&NewMessage {
+                        origin: "test".into(),
+                        raw: b"Subject: status\r\n\r\nbody\r\n".to_vec(),
+                        to_addr: Some("one@example.org".into()),
+                        ..Default::default()
+                    })?;
+                    tx.queue_forward(id, "SMTP")?;
+                    Ok(id)
+                })
+                .unwrap();
+            let key = ferrite_store::QueueKey::new(id, "SMTP", None);
+            assert!(s.claim_delivery(&key, i64::MAX).unwrap().is_some());
+            assert!(s.forward_uncertain("SMTP").unwrap().is_empty(), "in flight isn't uncertain");
+            id
+        })
+        .await
+        .unwrap();
+    let (status, active) = op.get("/sysop/queue").await;
+    assert_eq!(status, 200);
+    let page = format!("/sysop/queue/{id}");
+    let (_, active_page) = op.get(&page).await;
+    assert!(active_page.contains("offered: in flight"), "{active_page}");
+    store
+        .call(|s| {
+            assert_eq!(s.transaction(|tx| tx.recover_offers()).unwrap(), (0, 1));
+            assert_eq!(s.forward_uncertain("SMTP").unwrap().len(), 1);
+        })
+        .await
+        .unwrap();
+    let (status, recovered) = op.get("/sysop/queue").await;
+    assert_eq!(status, 200);
+    let (_, recovered_page) = op.get(&page).await;
+    assert!(recovered_page.contains("offered: outcome unknown"), "{recovered_page}");
+    assert!(recovered.contains("one@example.org") && recovered.contains("stopped mid-delivery"));
+    assert!(!active.contains("stopped mid-delivery"), "an owned SMTP attempt is still running");
+    assert!(active.contains("in flight") && active.contains("one@example.org"));
+}
+
 /// The forward queue page lists each waiting message, and each has a page:
 /// its deliveries, where it's filed (if anywhere), and the message.
 #[tokio::test(flavor = "multi_thread")]

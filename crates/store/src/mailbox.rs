@@ -414,6 +414,8 @@ pub struct DeliveryRow {
     /// `None`: the message's own To.
     pub recipient: Option<String>,
     pub state: String,
+    /// Recovery leaves interrupted SMTP deliveries offered without an owner.
+    pub in_flight: bool,
 }
 
 /// One delivery in the forward queue, for the sysop's listings: what the
@@ -440,6 +442,9 @@ pub struct QueueListing {
     /// number there. `None` when it's filed nowhere (mail only passing
     /// through), or killed everywhere.
     pub filed: Option<(String, i64)>,
+    /// Offered, and a session owns it: in flight. Offered without an owner
+    /// is an attempt a stop cut off, its outcome unknown.
+    pub in_flight: bool,
 }
 
 impl QueueListing {
@@ -452,7 +457,8 @@ impl QueueListing {
 const LISTING: &str =
     "SELECT q.message_id, q.partner, NULLIF(q.recipient, ''), m.to_addr, m.from_addr,
         m.subject, m.bid, m.kind, length(m.raw), q.state, q.attempts, m.received_at,
-        q.updated_at, q.next_attempt_at, f.name, f.uid
+        q.updated_at, q.next_attempt_at, f.name, f.uid,
+        q.state = 'offered' AND q.offered_by IS NOT NULL
     FROM forward_queue q JOIN messages m ON m.id = q.message_id
     LEFT JOIN (SELECT ma.message_id, a.name, ma.uid,
                       row_number() OVER (PARTITION BY ma.message_id ORDER BY a.name) AS n
@@ -478,6 +484,7 @@ fn queue_listing(r: &Row<'_>) -> rusqlite::Result<QueueListing> {
         updated_at: r.get(12)?,
         next_attempt_at: r.get(13)?,
         filed: area.zip(uid),
+        in_flight: r.get(16)?,
     })
 }
 
@@ -832,22 +839,29 @@ impl Store {
     /// A message's deliveries: queue, recipient, state.
     pub fn deliveries(&self, message_id: i64) -> Result<Vec<DeliveryRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT partner, NULLIF(recipient, ''), state FROM forward_queue WHERE message_id = ?1
+            "SELECT partner, NULLIF(recipient, ''), state, state = 'offered' AND offered_by IS NOT NULL
+             FROM forward_queue WHERE message_id = ?1
              ORDER BY partner, recipient",
         )?;
         let rows = stmt.query_map([message_id], |r| {
-            Ok(DeliveryRow { partner: r.get(0)?, recipient: r.get(1)?, state: r.get(2)? })
+            Ok(DeliveryRow {
+                partner: r.get(0)?,
+                recipient: r.get(1)?,
+                state: r.get(2)?,
+                in_flight: r.get(3)?,
+            })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Deliveries whose outcome is unknown (`offered`), as (message id,
+    /// Deliveries whose outcome is unknown (`offered` with no owner: an
+    /// attempt a stop cut off, not one in flight), as (message id,
     /// address): one line each for the operator, by recipient (F102).
     pub fn forward_uncertain(&self, partner: &str) -> Result<Vec<(i64, String)>> {
         let mut stmt = self.conn.prepare(
             "SELECT q.message_id, COALESCE(NULLIF(q.recipient, ''), m.to_addr, '')
              FROM forward_queue q JOIN messages m ON m.id = q.message_id
-             WHERE q.partner = ?1 AND q.state = 'offered'
+             WHERE q.partner = ?1 AND q.state = 'offered' AND q.offered_by IS NULL
              ORDER BY q.message_id, q.recipient",
         )?;
         let rows = stmt.query_map([partner], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -1347,6 +1361,7 @@ impl Tx<'_> {
                                       ELSE q.partner END
                  FROM forward_queue q JOIN messages m ON m.id = q.message_id
                  WHERE q.message_id = ?1 AND q.state IN ({states})
+                   AND (q.state <> 'offered' OR q.offered_by IS NOT NULL)
                  ORDER BY 1"
             ))?;
             let rows = stmt.query_map([message_id], |r| r.get(0))?;
@@ -1367,7 +1382,8 @@ impl Tx<'_> {
         self.tx.execute(
             "UPDATE forward_queue SET withdrawn_by = ?2
              WHERE message_id = ?1
-               AND ((state = 'offered' AND (withdrawn_by IS NULL OR ?2 = 'stop'))
+               AND ((state = 'offered' AND offered_by IS NOT NULL
+                     AND (withdrawn_by IS NULL OR ?2 = 'stop'))
                     OR (state = 'withdrawn' AND withdrawn_by = 'kill' AND ?2 = 'stop'))",
             params![message_id, by],
         )?;

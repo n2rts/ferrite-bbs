@@ -372,9 +372,17 @@ pub(crate) async fn queue(State(web): State<Web>, headers: HeaderMap) -> Respons
              <table><tr><th>Message</th><th>To</th><th>State</th><th>What happened</th></tr>",
         );
         for u in &unresolved {
-            let what = match (&u.unconfirmed, u.state.as_str()) {
-                (Some(w), _) => w.clone(),
-                (None, _) => "stopped mid-delivery; not retried until requeued".into(),
+            let what = match (u.in_flight, u.state.as_str(), &u.unconfirmed) {
+                (true, _, Some(w)) => format!("in flight. Earlier attempt: {w}"),
+                (true, _, None) => "in flight".into(),
+                (false, "offered", Some(w)) => {
+                    format!("stopped mid-delivery. Earlier attempt: {w}")
+                }
+                (false, "offered", None) => {
+                    "stopped mid-delivery; not retried until requeued".into()
+                }
+                (_, _, Some(w)) => w.clone(),
+                (_, _, None) => "outcome unknown".into(),
             };
             let _ = write!(
                 body,
@@ -481,12 +489,19 @@ pub(crate) async fn queued(
     );
     for d in &deliveries {
         let waiting = matches!(d.state.as_str(), "pending" | "deferred");
+        // Offered is two things: in flight now, or cut off by a stop, its
+        // outcome unknown until the sysop checks and requeues it.
+        let state = match (d.state.as_str(), d.in_flight) {
+            ("offered", true) => "offered: in flight".to_string(),
+            ("offered", false) => "offered: outcome unknown, not retried".to_string(),
+            (s, _) => s.to_string(),
+        };
         let _ = write!(
             body,
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             esc(&d.partner),
             esc(d.to()),
-            esc(&d.state),
+            esc(&state),
             d.attempts,
             when(Some(d.updated_at)),
             if waiting { next_try(d) } else { String::new() },

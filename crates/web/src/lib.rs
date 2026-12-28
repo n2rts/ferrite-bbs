@@ -1267,7 +1267,7 @@ async fn sent_one(State(web): State<Web>, headers: HeaderMap, Path(id): Path<i64
     };
     let unsent = deliveries
         .iter()
-        .any(|d| matches!(d.state.as_str(), "pending" | "deferred" | "held" | "offered"));
+        .any(|d| d.in_flight || matches!(d.state.as_str(), "pending" | "deferred" | "held"));
     let mut actions = String::from("<div class=\"actions\">");
     if unsent {
         let _ = write!(

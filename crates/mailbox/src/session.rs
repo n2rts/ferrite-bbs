@@ -172,6 +172,10 @@ pub fn sent_where(
                 ("email failed for good, not retried:", "email failed for good, not retried")
             }
             ("held", true) => ("email held for", "email held"),
+            ("offered", true) if !d.in_flight => (
+                "email outcome unknown, no automatic retry for",
+                "email outcome unknown, no automatic retry",
+            ),
             ("offered", true) => ("being emailed to", "being emailed"),
             ("withdrawn", true) => ("email withdrawn:", "email withdrawn"),
             (_, true) => ("waiting to be emailed to", "waiting to be emailed"),

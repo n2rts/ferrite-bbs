@@ -1393,6 +1393,56 @@ Body
     }
 }
 
+/// SENT tells an email being sent now from one a stop cut off: the second
+/// is "outcome unknown", not "being emailed", and KS has nothing to stop.
+#[tokio::test]
+async fn sent_tells_a_live_email_from_an_interrupted_one() {
+    let (cx, store) = context(vec![]);
+    let id = store
+        .call(|s| {
+            let id = s
+                .transaction(|tx| {
+                    let id = tx.insert_message(&ferrite_store::NewMessage {
+                        origin: "smtp:Q3DEF".into(),
+                        kind: Some('P'),
+                        from_addr: Some("q3def@q1abc".into()),
+                        to_addr: Some("one@example.org".into()),
+                        subject: Some("Status check".into()),
+                        raw: b"Subject: Status check\r\n\r\nbody\r\n".to_vec(),
+                        ..Default::default()
+                    })?;
+                    tx.queue_delivery(id, "SMTP", Some("one@example.org"), false)?;
+                    Ok(id)
+                })
+                .unwrap();
+            let key = ferrite_store::QueueKey::new(id, "SMTP", Some("one@example.org"));
+            assert!(s.claim_delivery(&key, i64::MAX).unwrap().is_some());
+            id
+        })
+        .await
+        .unwrap();
+    let detail = format!("SENT {id}");
+    let lines = ["q3def", "secret-3", "SENT", &detail, "B"];
+    let (_, live) = session(&cx, &lines).await;
+    assert_eq!(live.matches("being emailed to one@example.org").count(), 2, "{live}");
+    store
+        .call(|s| assert_eq!(s.transaction(|tx| tx.recover_offers()).unwrap(), (0, 1)))
+        .await
+        .unwrap();
+    let (_, recovered) = session(&cx, &lines).await;
+    assert_eq!(recovered.matches("email outcome unknown").count(), 2, "{recovered}");
+    assert_eq!(
+        recovered.matches("one@example.org").count(),
+        live.matches("one@example.org").count()
+    );
+    assert!(
+        !recovered.contains("being emailed") && !recovered.contains("waiting to be emailed"),
+        "{recovered}"
+    );
+    let (_, reply) = session(&cx, &["q3def", "secret-3", &format!("KS {id}"), "B"]).await;
+    assert!(reply.contains("Nothing of") && !reply.contains("being sent to"), "{reply}");
+}
+
 /// A doubled @ is refused when the message is begun, before its subject
 /// and body are typed, and nothing is stored.
 #[tokio::test]

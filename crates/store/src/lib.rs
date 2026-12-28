@@ -1331,7 +1331,12 @@ mod tests {
         assert_eq!(store.schema_version().unwrap(), schema::MIGRATIONS.len() as i64);
         assert_eq!(
             store.deliveries(1).unwrap(),
-            [DeliveryRow { partner: "Q2XYZ".into(), recipient: None, state: "deferred".into() }]
+            [DeliveryRow {
+                partner: "Q2XYZ".into(),
+                recipient: None,
+                state: "deferred".into(),
+                in_flight: false
+            }]
         );
         let q = store.forward_queue("Q2XYZ", 10).unwrap();
         assert_eq!((q[0].attempts, q[0].recipient.clone()), (3, None));

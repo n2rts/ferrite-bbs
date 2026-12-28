@@ -954,6 +954,7 @@ fn requeue(
     // flight is settled first, as its start would: then nothing is owned,
     // and an interrupted email is uncertain, the sysop's to requeue. With a
     // station running, what's in flight is its own, and stays so.
+    let db = ferrite_daemon::station_path(&db)?;
     let station = ferrite_daemon::station_lock(&db)?;
     let mut store = ferrite_store::Store::open(&db)?;
     if station.is_some() {

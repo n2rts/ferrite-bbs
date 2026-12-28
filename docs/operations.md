@@ -509,7 +509,9 @@ attempts uncertain (`smtp.attempts_uncertain`) for `forward unresolved`.
 `forward requeue` never takes a delivery a running station has in flight;
 with no station running, it takes the lock and does the same recovery
 first. An older binary doesn't take the lock: stop it before starting a
-newer one.
+newer one. The database is found by its real path first, so a symlink to
+it (or to its directory) finds the same lock; a second hard link to the
+file doesn't, so give the station one name for its database.
 
 `packaging/test-install.sh` rehearses all of this (a failed stop, a failed
 backup, a failed start, a damaged or missing backup, a restore that can't be
