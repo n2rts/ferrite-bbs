@@ -967,31 +967,54 @@ pub fn station_lock(db: &std::path::Path) -> anyhow::Result<Option<std::fs::File
     }
 }
 
+/// The first error writing a command's output, if there was one: see
+/// [`say`].
+static OUTPUT_FAILED: std::sync::Mutex<Option<std::io::ErrorKind>> = std::sync::Mutex::new(None);
+
 /// Writes a command's output to stdout (a line with [`say!`], part of one
-/// with [`say_part!`]). A reader that has gone away
-/// (`ferrite-bbs status | head -n 4`) ends the command quietly with exit
-/// 141, as a shell reports SIGPIPE, rather than a panic; any other write
-/// error ends it with a message and exit 1. For the commands only: the
-/// daemon writes nothing to stdout.
+/// with [`say_part!`]). If a write fails, the rest of the output is
+/// skipped, but the command goes on and finishes what it owes (an audit,
+/// a cleanup, a commit): the failure only decides its exit status, at the
+/// end ([`output_status`]). A reader that has gone away
+/// (`ferrite-bbs status | head -n 4`) is quiet; any other write error is
+/// said on stderr. For the commands only: the daemon writes nothing to
+/// stdout.
 pub fn say(args: std::fmt::Arguments<'_>, line: bool) {
     use std::io::Write;
+    let mut failed = OUTPUT_FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    if failed.is_some() {
+        return;
+    }
     let mut out = std::io::stdout().lock();
-    let written = out.write_fmt(args).and_then(|()| {
-        if line {
-            out.write_all(
-                b"
-",
-            )
-        } else {
-            Ok(())
-        }
-    });
+    let written =
+        out.write_fmt(args).and_then(|()| if line { out.write_all(b"\n") } else { Ok(()) });
     if let Err(e) = written {
-        if e.kind() == std::io::ErrorKind::BrokenPipe {
-            std::process::exit(141);
+        if e.kind() != std::io::ErrorKind::BrokenPipe {
+            eprintln!("ferrite-bbs: writing the output: {e}");
         }
-        eprintln!("ferrite-bbs: writing the output: {e}");
-        std::process::exit(1);
+        *failed = Some(e.kind());
+    }
+}
+
+/// A finished command's exit status, given what became of its output: 141
+/// if its reader went away (as a shell reports SIGPIPE), 1 if writing
+/// failed otherwise, or `code`, the command's own. Flushes what's left
+/// first.
+pub fn output_status(code: std::process::ExitCode) -> std::process::ExitCode {
+    use std::io::Write;
+    let mut failed = OUTPUT_FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    if failed.is_none()
+        && let Err(e) = std::io::stdout().flush()
+    {
+        if e.kind() != std::io::ErrorKind::BrokenPipe {
+            eprintln!("ferrite-bbs: writing the output: {e}");
+        }
+        *failed = Some(e.kind());
+    }
+    match *failed {
+        None => code,
+        Some(std::io::ErrorKind::BrokenPipe) => std::process::ExitCode::from(141),
+        Some(_) => std::process::ExitCode::FAILURE,
     }
 }
 

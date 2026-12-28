@@ -553,3 +553,62 @@ fn node_calls_are_checked() {
     );
     assert!(ok, "a letters-only neighbor is fine: {text}");
 }
+
+/// The audit is part of a committed command, even if stdout goes away.
+/// Capture the daemon's own admin events on this test's runtime thread.
+#[tokio::test]
+async fn closed_output_does_not_skip_the_audit_of_committed_changes() {
+    use ferrite_store::{NewMessage, Store};
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("audit.log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(std::fs::File::create(&log).unwrap()))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let d = Daemon::start("closed-output", true, "", None).await;
+    let db = ferrite_config::load(&d.config).unwrap().config.paths.database();
+    let mut s = Store::open(&db).unwrap();
+    let id = s
+        .transaction(|tx| {
+            let id = tx.insert_message(&NewMessage {
+                origin: "test".into(),
+                raw: b"Subject: example\r\n\r\ntest\r\n".to_vec(),
+                ..Default::default()
+            })?;
+            tx.queue_forward(id, "Q2XYZ")?;
+            tx.set_offer_state(id, "Q2XYZ", "declined")?;
+            Ok(id)
+        })
+        .unwrap();
+    assert_eq!(s.offer_state(id, "Q2XYZ").unwrap().as_deref(), Some("declined"));
+    for (args, closed) in [
+        (vec!["user", "add", "Q8ABC"], false),
+        (vec!["user", "add", "Q9ABC"], true),
+        (vec!["forward", "requeue", &id.to_string(), "--queue", "Q2XYZ"], true),
+    ] {
+        let mut child = bin();
+        child.arg("--config").arg(&d.config).args(args);
+        if closed {
+            let (r, w) = std::io::pipe().unwrap();
+            drop(r);
+            child.stdout(w);
+        }
+        let out = tokio::task::spawn_blocking(move || child.output().unwrap()).await.unwrap();
+        assert_eq!(out.status.code(), Some(if closed { 141 } else { 0 }), "{out:?}");
+    }
+    assert!(s.user_by_login("Q9ABC").unwrap().is_some());
+    assert_eq!(s.offer_state(id, "Q2XYZ").unwrap().as_deref(), Some("pending"));
+    drop(s);
+    d.shut_down().await;
+    let text = std::fs::read_to_string(&log).unwrap();
+    let count = |what: &str| {
+        text.lines().filter(|l| l.contains("admin.cli_change") && l.contains(what)).count()
+    };
+    assert_eq!(count("user add Q8ABC"), 1, "control audit missing: {text}");
+    assert_eq!(
+        (count("user add Q9ABC"), count(&format!("forward requeue {id}"))),
+        (1, 1),
+        "committed changes should be logged once: {text}"
+    );
+}

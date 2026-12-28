@@ -125,3 +125,35 @@ fn a_multipart_message_survives_import_byte_for_byte() {
     let (_, raw) = store.read_message(tech, entry.uid, 0).unwrap().unwrap();
     assert_eq!(raw.raw, eml, "stored byte for byte");
 }
+
+/// Losing the report reader must not strand the spool in a scratch or
+/// partially built database, even on an unsuccessful check.
+fn import_closed(dry: bool) {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir(d.path().join("mail")).unwrap();
+    std::fs::write(d.path().join("mail/tech.txt"), b"Subject: recovered mail\r\n\r\nbody\r\n")
+        .unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let (r, w) = std::io::pipe().unwrap();
+    drop(r);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrite-bbs"));
+    cmd.current_dir(d.path()).args(["import-jnos", "."]).stdout(w);
+    for key in ["TMPDIR", "TMP", "TEMP"] {
+        cmd.env(key, scratch.path());
+    }
+    if !dry {
+        cmd.args(["--db", "result.db"]);
+    }
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(141), "{out:?}");
+    assert!(left(d.path()).is_empty(), "stranded files: {:?}", left(d.path()));
+    assert!(left(scratch.path()).is_empty(), "stranded scratch: {:?}", left(scratch.path()));
+}
+#[test]
+fn closed_output_cleans_a_failed_import() {
+    import_closed(false);
+}
+#[test]
+fn closed_output_cleans_a_dry_run() {
+    import_closed(true);
+}

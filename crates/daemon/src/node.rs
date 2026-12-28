@@ -4704,6 +4704,183 @@ mod tests {
         reply
     }
 
+    /// F06. The peer gets the whole B1 block, but the last response is
+    /// only an AX.25 RR. After losing the link the sender must retry by BID.
+    #[tokio::test]
+    async fn link_ack_without_b1_confirmation_retries_the_same_bid() {
+        use ferrite_fwd::fbb::{FbbProposal, read_message};
+        use ferrite_netrom::{Opcode, Packet};
+        use ferrite_store::{NewMessage, Store, StoreHandle};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("test.db");
+        let mut db = Store::open(&path).unwrap();
+        let bid = "F06_Q1ABC";
+        let id = db
+            .transaction(|tx| {
+                let id = tx.insert_message(&NewMessage {
+                    bid: Some(bid.into()),
+                    kind: Some('B'),
+                    to_addr: Some("tech@ww".into()),
+                    from_addr: Some("q1abc@q1abc".into()),
+                    subject: Some("F06 test".into()),
+                    raw: b"Subject: F06 test\r\n\r\nF06 body\r\n".to_vec(),
+                    origin: "test".into(),
+                    ..Default::default()
+                })?;
+                tx.queue_forward(id, "Q2XYZ")?;
+                Ok(id)
+            })
+            .unwrap();
+        drop(db);
+        for retry in [false, true] {
+            let far = Address::parse("Q2XYZ-7").unwrap();
+            let (mut d, mut cmds, peer) = direct(&far).await;
+            let mut db = Store::open(&path).unwrap();
+            db.transaction(|tx| tx.recover_offers()).unwrap();
+            let due = db.due_queue("Q2XYZ", i64::MAX, 10).unwrap();
+            assert_eq!(due.len(), 1);
+            assert_eq!((due[0].message_id, due[0].bid.as_deref()), (id, Some(bid)));
+            Arc::get_mut(&mut d.fwd).unwrap().store = StoreHandle::spawn(db);
+            let fwd = d.fwd.clone();
+            let local = d.node.call.clone();
+            let key = (local.clone(), far.clone());
+            d.on_frame(0, frame(&local, &far, sabm(), b"")).await;
+            d.node.add_neighbor(&far, "QXYZ");
+            let (reply, wait) = oneshot::channel();
+            d.on_cmd(Cmd::Connect {
+                user: Address::parse("Q1ABC").unwrap(),
+                dest: far.clone(),
+                reply,
+            })
+            .await;
+            let req = heard(&peer).await.into_iter().find_map(|f| Packet::decode(&f.info)).unwrap();
+            assert_eq!(req.opcode, Opcode::ConnectRequest);
+            let ack = Packet {
+                origin: far.clone(),
+                dest: local.clone(),
+                ttl: 9,
+                index: req.index,
+                id: req.id,
+                tx: 3,
+                rx: 4,
+                opcode: Opcode::ConnectAck,
+                flags: 0,
+                payload: vec![4],
+            };
+            let packet = |ns, nr, p: Packet| {
+                let mut f = frame(&local, &far, Control::I { ns, nr, poll: false }, &p.encode());
+                f.pid = Some(PID_NETROM);
+                f
+            };
+            d.on_frame(0, packet(0, 1, ack.clone())).await;
+            let mut t =
+                tokio::time::timeout(Duration::from_secs(2), wait).await.unwrap().unwrap().unwrap();
+            let data =
+                |tx, rx, payload| Packet { opcode: Opcode::Info, tx, rx, payload, ..ack.clone() };
+            d.on_frame(
+                0,
+                packet(1, 1, data(0, 0, format!("{}\r>\r", ferrite_mailbox::SID_B1).into_bytes())),
+            )
+            .await;
+            let mut session = Box::pin(fwd.call(&mut t, "Q2XYZ"));
+            let mut nr = 1;
+            let mut rx = 0;
+            let mut bytes = Vec::new();
+            // Read through the proposal, then accept only on the first call.
+            let mut accepted = false;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let cmd = tokio::select! {
+                        res=&mut session=>panic!("session ended early {res:?}"),
+                        c=cmds.recv()=>c.unwrap(),
+                    };
+                    d.on_cmd(cmd).await;
+                    for f in heard(&peer).await {
+                        if let Control::I { ns, .. } = f.control {
+                            assert_eq!(ns, nr);
+                            nr = (nr + 1) % 8;
+                            let p = Packet::decode(&f.info).unwrap();
+                            if p.opcode == Opcode::Info {
+                                assert_eq!(p.tx, rx);
+                                rx += 1;
+                                bytes.extend_from_slice(&p.payload);
+                            }
+                        }
+                    }
+                    if accepted {
+                        let (mut decoder, _) = terminal(&[&bytes], 1);
+                        let received = read_message(&mut decoder).await.unwrap().unwrap();
+                        assert_eq!(received.title, "F06 test");
+                        assert!(String::from_utf8_lossy(&received.text).contains("F06 body"));
+                        break;
+                    }
+                    if bytes.ends_with(b"F>\r") {
+                        let text = String::from_utf8_lossy(&bytes);
+                        let proposal = text.split('\r').find_map(FbbProposal::parse).unwrap();
+                        assert_eq!(proposal.bid, bid);
+                        if retry {
+                            break;
+                        }
+                        bytes.clear();
+                        accepted = true;
+                        d.on_frame(0, packet(2, nr, data(1, rx, b"FS +\r".to_vec()))).await;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            let state = || async {
+                fwd.store.call(move |s| s.offer_state(id, "Q2XYZ").unwrap().unwrap()).await.unwrap()
+            };
+            if retry {
+                // The recipient already stored the first transmission.
+                d.on_frame(0, packet(2, nr, data(1, rx, b"FS -\rFQ\r".to_vec()))).await;
+                let summary = tokio::time::timeout(Duration::from_secs(2), &mut session)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(summary.declined_by_partner, 1);
+                assert_eq!(summary.sent, 0);
+                assert_eq!(state().await, "declined");
+                assert!(cmds.is_empty(), "a declined retry must send no body");
+            } else {
+                assert!(d.links[&key].backlog() > 0);
+                let rr = Control::S { kind: ferrite_ax25::Supervisory::Rr, nr, pf: false };
+                d.on_frame(0, frame(&local, &far, rr, b"")).await;
+                assert_eq!(d.links[&key].backlog(), 0);
+                assert!(d.node.backlog(req.index) > 0, "only the link was acknowledged");
+                assert_eq!(state().await, "offered");
+                let disc = Control::U { kind: Unnumbered::Disc, pf: true };
+                d.on_frame(0, frame(&local, &far, disc, b"")).await;
+                assert!(!d.links.contains_key(&key));
+                // Leave every subsequent retransmission unanswered.
+                for _ in 0..=NodeParams::default().retries {
+                    let outs = d.node.tick(d.node.next_deadline().unwrap());
+                    d.on_node(outs).await;
+                }
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(2), &mut session)
+                        .await
+                        .unwrap()
+                        .is_err()
+                );
+                assert_eq!(state().await, "pending");
+            }
+            drop(session);
+            fwd.store.shutdown();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while fwd.store.is_alive() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        let final_db = Store::open_existing(&path).unwrap();
+        assert_eq!(final_db.offer_state(id, "Q2XYZ").unwrap().as_deref(), Some("declined"));
+        assert!(final_db.forward_queue("Q2XYZ", 10).unwrap().is_empty());
+    }
+
     /// F07: a B1 confirmation whose write waits on the store while the
     /// session is cut off, its terminal dropped and its circuit number given
     /// to a new one: the write still commits once, logged in the original

@@ -401,8 +401,10 @@ fn main() -> ExitCode {
         Command::User { command, db } => user(&config_path, db, command),
     };
     match result {
-        Ok(code) => code,
+        // What became of the output decides too, now the work is done.
+        Ok(code) => ferrite_daemon::output_status(code),
         Err(e) => {
+            let _ = ferrite_daemon::output_status(ExitCode::FAILURE);
             eprintln!("error: {e:#}");
             ExitCode::FAILURE
         }
