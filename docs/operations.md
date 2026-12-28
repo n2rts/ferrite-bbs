@@ -85,7 +85,11 @@ and shows in `status`.
 The node's table of NET/ROM routes is saved every 20 minutes and at
 shutdown, in `netrom-routes.txt` in the data directory, and read back at the
 next start, aged by the NODES broadcasts it missed while it was down, so a
-long outage doesn't bring back routes that have gone.
+long outage doesn't bring back routes that have gone. The settings at the
+start apply to what's read back: a route `node_filter` now refuses, below
+`min_quality`, or through a neighbor whose port is gone isn't restored, and
+after a change to `port_quality` only the neighbors themselves are, until
+their next broadcasts.
 
 Then install them:
 

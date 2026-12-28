@@ -236,7 +236,7 @@ guest_login = true
 # G8BPQ's extension to NET/ROM connects (JNOS `netrom g8bpq on`).
 # g8bpq = false
 # Pass on packets for other nodes, so circuits between them can run through
-# this one (NET/ROM transit).
+# this one (NET/ROM transit). Off, the NODES broadcast names only this node.
 # transit = true
 # JNOS's `ax25 ttycall`: there's no console here, so a direct AX.25
 # connection to this call leaves the sysop a message (personal mail to the

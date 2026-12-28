@@ -45,7 +45,7 @@ every mailbox command).
 | `at ... "mbox kick"` | Retired | `[forward] interval_minutes` |
 | `at ... "wp kick"`, `"wp update"` | Retired | `[wp] update_hours` |
 | `at ... "expire"` | Partial | Daily, `[expire] bulletin_days` for every area alike; JNOS can set ages per area. On hold, the station's choice (2026-12-27) |
-| `at ... "netrom save"`, `netrom load` | Implemented | Saved every 20 minutes and at shutdown (`netrom-routes.txt` in the data directory), restored at start aged by the broadcasts missed while down |
+| `at ... "netrom save"`, `netrom load` | Implemented | Saved every 20 minutes and at shutdown (`netrom-routes.txt` in the data directory), restored at start aged by the broadcasts missed while down, under today's settings: a route the node filter now refuses, below the minimum quality, through a neighbor with no port now, or learned at another port quality isn't put back |
 | `at ... "tcp clean"`, shell housekeeping | Retired | Nothing to clean |
 | `motd` | Implemented | `[mailbox] motd`, after the greeting |
 
@@ -71,7 +71,7 @@ every mailbox command).
 | `MC`, `MM` | Implemented | Sysop copy and move |
 | `N`, `NODES`, `N node`, `NR` | Implemented | As JNOS: `N` lists nodes; a name is registered with `NAME` (and shown with `NAME` alone), not `N` |
 | `NRR` | Not planned | NET/ROM route record: a diagnostic few nodes answer; `NR` and `N node` show the routes |
-| `C` (connect onward) | Implemented | `C node` (a call or an alias from `N`) opens a NET/ROM circuit from the user's call, and `C port call` a direct AX.25 connection on one of the `[[axip]]` ports, until either end disconnects; accounts that may send only |
+| `C` (connect onward) | Implemented | `C node` (a call or an alias from `N`) opens a NET/ROM circuit from the user's call, and `C port call` a direct AX.25 connection on one of the `[[axip]]` ports (the link stays on that port while it lasts, whatever else connects), until either end disconnects; accounts that may send only |
 | `T`, `TELNET host` | Partial | Named telnet gateways (`[[mailbox.gateway]]`), on every connection. Not planned: `T` to any host, which would let any user open connections from the station to anywhere |
 | `F`, `FINGER` | Partial | Named finger gateways. Not planned: `F user@host` to any host, for the same reason as `T` |
 | `J`, `JHEARD` | Implemented | The stations heard on each AX.25 port, latest first: when, and how many frames (the last 100 a port) |
@@ -108,12 +108,12 @@ sending mail.` `XG` is refused there (`XG invalid.`), so it isn't listed.
 | Direct AX.25 to the node's call | Verified | The caller's first data decides: NET/ROM, or text for the mailbox (from the JNOS console in the harness). The node's alias is not an AX.25 destination ferrite answers: only its call is |
 | `ax25 ttycall` | Implemented | `[netrom] ttylink_call`: with no console here, a direct AX.25 connection to it leaves the sysop a message (personal mail to the station's call), account or not; JNOS gave callers the console only when attended |
 | NODES broadcasts, polls, quality, obsolescence | Verified | |
-| NET/ROM transit (relaying other nodes' circuits) | Implemented | `[netrom] transit` (on by default): a packet for another node goes to the next hop in the node table, TTL one less; dropped when the TTL runs out, with no route, or when the route leads back where it came from |
+| NET/ROM transit (relaying other nodes' circuits) | Implemented | `[netrom] transit` (on by default): a packet for another node goes to the next hop in the node table, TTL one less; dropped when the TTL runs out, with no route, or when the route leads back where it came from. Off, the NODES broadcast names only this node, so no neighbor learns a route through it |
 | `netrom nodefilter` | Implemented | `[netrom] node_filter` (`none`, `accept`, `reject`) and `node_filter_neighbors`. A neighbor filtered out is still a destination itself |
 | `netrom g8bpq` | Implemented | `[netrom] g8bpq`: connect requests carry the round-trip time (two bytes, seconds, low first), and an extended request is answered with the TTL, as the station's JNOS sent them (capture, 2026-12-22). Ferrite sending them isn't checked against a peer yet |
 | `mbox mailfor` ("mail for" beacons) | Implemented | `[netrom] mail_for_seconds`, `mail_for_ports` (`mbox mport`), `mail_for_exclude`: a UI frame to `MAIL`, `Mail for: ` and the mailboxes with unread mail, as stock JNOS 2.0r-rc sends it; none while nobody has mail |
 | Outgoing direct AX.25 forwarding | Implemented | `connect = "ax25 PORT CALL"` in a partner's `routes.toml` entry: from the station's call, on that `[[axip]]` port |
-| AX.25 link parameters (`maxframe`, `paclen`, `irtt`, `retries`) | Implemented | `[[axip]]` |
+| AX.25 link parameters (`maxframe`, `paclen`, `irtt`, `retries`) | Implemented | `[[axip]]`, for every link on the port, incoming or out, whoever the other end is; each link stays on the port it started on, and frames for it from another port are ignored (a connect request there is answered DM) |
 
 ## 4. Mail and traffic
 

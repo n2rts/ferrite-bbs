@@ -144,35 +144,48 @@ pub struct PortInfo {
 }
 
 /// Where a sent message went, in words: each delivery (forwarded to a
-/// partner, emailed, waiting, held, refused) and each area it's filed in.
+/// partner, emailed, waiting, being sent, held, refused, failed) and each
+/// area it's filed in.
 fn sent_where(login: &str, filed: &[String], deliveries: &[ferrite_store::DeliveryRow]) -> String {
-    // Partners in the same state go together: "forwarded to Q2XYZ, Q3DEF".
-    let mut by_state: Vec<(&str, Vec<String>)> = Vec::new();
-    let mut out: Vec<String> = Vec::new();
+    // Deliveries in the same state go together: "forwarded to Q2XYZ, Q3DEF".
+    // Each state is said with names after it, and without when there are
+    // none (internet mail to the message's own To).
+    let mut by_state: Vec<(&str, &str, Vec<String>)> = Vec::new();
     for d in deliveries {
-        if d.partner == ferrite_routing::SMTP_QUEUE {
-            out.push(if d.state == "sent" { "emailed" } else { "waiting to be emailed" }.into());
-            continue;
-        }
-        let state = match d.state.as_str() {
-            "sent" => "forwarded to",
-            "held" => "held for",
-            "declined" => "declined by",
-            "rejected" => "refused by",
-            _ => "waiting for",
-        };
-        match by_state.iter_mut().find(|(s, _)| *s == state) {
-            Some((_, partners)) if !partners.contains(&d.partner) => {
-                partners.push(d.partner.clone())
+        let email = d.partner == ferrite_routing::SMTP_QUEUE;
+        let (with, without) = match (d.state.as_str(), email) {
+            ("sent", true) => ("emailed to", "emailed"),
+            ("rejected", true) => {
+                ("email failed for good, not retried:", "email failed for good, not retried")
             }
-            Some(_) => {}
-            None => by_state.push((state, vec![d.partner.clone()])),
+            ("held", true) => ("email held for", "email held"),
+            ("offered", true) => ("being emailed to", "being emailed"),
+            (_, true) => ("waiting to be emailed to", "waiting to be emailed"),
+            ("sent", false) => ("forwarded to", ""),
+            ("held", false) => ("held for", ""),
+            ("declined", false) => ("declined by", ""),
+            ("rejected", false) => ("refused by", ""),
+            ("offered", false) => ("being forwarded to", ""),
+            (_, false) => ("waiting for", ""),
+        };
+        let name = if email { d.recipient.clone() } else { Some(d.partner.clone()) };
+        let names = match by_state.iter_mut().find(|(w, _, _)| *w == with) {
+            Some((_, _, names)) => names,
+            None => {
+                by_state.push((with, without, Vec::new()));
+                &mut by_state.last_mut().expect("just pushed").2
+            }
+        };
+        if let Some(name) = name.filter(|n| !names.contains(n)) {
+            names.push(name);
         }
     }
     let mut out: Vec<String> = by_state
         .into_iter()
-        .map(|(state, partners)| format!("{state} {}", partners.join(", ")))
-        .chain(out)
+        .map(|(with, without, names)| match names.is_empty() {
+            true => without.to_string(),
+            false => format!("{with} {}", names.join(", ")),
+        })
         .collect();
     for area in filed {
         out.push(if area.eq_ignore_ascii_case(login) {

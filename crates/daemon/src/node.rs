@@ -329,10 +329,17 @@ struct Driver {
     /// Each port: its socket (shared by the ports on one local address) and
     /// its peer.
     ports: Vec<(Arc<Transport>, SocketAddr)>,
-    /// Which port reaches each neighbor.
+    /// Which port reaches each NET/ROM neighbor: the configured ones, and
+    /// any other heard sending NODES (on the port it was first heard on).
+    /// Not other stations: a direct link has its own port, `link_port`.
     port_of: HashMap<Address, usize>,
     links: HashMap<LinkKey, Link>,
-    link_params: HashMap<Address, LinkParams>,
+    /// The port each link is on, for as long as it lasts: its replies,
+    /// data, resends, and disconnect all go there, and frames for it from
+    /// another port are not its.
+    link_port: HashMap<LinkKey, usize>,
+    /// Each port's link settings, by port: every link on it uses them.
+    port_params: Vec<LinkParams>,
     /// The calls a direct AX.25 connection to is the mailbox, greeted at
     /// once: the station's own, and `[netrom] mailbox_calls` (JNOS's BBS
     /// call and alias). Never the node's.
@@ -456,10 +463,11 @@ const SAVE_EVERY: Duration = Duration::from_secs(20 * 60);
 type SavedRoute = (Address, String, Route);
 
 /// The routes file's text.
-fn routes_text(routes: &[SavedRoute], saved_at: i64) -> String {
+fn routes_text(routes: &[SavedRoute], saved_at: i64, port_quality: u8) -> String {
     let mut out = format!(
         "# ferrite-bbs NET/ROM routes, read at the next start (aged by the time it was down)\n\
-         saved {saved_at}\n"
+         saved {saved_at}\n\
+         port_quality {port_quality}\n"
     );
     for (dest, alias, r) in routes {
         let alias = if alias.is_empty() { "-" } else { alias };
@@ -468,11 +476,28 @@ fn routes_text(routes: &[SavedRoute], saved_at: i64) -> String {
     out
 }
 
-/// A routes file read back: when it was saved, and its routes. `None` if
-/// it isn't one.
-fn parse_routes(text: &str) -> Option<(i64, Vec<SavedRoute>)> {
-    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'));
+/// A routes file read back. `None` if it isn't one.
+#[derive(Debug)]
+struct SavedTable {
+    saved_at: i64,
+    /// The port quality the routes were figured with (not in files from
+    /// before it was saved).
+    port_quality: Option<u8>,
+    routes: Vec<SavedRoute>,
+}
+
+fn parse_routes(text: &str) -> Option<SavedTable> {
+    let mut lines =
+        text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).peekable();
     let saved_at = lines.next()?.strip_prefix("saved ")?.trim().parse().ok()?;
+    let port_quality = match lines.peek().and_then(|l| l.strip_prefix("port_quality ")) {
+        Some(q) => {
+            let q = q.trim().parse().ok()?;
+            lines.next();
+            Some(q)
+        }
+        None => None,
+    };
     let mut routes = Vec::new();
     for line in lines {
         let w: Vec<&str> = line.split_whitespace().collect();
@@ -488,7 +513,7 @@ fn parse_routes(text: &str) -> Option<(i64, Vec<SavedRoute>)> {
             },
         ));
     }
-    Some((saved_at, routes))
+    Some(SavedTable { saved_at, port_quality, routes })
 }
 
 /// How long a terminal that has gone is given for its last writes and its
@@ -554,7 +579,8 @@ pub async fn start(
         ports: Vec::new(),
         port_of: HashMap::new(),
         links: HashMap::new(),
-        link_params: HashMap::new(),
+        link_port: HashMap::new(),
+        port_params: Vec::new(),
         mailbox_calls,
         circuits: HashMap::new(),
         direct: HashMap::new(),
@@ -580,7 +606,6 @@ pub async fn start(
         convers_call: nr.convers_call.as_deref().and_then(Address::parse),
         heard_calls: HashMap::new(),
     };
-    driver.restore_routes(jiff::Timestamp::now().as_second());
     // Each port's neighbor, peer, and the local address its socket is on.
     let mut wanted: Vec<(&Axip, Address, Shared, SocketAddr)> = Vec::new();
     for p in ports {
@@ -645,21 +670,21 @@ pub async fn start(
         driver.ports.push((transport.clone(), peer));
         driver.port_names.push(p.name.clone());
         driver.port_of.insert(neighbor.clone(), idx);
-        driver.link_params.insert(
-            neighbor.clone(),
-            LinkParams {
-                window: p.maxframe.clamp(1, 7),
-                paclen: p.paclen.max(32),
-                t1: Duration::from_millis(p.t1_ms.max(100)),
-                n2: p.retries.max(1),
-                t2: Duration::from_millis(p.t2_ms),
-                t3: Duration::from_secs(p.t3_s.max(10)),
-            },
-        );
+        driver.port_params.push(LinkParams {
+            window: p.maxframe.clamp(1, 7),
+            paclen: p.paclen.max(32),
+            t1: Duration::from_millis(p.t1_ms.max(100)),
+            n2: p.retries.max(1),
+            t2: Duration::from_millis(p.t2_ms),
+            t3: Duration::from_secs(p.t3_s.max(10)),
+        });
         let alias = p.neighbor_alias.clone().unwrap_or_default();
         driver.node.add_neighbor(&neighbor, &alias);
         driver.neighbors.push((neighbor, alias));
     }
+    // Once the ports are known: a route through a neighbor with no port
+    // here could carry nothing.
+    driver.restore_routes(jiff::Timestamp::now().as_second());
     // One reader per socket: each frame once, to the port of the peer that
     // sent it.
     for (shared, transport, by_peer) in sockets {
@@ -858,12 +883,22 @@ impl Driver {
         }
     }
 
+    /// Sends to a NET/ROM neighbor, on its port.
     async fn transmit(&self, neighbor: &Address, frame: &Frame) {
         let Some(&idx) = self.port_of.get(neighbor) else { return };
-        let (transport, peer) = &self.ports[idx];
+        self.transmit_on(idx, neighbor, frame).await;
+    }
+
+    async fn transmit_on(&self, idx: usize, neighbor: &Address, frame: &Frame) {
+        let Some((transport, peer)) = self.ports.get(idx) else { return };
         if let Err(e) = transport.send_to(frame, *peer).await {
             tracing::warn!(event = "axip.send_failed", %neighbor, error = %e, "axip: send failed");
         }
+    }
+
+    /// The settings for a link on port `idx`.
+    fn params_on(&self, idx: usize) -> LinkParams {
+        self.port_params.get(idx).copied().unwrap_or_default()
     }
 
     /// Reports each link's state for `status`.
@@ -910,7 +945,7 @@ impl Driver {
     fn save_routes(&self, now: i64) {
         let Some(path) = &self.routes_file else { return };
         let tmp = path.with_extension("txt.tmp");
-        let text = routes_text(&self.node.saved_routes(), now);
+        let text = routes_text(&self.node.saved_routes(), now, self.node.port_quality());
         if let Err(e) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path)) {
             tracing::warn!(
                 event = "netrom.routes_not_saved", path = %path.display(), error = %e,
@@ -934,7 +969,7 @@ impl Driver {
                 return;
             }
         };
-        let Some((saved_at, routes)) = parse_routes(&text) else {
+        let Some(SavedTable { saved_at, port_quality, mut routes }) = parse_routes(&text) else {
             tracing::warn!(
                 event = "netrom.routes_unreadable", path = %path.display(),
                 error = "not a routes file", "netrom: saved routes can't be read; starting without them",
@@ -943,6 +978,21 @@ impl Driver {
         };
         let down = u64::try_from(now - saved_at).unwrap_or(0);
         let missed = u8::try_from(down / self.every.as_secs().max(1)).unwrap_or(u8::MAX);
+        // Not through a neighbor with no port now (a port taken out); and
+        // what was learned at another port quality was figured from it, so
+        // only the neighbors themselves come back.
+        let requalified = port_quality.is_some_and(|q| q != self.node.port_quality());
+        let saved = routes.len();
+        routes.retain(|(dest, _, r)| {
+            self.port_of.contains_key(&r.neighbor) && (!requalified || *dest == r.neighbor)
+        });
+        if routes.len() < saved {
+            tracing::info!(
+                event = "netrom.routes_left_out", path = %path.display(),
+                entries = saved - routes.len(),
+                "netrom: saved routes left out (a neighbor without a port, or a new port quality)",
+            );
+        }
         self.node.restore(&routes, missed);
         tracing::info!(
             event = "netrom.routes_restored", path = %path.display(), entries = routes.len(),
@@ -1001,7 +1051,7 @@ impl Driver {
         mailboxes.retain(|b| !m.exclude.contains(b));
         for &port in &m.ports {
             let (transport, peer) = &self.ports[port];
-            let room = self.link_params.values().map(|p| p.paclen).min().unwrap_or(256);
+            let room = self.params_on(port).paclen;
             for text in mail_for_texts(&mailboxes, room.clamp(32, 256)) {
                 let frame = Frame {
                     dest: Address::parse("MAIL").expect("literal"),
@@ -1126,9 +1176,31 @@ impl Driver {
             return;
         }
         let remote = f.source.clone();
-        self.port_of.entry(remote.clone()).or_insert(port);
-        let params = self.link_params.get(&remote).copied().unwrap_or_default();
         let key: LinkKey = (f.dest.clone(), remote.clone());
+        if self.link_port.get(&key).is_some_and(|&on| on != port) {
+            // This link is on another port: the frame isn't its. A connect
+            // request is told no here, and the link goes on as it was.
+            tracing::debug!(
+                event = "ax25.frame_from_another_port", neighbor = %remote, local = %f.dest,
+                port = %self.port_names.get(port).map_or("", String::as_str),
+                "ax25: frame for a link on another port; ignored",
+            );
+            if let Control::U { kind: Unnumbered::Sabm | Unnumbered::Sabme, pf } = f.control {
+                let dm = Frame {
+                    dest: remote.clone(),
+                    source: f.dest.clone(),
+                    digis: vec![],
+                    command: false,
+                    control: Control::U { kind: Unnumbered::Dm, pf },
+                    pid: None,
+                    info: vec![],
+                };
+                self.transmit_on(port, &remote, &dm).await;
+            }
+            return;
+        }
+        let params = self.params_on(port);
+        self.link_port.entry(key.clone()).or_insert(port);
         let link = self
             .links
             .entry(key.clone())
@@ -1176,7 +1248,10 @@ impl Driver {
         let mut received = Vec::new();
         for e in evs {
             match e {
-                Event::Transmit(f) => self.transmit(neighbor, &f).await,
+                Event::Transmit(f) => match self.link_port.get(key) {
+                    Some(&idx) => self.transmit_on(idx, neighbor, &f).await,
+                    None => self.transmit(neighbor, &f).await,
+                },
                 Event::Data { pid: PID_NETROM, data } if node_call => {
                     self.netrom_links.insert(key.clone());
                     received.push(data);
@@ -1219,6 +1294,7 @@ impl Driver {
                     self.netrom_links.remove(key);
                     self.abandoned.remove(&Chan::Link(key.clone()));
                     self.links.remove(key);
+                    self.link_port.remove(key);
                 }
             }
         }
@@ -1290,8 +1366,16 @@ impl Driver {
         for o in outs {
             match o {
                 Out::Send { neighbor, packet } => {
-                    let params = self.link_params.get(&neighbor).copied().unwrap_or_default();
                     let key: LinkKey = (self.node.call.clone(), neighbor.clone());
+                    // A link already up stays where it is; a new one goes
+                    // on the neighbor's port.
+                    let Some(idx) =
+                        self.link_port.get(&key).or_else(|| self.port_of.get(&neighbor)).copied()
+                    else {
+                        continue;
+                    };
+                    let params = self.params_on(idx);
+                    self.link_port.entry(key.clone()).or_insert(idx);
                     self.netrom_links.insert(key.clone());
                     let link = self
                         .links
@@ -1516,15 +1600,8 @@ impl Driver {
             let _ = reply.send(Err(format!("already connected to {dest}")));
             return;
         }
-        // The port's neighbor's link settings: it's the same path.
-        let params = self
-            .neighbors
-            .iter()
-            .find(|(n, _)| self.port_of.get(n) == Some(&idx))
-            .and_then(|(n, _)| self.link_params.get(n))
-            .copied()
-            .unwrap_or_default();
-        self.port_of.insert(dest.clone(), idx);
+        let params = self.params_on(idx);
+        self.link_port.insert(key.clone(), idx);
         let t = self.new_terminal(Chan::Link(key.clone()), format!("ax25 {dest} on {port}"));
         self.connecting_links.insert(key.clone(), (reply, t));
         let link =
@@ -1715,7 +1792,8 @@ mod tests {
             ports: Vec::new(),
             port_of: HashMap::new(),
             links: HashMap::new(),
-            link_params: HashMap::new(),
+            link_port: HashMap::new(),
+            port_params: Vec::new(),
             mailbox_calls: vec![
                 Address::parse("Q1ABC").unwrap(),
                 Address::parse("Q1ABC-4").unwrap(),
@@ -1846,7 +1924,7 @@ mod tests {
         d.port_of.insert(neighbor.clone(), 0);
         d.node.add_neighbor(&neighbor, "QXYZ");
         let params = LinkParams { window: 2, ..Default::default() };
-        d.link_params.insert(neighbor.clone(), params);
+        d.port_params.push(params);
 
         // A link that's up, with N(S) 0 and 1 outstanding and a third waiting.
         let now = Instant::now();
@@ -1926,20 +2004,40 @@ mod tests {
         d.node.receive_nodes(&neighbor, &Nodes { alias: "QXYZ".into(), entries: vec![entry] });
         let before = d.node.table()[&far].routes[0].obsolescence;
         d.save_routes(1_000_000);
-        assert_eq!(parse_routes(&std::fs::read_to_string(&file).unwrap()).unwrap().1.len(), 2);
+        assert_eq!(parse_routes(&std::fs::read_to_string(&file).unwrap()).unwrap().routes.len(), 2);
 
+        // Restarted: the neighbor's port is set up first, as at a start.
+        let restarted = |port_quality: Option<u8>| {
+            let (mut d, c) = driver();
+            d.routes_file = Some(file.clone());
+            d.port_of.insert(neighbor.clone(), 0);
+            if let Some(q) = port_quality {
+                let params = NodeParams { port_quality: q, ..Default::default() };
+                d.node = Node::new(d.node.call.clone(), &d.node.alias.clone(), params);
+            }
+            (d, c)
+        };
         // Back after two broadcast intervals: two older.
-        let (mut again, _c) = driver();
-        again.routes_file = Some(file.clone());
+        let (mut again, _c) = restarted(None);
         let two = 2 * again.every.as_secs() as i64;
         again.restore_routes(1_000_000 + two);
         assert_eq!(again.node.table()[&far].routes[0].obsolescence, before - 2);
         assert!(again.node.table().contains_key(&neighbor));
         // Back after far longer: nothing.
-        let (mut late, _c) = driver();
-        late.routes_file = Some(file.clone());
+        let (mut late, _c) = restarted(None);
         late.restore_routes(1_000_000 + 100 * two);
         assert!(late.node.table().is_empty());
+        // The neighbor's port taken out meanwhile: nothing goes through it.
+        let (mut portless, _c) = driver();
+        portless.routes_file = Some(file.clone());
+        portless.restore_routes(1_000_000 + two);
+        assert!(portless.node.table().is_empty(), "{:?}", portless.node.table());
+        // A new port quality: what was figured from the old one is left
+        // out, and the neighbor comes back at the new one.
+        let (mut requalified, _c) = restarted(Some(100));
+        requalified.restore_routes(1_000_000 + two);
+        assert!(!requalified.node.table().contains_key(&far));
+        assert_eq!(requalified.node.table()[&neighbor].routes[0].quality, 100);
 
         std::fs::write(&file, "not a routes file\n").unwrap();
         let (mut bad, _c) = driver();
@@ -2542,6 +2640,113 @@ mod tests {
         let mut f = frame(node, remote, Control::I { ns, nr, poll: false }, &packet.encode());
         f.pid = Some(PID_NETROM);
         f
+    }
+
+    /// Two ports, each with a peer listening, and their names.
+    async fn two_ports(d: &mut Driver) -> [tokio::net::UdpSocket; 2] {
+        let mut peers = Vec::new();
+        for name in ["FIRST", "SECOND"] {
+            let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = peer.local_addr().unwrap();
+            let port = Transport::udp("127.0.0.1:0".parse().unwrap(), vec![addr]).await.unwrap();
+            d.ports.push((Arc::new(port), addr));
+            d.port_names.push(name.into());
+            peers.push(peer);
+        }
+        peers.try_into().unwrap()
+    }
+
+    /// A caller gone from one port and back on another is answered on the
+    /// new one: the link was the old port's only while it lasted.
+    #[tokio::test]
+    async fn a_reconnect_on_another_port_is_answered_there() {
+        let (node, caller) = (Address::parse("Q1ABC-7").unwrap(), Address::parse("Q3DEF").unwrap());
+        let (mut d, _cmds) = driver();
+        let peers = two_ports(&mut d).await;
+        d.on_frame(0, frame(&node, &caller, sabm(), b"")).await;
+        assert!(heard(&peers[0]).await.iter().any(is(Unnumbered::Ua)));
+        d.on_frame(0, frame(&node, &caller, Control::U { kind: Unnumbered::Disc, pf: true }, b""))
+            .await;
+        assert!(heard(&peers[0]).await.iter().any(is(Unnumbered::Ua)));
+        d.on_frame(1, frame(&node, &caller, sabm(), b"")).await;
+        let new = heard(&peers[1]).await.iter().any(is(Unnumbered::Ua));
+        let old = heard(&peers[0]).await.iter().any(is(Unnumbered::Ua));
+        assert_eq!((new, old), (true, false), "UA on (new port, old port)");
+    }
+
+    /// A link out to a station on one port stays there when another call
+    /// here opens one to the same station on another port.
+    #[tokio::test]
+    async fn a_second_call_cannot_move_a_link_to_another_port() {
+        let (bbs, far) = (Address::parse("Q1ABC").unwrap(), Address::parse("Q2XYZ").unwrap());
+        let (mut d, mut cmds) = driver();
+        let [first, second] = two_ports(&mut d).await;
+        let (reply, wait) = oneshot::channel();
+        d.open_link(bbs.clone(), "FIRST", far.clone(), reply, Instant::now()).await;
+        assert!(heard(&first).await.iter().any(is(Unnumbered::Sabm)));
+        d.on_frame(0, frame(&bbs, &far, Control::U { kind: Unnumbered::Ua, pf: true }, b"")).await;
+        let mut terminal = wait.await.unwrap().unwrap();
+        let (reply, _wait) = oneshot::channel();
+        d.open_link(Address::parse("Q3DEF").unwrap(), "SECOND", far, reply, Instant::now()).await;
+        assert!(heard(&second).await.iter().any(is(Unnumbered::Sabm)), "the other link's own");
+        terminal.write_text("first link\n").await.unwrap();
+        pump(&mut d, &mut cmds).await;
+        let one = text(&heard(&first).await).0;
+        let two = text(&heard(&second).await).0;
+        assert_eq!((one, two), ("first link\r".to_string(), String::new()));
+    }
+
+    /// While a caller's link is up on one port, the same caller on another
+    /// is told no (DM), and nothing from there reaches the link: not a
+    /// connect, not an acknowledgement.
+    #[tokio::test]
+    async fn a_link_hears_only_its_own_port() {
+        let (node, caller) = (Address::parse("Q1ABC-7").unwrap(), Address::parse("Q3DEF").unwrap());
+        let (mut d, mut cmds) = driver();
+        let peers = two_ports(&mut d).await;
+        d.port_params = vec![LinkParams { window: 1, ..Default::default() }; 2];
+        d.on_frame(0, frame(&node, &caller, sabm(), b"")).await;
+        assert!(heard(&peers[0]).await.iter().any(is(Unnumbered::Ua)));
+        d.on_frame(1, frame(&node, &caller, sabm(), b"")).await;
+        let other = heard(&peers[1]).await;
+        assert!(other.iter().any(is(Unnumbered::Dm)) && other.len() == 1, "{other:?}");
+        // Two frames' worth queued, one sent (window 1).
+        let mut terminal = d.new_terminal(Chan::Link((node.clone(), caller.clone())), "t".into());
+        let room = LinkParams::default().paclen;
+        terminal.write_text(&"X".repeat(2 * room)).await.unwrap();
+        pump(&mut d, &mut cmds).await;
+        assert_eq!(text(&heard(&peers[0]).await).1, 1);
+        // An acknowledgement from the other port moves nothing.
+        let rr = |nr| Control::S { kind: ferrite_ax25::Supervisory::Rr, nr, pf: false };
+        d.on_frame(1, frame(&node, &caller, rr(1), b"")).await;
+        assert_eq!(text(&heard(&peers[0]).await).1, 0, "advanced by the other port");
+        assert!(heard(&peers[1]).await.is_empty());
+        // From its own, the next frame goes.
+        d.on_frame(0, frame(&node, &caller, rr(1), b"")).await;
+        assert_eq!(text(&heard(&peers[0]).await).1, 1);
+    }
+
+    /// An incoming link takes its port's settings, whoever calls: here
+    /// maxframe 1, so the second frame waits for the first's ack.
+    #[tokio::test]
+    async fn an_incoming_link_takes_its_ports_settings() {
+        let (node, caller) = (Address::parse("Q1ABC-7").unwrap(), Address::parse("Q3DEF").unwrap());
+        let neighbor = Address::parse("Q2XYZ-7").unwrap();
+        let (mut d, mut cmds, peer) = direct(&neighbor).await;
+        d.port_names.push("TO-Q2".into());
+        d.neighbors.push((neighbor, "QXYZ".into()));
+        d.port_params.push(LinkParams { paclen: 256, window: 1, ..Default::default() });
+        d.on_frame(0, frame(&node, &caller, sabm(), b"")).await;
+        assert!(heard(&peer).await.iter().any(is(Unnumbered::Ua)));
+        let mut terminal = d.new_terminal(Chan::Link((node.clone(), caller.clone())), "t".into());
+        terminal.write_text(&"X".repeat(512)).await.unwrap();
+        pump(&mut d, &mut cmds).await;
+        let (received, count) = text(&heard(&peer).await);
+        assert_eq!(count, 1, "maxframe 1: frames sent before the first ack");
+        assert_eq!(received, "X".repeat(256));
+        let rr = Control::S { kind: ferrite_ax25::Supervisory::Rr, nr: 1, pf: false };
+        d.on_frame(0, frame(&node, &caller, rr, b"")).await;
+        assert_eq!(text(&heard(&peer).await), ("X".repeat(256), 1), "the second, after it");
     }
 
     /// Whether a link carries NET/ROM ends with the link: a text session on

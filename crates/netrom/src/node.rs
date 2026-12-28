@@ -220,6 +220,12 @@ impl Node {
         &self.table
     }
 
+    /// The quality of a neighbor heard directly, which routes learned from
+    /// it are figured from.
+    pub fn port_quality(&self) -> u8 {
+        self.params.port_quality
+    }
+
     /// Adds a neighbor as a destination with the port quality, so circuits to it
     /// work before its first broadcast arrives.
     pub fn add_neighbor(&mut self, neighbor: &Address, alias: &str) {
@@ -311,28 +317,43 @@ impl Node {
     /// would have been had the node stayed up and heard nothing, so a long
     /// outage can't bring back a route that's no longer there. A route the
     /// node already has (learned since) is kept as it is.
+    ///
+    /// Today's policy applies, as to a broadcast heard now: a route learned
+    /// from a neighbor the node filter now refuses, or below the minimum
+    /// quality, isn't put back. A neighbor itself comes back at today's port
+    /// quality. (A route learned at another port quality is the caller's to
+    /// leave out: its saved quality was figured from that one.)
     pub fn restore(&mut self, saved: &[(Address, String, Route)], missed: u8) {
         for (dest, alias, r) in saved {
             let obsolescence = r.obsolescence.saturating_sub(missed);
             if obsolescence == 0 || *dest == self.call || r.neighbor == self.call {
                 continue;
             }
+            let itself = *dest == r.neighbor;
+            let allowed =
+                self.params.node_filter.allows(&r.neighbor) && r.quality >= self.params.min_quality;
+            if !itself && !allowed {
+                continue;
+            }
+            let quality = if itself { self.params.port_quality } else { r.quality };
             let known = self
                 .table
                 .get(dest)
                 .is_some_and(|d| d.routes.iter().any(|k| k.neighbor == r.neighbor));
             if !known {
-                self.update(dest.clone(), alias, r.neighbor.clone(), r.quality, obsolescence);
+                self.update(dest.clone(), alias, r.neighbor.clone(), quality, obsolescence);
             }
         }
     }
 
     /// Our NODES broadcast(s): every destination's best route, at most 11
-    /// entries per frame.
+    /// entries per frame. Without transit, only this node itself (the
+    /// alias, no entries): a route through it would be one it drops.
     pub fn nodes_broadcast(&self) -> Vec<Vec<u8>> {
         let entries: Vec<NodesEntry> = self
             .table
             .iter()
+            .filter(|_| self.params.transit)
             .filter_map(|(dest, d)| {
                 let best = d.routes.first()?;
                 if best.obsolescence < self.params.min_obsolescence_broadcast {
@@ -1667,6 +1688,70 @@ mod tests {
             Node::new(a("Q2XYZ-7"), "QXYZ", Params { transit: false, ..Default::default() });
         off.add_neighbor(&a("Q3DEF-7"), "QDEF");
         assert!(off.receive(&from_x, &bare("Q1ABC-7", "Q3DEF-7", 5), now).is_empty(), "off");
+    }
+
+    #[test]
+    fn transit_off_offers_no_route_through_it() {
+        let (x, y, z) = (a("Q1ABC-7"), a("Q2XYZ-7"), a("Q3DEF-7"));
+        let mut middle =
+            Node::new(y.clone(), "QXYZ", Params { transit: false, ..Default::default() });
+        middle.add_neighbor(&x, "QABC");
+        middle.add_neighbor(&z, "QDEF");
+        let mut left = Node::new(x.clone(), "QABC", Params::default());
+        for info in middle.nodes_broadcast() {
+            left.receive_nodes(&y, &Nodes::decode(&info).unwrap());
+        }
+        assert_eq!(middle.route_to(&z), Some(z.clone()));
+        assert_eq!(left.route_to(&y), Some(y));
+        assert!(middle.receive(&x, &bare("Q1ABC-7", "Q3DEF-7", 5), Instant::now()).is_empty());
+        assert_eq!(left.route_to(&z), None, "learned a route the middle node will drop");
+    }
+
+    #[test]
+    fn restore_follows_a_changed_node_filter() {
+        let (x, y, z) = (a("Q1ABC-7"), a("Q2XYZ-7"), a("Q3DEF-7"));
+        let broadcast = Nodes {
+            alias: "QXYZ".into(),
+            entries: vec![NodesEntry {
+                dest: z.clone(),
+                alias: "QDEF".into(),
+                neighbor: a("Q5JKL-7"),
+                quality: 255,
+            }],
+        };
+        let mut before = Node::new(x.clone(), "QABC", Params::default());
+        before.receive_nodes(&y, &broadcast);
+        assert_eq!(before.route_to(&z), Some(y.clone()));
+        let mut after = Node::new(
+            x,
+            "QABC",
+            Params { node_filter: NodeFilter::Reject(vec![y.clone()]), ..Default::default() },
+        );
+        after.restore(&before.saved_routes(), 0);
+        after.receive_nodes(&y, &broadcast);
+        assert_eq!(after.route_to(&y), Some(y));
+        assert_eq!(after.route_to(&z), None, "restored a route filtered on a cold start");
+    }
+
+    #[test]
+    fn restore_follows_a_higher_minimum_quality() {
+        let (x, y, z) = (a("Q1ABC-7"), a("Q2XYZ-7"), a("Q3DEF-7"));
+        let mut before = Node::new(x.clone(), "QABC", Params::default());
+        let broadcast = Nodes {
+            alias: "QXYZ".into(),
+            entries: vec![NodesEntry {
+                dest: z.clone(),
+                alias: "QDEF".into(),
+                neighbor: a("Q5JKL-7"),
+                quality: 220,
+            }],
+        };
+        before.receive_nodes(&y, &broadcast);
+        assert_eq!(before.route_to(&z), Some(y.clone()));
+        let mut after = Node::new(x, "QABC", Params { min_quality: 190, ..Default::default() });
+        after.restore(&before.saved_routes(), 0);
+        assert_eq!(after.route_to(&y), Some(y));
+        assert_eq!(after.route_to(&z), None, "restored a route below the minimum quality");
     }
 
     /// `netrom nodefilter`: a rejected neighbor's broadcast teaches nothing

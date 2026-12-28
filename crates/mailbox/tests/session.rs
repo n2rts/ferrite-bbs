@@ -1346,3 +1346,49 @@ async fn the_convers_call_goes_straight_into_chat() {
     assert!(t.output.trim_end().ends_with("73!"), "{}", t.output);
     assert!(hub.members(0).is_empty(), "gone from the channel once done");
 }
+
+/// Internet mail that failed for good isn't said to be waiting: `SENT`
+/// and `SENT n` name each recipient with how it went.
+#[tokio::test]
+async fn sent_says_which_email_failed_for_good() {
+    let (cx, store) = context(vec![]);
+    let n = store
+        .call(|s| {
+            s.transaction(|tx| {
+                let id = tx.insert_message(&ferrite_store::NewMessage {
+                    kind: Some('P'),
+                    to_addr: Some("one@example.org".into()),
+                    from_addr: Some("q3def@q1abc".into()),
+                    subject: Some("Failed mail".into()),
+                    raw: b"From: q3def@q1abc
+To: one@example.org, two@example.org
+Subject: Failed mail
+
+Body
+"
+                    .to_vec(),
+                    origin: "smtp:Q3DEF".into(),
+                    ..Default::default()
+                })?;
+                for (rcpt, state) in [("one@example.org", "rejected"), ("two@example.org", "sent")]
+                {
+                    tx.queue_delivery(id, "SMTP", Some(rcpt), false)?;
+                    let key = ferrite_store::QueueKey::new(id, "SMTP", Some(rcpt));
+                    assert!(tx.set_delivery_state(&key, state, None)?);
+                }
+                Ok(id)
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, out) = session(&cx, &["q3def", "secret-3", "SENT", &format!("SENT {n}"), "B"]).await;
+    assert!(out.contains("Failed mail"), "{out}");
+    assert!(!out.contains("waiting to be emailed"), "{out}");
+    // Both in the list and in the detail (`Where:`).
+    for said in
+        ["email failed for good, not retried: one@example.org", "emailed to two@example.org"]
+    {
+        assert_eq!(out.matches(said).count(), 2, "{said}: {out}");
+    }
+}

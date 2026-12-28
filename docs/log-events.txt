@@ -29,6 +29,7 @@ aprs_is.packet_log_works
 aprs_is.query_answered
 aprs_is.receive_only_login
 ax25.data_after_end
+ax25.frame_from_another_port
 ax25.incoming_session
 ax25.link_down
 ax25.link_up
@@ -165,6 +166,7 @@ netrom.no_ports
 netrom.nodes_broadcast_sent
 netrom.nodes_poll
 netrom.nodes_received
+netrom.routes_left_out
 netrom.routes_not_saved
 netrom.routes_restored
 netrom.routes_unreadable
