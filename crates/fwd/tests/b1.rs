@@ -513,8 +513,9 @@ async fn a_session_cut_off_leaves_it_unconfirmed_in_the_log() {
 
 /// The partner acknowledges a transmitted message after a sysop has held
 /// it (`delay` false), or while the store is busy until after the session
-/// has been cut off (`delay` true). Either way the log's last word on it
-/// agrees with the queue. B1, or MBL ASCII.
+/// has been cut off (`delay` true). Either way it went, and the queue and
+/// the log both say so: a hold placed once an offer is in flight applies
+/// to what hasn't been tried. B1, or MBL ASCII.
 async fn acknowledged_in_flight(b1: bool, delay: bool, call: &str) {
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;
@@ -593,22 +594,19 @@ async fn acknowledged_in_flight(b1: bool, delay: bool, call: &str) {
         );
         assert!(logs.has(&["forwarding: confirmed", &bid]), "missing committed outcome");
     } else {
-        assert_eq!(state, "held");
-        assert!(
-            !logs.has(&["forwarding: confirmed", &bid]),
-            "logged confirmation of a held queue entry"
-        );
-        assert!(logs.has(&["held or removed meanwhile", &bid]), "{}", logs.text());
+        assert_eq!(state, "sent", "it went, held or not");
+        assert!(logs.has(&["forwarding: confirmed", &bid]), "{}", logs.text());
+        assert!(!logs.has(&["held or removed meanwhile", &bid]), "{}", logs.text());
     }
 }
 
 #[tokio::test]
-async fn b1_a_message_held_in_flight_isnt_logged_as_confirmed() {
+async fn b1_a_message_held_in_flight_is_recorded_as_it_went() {
     acknowledged_in_flight(true, false, "Q6ABC").await;
 }
 
 #[tokio::test]
-async fn ascii_a_message_held_in_flight_isnt_logged_as_confirmed() {
+async fn ascii_a_message_held_in_flight_is_recorded_as_it_went() {
     acknowledged_in_flight(false, false, "Q7ABC").await;
 }
 
@@ -672,4 +670,108 @@ async fn a_text_decline_survives_disconnect_before_the_next_prompt() {
     assert!(q.is_empty(), "the partner already said NO");
     let declined = a.store.call(|s| s.forward_declined(10)).await.unwrap().unwrap();
     assert_eq!(declined.len(), 1);
+}
+
+/// A stop asked for while a B1 offer is out (after `F>`), then the partner
+/// defers it (`FS =`): the stop said it was in flight, and the delivery ends
+/// withdrawn, not back in the queue.
+#[tokio::test]
+async fn a_deferral_after_a_stop_in_flight_leaves_it_withdrawn() {
+    let a = station("Q1ABC", "Q2XYZ");
+    post(&a, "tech@ww", MessageType::Bulletin, "Deferred", b"body\r\n").await;
+    let id = a.store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap()[0].message_id;
+    let (x, y) = tokio::io::duplex(8192);
+    let mut local = Pipe::new(x);
+    let remote = async {
+        let mut peer = Pipe::new(y);
+        peer.write_text(&format!("{}\n>\n", ferrite_mailbox::SID_B1)).await.unwrap();
+        loop {
+            let line = peer.read_line().await.unwrap().unwrap();
+            if line.starts_with("F>") {
+                break;
+            }
+        }
+        let withdrawn = a
+            .store
+            .call(move |s| s.transaction(|tx| tx.withdraw_unsent(id)))
+            .await
+            .unwrap()
+            .unwrap();
+        peer.write_text("FS =\rFF\r").await.unwrap();
+        withdrawn
+    };
+    let (_, withdrawn) = tokio::join!(a.call(&mut local, "Q2XYZ"), remote);
+    assert_eq!(withdrawn.in_flight, ["Q2XYZ"], "told it's in flight");
+    assert!(withdrawn.stopped.is_empty());
+    let due = a.store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap();
+    assert!(due.is_empty(), "a late deferral made a withdrawn message eligible again");
+    let state = a.store.call(move |s| s.offer_state(id, "Q2XYZ")).await.unwrap().unwrap();
+    assert_eq!(state.as_deref(), Some("withdrawn"));
+}
+
+/// The same stop, and the partner hangs up instead of answering: the offer
+/// the session didn't finish is withdrawn, not put back.
+#[tokio::test]
+async fn a_stop_in_flight_holds_when_the_partner_hangs_up() {
+    let a = station("Q1ABC", "Q2XYZ");
+    post(&a, "tech@ww", MessageType::Bulletin, "Cut off", b"body\r\n").await;
+    let id = a.store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap()[0].message_id;
+    let (x, y) = tokio::io::duplex(8192);
+    let mut local = Pipe::new(x);
+    let remote = async {
+        let mut peer = Pipe::new(y);
+        peer.write_text(&format!("{}\n>\n", ferrite_mailbox::SID_B1)).await.unwrap();
+        while !peer.read_line().await.unwrap().unwrap().starts_with("F>") {}
+        a.store.call(move |s| s.transaction(|tx| tx.withdraw_unsent(id))).await.unwrap().unwrap()
+    };
+    let (result, withdrawn) = tokio::join!(a.call(&mut local, "Q2XYZ"), remote);
+    assert!(result.is_err());
+    assert_eq!(withdrawn.in_flight, ["Q2XYZ"]);
+    let state = a.store.call(move |s| s.offer_state(id, "Q2XYZ")).await.unwrap().unwrap();
+    assert_eq!(state.as_deref(), Some("withdrawn"));
+}
+
+/// A stop that comes the moment an offer is claimed, and the partner takes
+/// the message: it went, and is recorded as sent (the stop was told it was
+/// in flight), at the partner once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_in_flight_that_loses_records_the_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.db");
+    let a = station_with("Q1ABC", "Q2XYZ", Store::open(&path).unwrap());
+    let b = station("Q2XYZ", "Q1ABC");
+    post(&a, "tech@ww", MessageType::Bulletin, "Too late", b"body\r\n").await;
+    let id = a.store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap()[0].message_id;
+    stop_on_claim(&path);
+    session(&a, &b).await;
+    let state = a.store.call(move |s| s.offer_state(id, "Q2XYZ")).await.unwrap().unwrap();
+    assert_eq!(state.as_deref(), Some("sent"));
+    assert_eq!(area_count(&b, "tech").await, 1);
+}
+
+/// A sender's stop arriving the instant an offer is claimed: a trigger asks
+/// for it, as `KS` would then.
+fn stop_on_claim(path: &std::path::Path) {
+    ferrite_store::rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER stop_on_claim AFTER UPDATE OF state ON forward_queue \
+             WHEN NEW.state = 'offered' BEGIN \
+               UPDATE forward_queue SET withdrawn_by = 'stop' \
+               WHERE message_id = NEW.message_id AND partner = NEW.partner; END;",
+        )
+        .unwrap();
+}
+
+async fn area_count(f: &Forwarder, area: &str) -> usize {
+    let area = area.to_string();
+    f.store
+        .call(move |s| {
+            let id = s.area_id(&area)?.unwrap();
+            s.list_area(id, 0)
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .len()
 }

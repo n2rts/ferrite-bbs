@@ -1188,7 +1188,8 @@ async fn kill(
             if let Some(w) = withdrawn.filter(|w| !w.is_empty()) {
                 tracing::info!(
                     event = "web.forward_withdrawn", user = %me.login, message_id = e.message_id,
-                    withdrawn = %ferrite_core::LogList(&w), reason = "kill",
+                    withdrawn = %ferrite_core::LogList(&w.stopped),
+                    in_flight = %ferrite_core::LogList(&w.in_flight), reason = "kill",
                     "web: deliveries that hadn't gone taken back",
                 );
             }
@@ -1264,8 +1265,9 @@ async fn sent_one(State(web): State<Web>, headers: HeaderMap, Path(id): Path<i64
         Ok((None, _)) => return (StatusCode::NOT_FOUND, "no such message").into_response(),
         Err(r) => return r,
     };
-    let unsent =
-        deliveries.iter().any(|d| matches!(d.state.as_str(), "pending" | "deferred" | "held"));
+    let unsent = deliveries
+        .iter()
+        .any(|d| matches!(d.state.as_str(), "pending" | "deferred" | "held" | "offered"));
     let mut actions = String::from("<div class=\"actions\">");
     if unsent {
         let _ = write!(
@@ -1307,7 +1309,8 @@ async fn sent_withdraw(
             if !withdrawn.is_empty() {
                 tracing::info!(
                     event = "web.forward_withdrawn", user = %me.login, message_id = id,
-                    withdrawn = %ferrite_core::LogList(&withdrawn), reason = "stop",
+                    withdrawn = %ferrite_core::LogList(&withdrawn.stopped),
+                    in_flight = %ferrite_core::LogList(&withdrawn.in_flight), reason = "stop",
                     "web: deliveries that hadn't gone taken back",
                 );
             }

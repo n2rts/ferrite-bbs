@@ -331,4 +331,15 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     CREATE INDEX forward_queue_partner ON forward_queue (partner, state);
     CREATE INDEX forward_queue_due ON forward_queue (partner, state, next_attempt_at);
     "#,
+    // 17: why a delivery was withdrawn. `stop`: its sender's `KS` (or Stop
+    // sending on the web); only a sysop's requeue sends it. `kill`: its last
+    // live filing was killed; undoing that kill sends it again, unless a
+    // `stop` came after. On an `offered` row (in flight), a withdrawal asked
+    // for meanwhile: if that offer doesn't go through, the delivery is
+    // withdrawn rather than tried again. Rows withdrawn before this have
+    // none and count as `stop`: nothing sends them again by itself.
+    r#"
+    ALTER TABLE forward_queue ADD COLUMN withdrawn_by TEXT
+        CHECK (withdrawn_by IN ('stop', 'kill'));
+    "#,
 ];

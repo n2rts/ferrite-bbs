@@ -103,11 +103,13 @@ forwarding.not_calling_in_session
 forwarding.offer_not_understood
 forwarding.offered
 forwarding.offered_to_us
+forwarding.offers_released
 forwarding.queue_counts_readable
 forwarding.queue_counts_unreadable
 forwarding.received
 forwarding.received_message_not_stored
 forwarding.refused_no_bbs_role
+forwarding.release_failed
 forwarding.session_ended
 forwarding.transmitted
 forwarding.unconfirmed

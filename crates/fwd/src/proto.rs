@@ -160,6 +160,18 @@ impl Forwarder {
         partner: &str,
         their_sid: &Sid,
     ) -> io::Result<Summary> {
+        let offers = Offers::open(&self.store, partner).await?;
+        let result = self.answer_session(t, partner, their_sid).await;
+        offers.close().await;
+        result
+    }
+
+    async fn answer_session<T: Terminal>(
+        &self,
+        t: &mut T,
+        partner: &str,
+        their_sid: &Sid,
+    ) -> io::Result<Summary> {
         let b1 = t.binary() && their_sid.b1();
         tracing::info!(
             event = "forwarding.answering", %partner, sid = %their_sid, b1, "forwarding: answering",
@@ -179,6 +191,13 @@ impl Forwarder {
     /// We called and are logged in. Reads the partner's SID and prompt, sends
     /// ours, and sends first.
     pub async fn call<T: Terminal>(&self, t: &mut T, partner: &str) -> io::Result<Summary> {
+        let offers = Offers::open(&self.store, partner).await?;
+        let result = self.call_session(t, partner).await;
+        offers.close().await;
+        result
+    }
+
+    async fn call_session<T: Terminal>(&self, t: &mut T, partner: &str) -> io::Result<Summary> {
         let mut their_sid = None;
         loop {
             let Some(line) = read(t).await? else { return Err(closed()) };
@@ -265,9 +284,12 @@ impl Forwarder {
             .map_err(io::Error::other)?;
         let mut sent = 0;
         for key in keys {
+            // Claimed before it's offered: from here a withdrawal waits on
+            // the outcome (see `Offers`). Gone meanwhile (withdrawn, held):
+            // skipped.
             let Some(m) = self
                 .store
-                .read(move |s| s.queued_one(&key))
+                .call(move |s| s.claim_delivery(&key, i64::MAX))
                 .await
                 .map_err(io::Error::other)?
                 .map_err(io::Error::other)?
@@ -676,6 +698,62 @@ pub(crate) fn log_declined(partner: &str, m: &QueuedMessage, bid: &str) {
 
 pub(crate) fn closed() -> io::Error {
     io::Error::new(io::ErrorKind::UnexpectedEof, "forwarding partner disconnected")
+}
+
+/// The offers a session to one partner claims (`offered`, in flight): what
+/// it doesn't finish goes back in the queue, or is withdrawn if that was
+/// asked for meanwhile ([`release_offers`](ferrite_store::Tx::release_offers)).
+/// Released before the session too, for a station stopped mid-offer: a
+/// partner has one session at a time, either way. A session cut off
+/// outright (its time limit) is released when this is dropped.
+struct Offers {
+    store: StoreHandle,
+    partner: String,
+    armed: bool,
+}
+
+impl Offers {
+    async fn open(store: &StoreHandle, partner: &str) -> io::Result<Self> {
+        release_offers(store, partner).await?;
+        Ok(Offers { store: store.clone(), partner: partner.to_string(), armed: true })
+    }
+
+    async fn close(mut self) {
+        self.armed = false;
+        if let Err(e) = release_offers(&self.store, &self.partner).await {
+            tracing::warn!(
+                event = "forwarding.release_failed", partner = %self.partner, error = %e,
+                "forwarding: unfinished offers not put back; the next session will",
+            );
+        }
+    }
+}
+
+impl Drop for Offers {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // Queued now, so it comes before anything the station does next.
+        let partner = std::mem::take(&mut self.partner);
+        self.store.call_later(move |s| {
+            if let Err(e) = s.transaction(|tx| tx.release_offers(Some(&partner))) {
+                tracing::warn!(
+                    event = "forwarding.release_failed", %partner, error = %e,
+                    "forwarding: unfinished offers not put back; the next session will",
+                );
+            }
+        });
+    }
+}
+
+async fn release_offers(store: &StoreHandle, partner: &str) -> io::Result<usize> {
+    let p = partner.to_string();
+    store
+        .call(move |s| s.transaction(|tx| tx.release_offers(Some(&p))))
+        .await
+        .map_err(io::Error::other)?
+        .map_err(io::Error::other)
 }
 
 /// Messages transmitted that the partner hasn't confirmed yet, as

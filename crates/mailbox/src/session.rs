@@ -143,6 +143,15 @@ pub struct PortInfo {
     pub heard: Option<i64>,
 }
 
+/// What a withdrawal says of deliveries it caught in flight: being offered
+/// now, so they may go, but won't be tried again.
+pub fn in_flight_words(names: &[String]) -> String {
+    format!(
+        "it's being sent to {} right now; if that doesn't finish, it won't be tried again.",
+        names.join(", ")
+    )
+}
+
 /// Where a sent message went, in words: each delivery (forwarded to a
 /// partner, emailed, waiting, being sent, held, refused, failed) and each
 /// area it's filed in.
@@ -1483,7 +1492,12 @@ impl<'a> Session<'a> {
             );
             if !withdrawn.is_empty() {
                 self.log_withdrawn(e.message_id, &withdrawn, "kill");
-                let _ = writeln!(out, "  It won't go to {} now.", withdrawn.join(", "));
+            }
+            if !withdrawn.stopped.is_empty() {
+                let _ = writeln!(out, "  It won't go to {} now.", withdrawn.stopped.join(", "));
+            }
+            if !withdrawn.in_flight.is_empty() {
+                let _ = writeln!(out, "  {}", in_flight_words(&withdrawn.in_flight));
             }
         }
         t.write_text(&out).await
@@ -1510,18 +1524,21 @@ impl<'a> Session<'a> {
             return t.write_text(&format!("Nothing of #{n} left to stop: {now}.\n")).await;
         }
         self.log_withdrawn(n, &withdrawn, "ks");
-        t.write_text(&format!(
-            "#{n} won't go to {} now. Where it is: {now}.\n",
-            withdrawn.join(", ")
-        ))
-        .await
+        let mut out = String::new();
+        if !withdrawn.stopped.is_empty() {
+            let _ = write!(out, "#{n} won't go to {} now. ", withdrawn.stopped.join(", "));
+        }
+        if !withdrawn.in_flight.is_empty() {
+            let _ = write!(out, "#{n}: {} ", in_flight_words(&withdrawn.in_flight));
+        }
+        t.write_text(&format!("{out}Where it is: {now}.\n")).await
     }
 
-    fn log_withdrawn(&self, message_id: i64, partners: &[String], how: &str) {
+    fn log_withdrawn(&self, message_id: i64, withdrawn: &ferrite_store::Withdrawn, how: &str) {
         tracing::info!(
             event = "mailbox.forward_withdrawn", user = %self.user.login, message_id,
-            withdrawn = %LogList(partners), reason = how,
-            "mailbox: deliveries that hadn't gone taken back",
+            withdrawn = %LogList(&withdrawn.stopped), in_flight = %LogList(&withdrawn.in_flight),
+            reason = how, "mailbox: deliveries that hadn't gone taken back",
         );
     }
 

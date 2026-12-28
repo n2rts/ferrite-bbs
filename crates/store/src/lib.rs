@@ -19,7 +19,7 @@ pub use handle::{DEFAULT_CAPACITY, StoreBusy, StoreGone, StoreHandle, StoreStats
 pub use mailbox::{
     AreaPage, AreaSummary, DeliveryRow, IMPORT_ORIGIN, ImportRelease, ListEntry, Purge, QueueKey,
     QueueListing, QueuedMessage, Refiled, Released, Requeue, Requeued, StorageReport, Unresolved,
-    Unrouted, User,
+    Unrouted, User, Withdrawn,
 };
 pub use totp::{LOCKOUT_SECONDS, MAX_FAILURES, Totp};
 

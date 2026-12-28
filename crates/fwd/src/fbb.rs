@@ -419,10 +419,12 @@ impl Forwarder {
         summary: &mut Summary,
         unconfirmed: &mut Vec<(i64, String)>,
     ) -> io::Result<bool> {
+        // Claimed before they're proposed: from here a withdrawal waits on
+        // each one's outcome (see `Offers`).
         let (p, from) = (partner.to_string(), *after);
         let batch = self
             .store
-            .read(move |s| s.forward_queue_after(&p, from, BATCH as i64))
+            .call(move |s| s.claim_offers(&p, from, BATCH as i64))
             .await
             .map_err(io::Error::other)?
             .map_err(io::Error::other)?;

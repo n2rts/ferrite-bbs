@@ -356,6 +356,50 @@ impl QueueKey {
     }
 }
 
+/// What a withdrawal (`KS`, Stop sending, a kill) did, by delivery: the
+/// partner, or for email the address.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Withdrawn {
+    /// Taken back: they won't go.
+    pub stopped: Vec<String>,
+    /// Being offered at this moment. If that offer goes through, the message
+    /// has gone there; if it doesn't, it's withdrawn rather than tried again.
+    pub in_flight: Vec<String>,
+}
+
+impl Withdrawn {
+    /// Nothing was taken back, or is to be.
+    pub fn is_empty(&self) -> bool {
+        self.stopped.is_empty() && self.in_flight.is_empty()
+    }
+
+    fn add(&mut self, other: Withdrawn) {
+        for (all, more) in
+            [(&mut self.stopped, other.stopped), (&mut self.in_flight, other.in_flight)]
+        {
+            for name in more {
+                if !all.contains(&name) {
+                    all.push(name);
+                }
+            }
+        }
+    }
+}
+
+/// Whether a `forward_queue` row's message has a live hold anywhere. SQL.
+const HELD: &str = "EXISTS (SELECT 1 FROM message_areas h
+                            WHERE h.message_id = forward_queue.message_id
+                              AND h.killed_at IS NULL AND h.hold_reason IS NOT NULL)";
+
+/// A delivery's state once it's put back in its queue (an undone kill, an
+/// offer that didn't go): held while the message has a live hold anywhere,
+/// otherwise waiting, as it was. SQL, on a `forward_queue` row.
+const WAITING_STATE: &str = "CASE WHEN EXISTS (SELECT 1 FROM message_areas h
+                                   WHERE h.message_id = forward_queue.message_id
+                                     AND h.killed_at IS NULL AND h.hold_reason IS NOT NULL)
+                       THEN 'held'
+                       WHEN forward_queue.attempts > 0 THEN 'deferred' ELSE 'pending' END";
+
 /// One of a message's deliveries, for reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryRow {
@@ -594,6 +638,38 @@ impl Store {
                 queued_message,
             )
             .optional()?)
+    }
+
+    /// Claims the next deliveries to `partner` after message `after_id` for
+    /// an offer, at most `limit`: each still waiting becomes `offered` (in
+    /// flight) and is returned with its message. From then a withdrawal
+    /// waits on the offer's outcome rather than taking it back
+    /// ([`withdraw_unsent`](Tx::withdraw_unsent)). What the session doesn't
+    /// finish, [`release_offers`](Tx::release_offers) puts back.
+    pub fn claim_offers(
+        &mut self,
+        partner: &str,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<QueuedMessage>> {
+        let batch = self.queued(partner, None, after_id, limit)?;
+        let claimed = self.transaction(|tx| {
+            let mut claimed = Vec::with_capacity(batch.len());
+            for m in &batch {
+                claimed.push(
+                    tx.tx.execute(
+                        "UPDATE forward_queue SET state = 'offered',
+                                updated_at = CAST(strftime('%s', 'now') AS INTEGER)
+                         WHERE message_id = ?1 AND partner = ?2
+                           AND recipient = COALESCE(?3, '')
+                           AND state IN ('pending', 'deferred')",
+                        params![m.message_id, m.partner, m.recipient],
+                    )? == 1,
+                );
+            }
+            Ok(claimed)
+        })?;
+        Ok(batch.into_iter().zip(claimed).filter_map(|(m, c)| c.then_some(m)).collect())
     }
 
     /// One delivery with its message, if it's still waiting.
@@ -1139,9 +1215,9 @@ impl Tx<'_> {
     }
 
     /// [`kill`](Self::kill), saying where the message no longer goes: the
-    /// partners whose deliveries were withdrawn (none if it had none left,
-    /// or a live copy remains). `None` if there was no such message.
-    pub fn kill_withdrawing(&self, area_id: i64, uid: i64) -> Result<Option<Vec<String>>> {
+    /// deliveries withdrawn (none if it had none left, or a live copy
+    /// remains), and any in flight. `None` if there was no such message.
+    pub fn kill_withdrawing(&self, area_id: i64, uid: i64) -> Result<Option<Withdrawn>> {
         let Some((message_id, hold)) = self.filing(area_id, uid)? else { return Ok(None) };
         self.tx.execute(
             "UPDATE message_areas SET killed_at = CAST(strftime('%s', 'now') AS INTEGER)
@@ -1165,37 +1241,96 @@ impl Tx<'_> {
                     Some("its last held copy was killed"),
                 )?;
             }
-            return Ok(Some(Vec::new()));
+            return Ok(Some(Withdrawn::default()));
         }
         let live: bool = self.tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM message_areas WHERE message_id = ?1 AND killed_at IS NULL)",
             [message_id],
             |r| r.get(0),
         )?;
-        Ok(Some(if live { Vec::new() } else { self.withdraw_unsent(message_id)? }))
+        Ok(Some(if live { Withdrawn::default() } else { self.withdraw(message_id, "kill")? }))
     }
 
-    /// Takes back a message's deliveries that haven't gone (pending,
-    /// deferred, held): they become `withdrawn`, and aren't sent unless a
-    /// sysop requeues them. Returns the partners they were for, each once.
-    /// One being offered right now isn't taken back.
-    pub fn withdraw_unsent(&self, message_id: i64) -> Result<Vec<String>> {
-        let partners: Vec<String> = {
+    /// Takes back what hasn't gone of a message its sender stops (`KS`, or
+    /// Stop sending on the web): every copy of the send, as Sent shows it
+    /// (a send to several recipients is stored once each, with the same
+    /// origin and bytes). Deliveries waiting (pending, deferred, held)
+    /// become `withdrawn`, and only a sysop's requeue sends them; one that
+    /// a kill withdrew stays so even if the kill is undone. One being
+    /// offered right now is withdrawn if that offer doesn't go through.
+    pub fn withdraw_unsent(&self, message_id: i64) -> Result<Withdrawn> {
+        let copies: Vec<i64> = {
             let mut stmt = self.tx.prepare(
-                "SELECT DISTINCT partner FROM forward_queue
-                 WHERE message_id = ?1 AND state IN ('pending', 'deferred', 'held')
-                 ORDER BY partner",
+                "SELECT c.id FROM messages m JOIN messages c
+                   ON c.origin = m.origin AND c.raw = m.raw
+                 WHERE m.id = ?1 ORDER BY c.id",
             )?;
             let rows = stmt.query_map([message_id], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
+        let mut all = Withdrawn::default();
+        for id in copies {
+            all.add(self.withdraw(id, "stop")?);
+        }
+        Ok(all)
+    }
+
+    /// Withdraws one message's deliveries that haven't gone, `by` a stop or
+    /// a kill (see migration 17). A stop outranks a kill: a delivery a kill
+    /// withdrew, or asked to, is the sender's stop from then on.
+    fn withdraw(&self, message_id: i64, by: &str) -> Result<Withdrawn> {
+        let names = |states: &str| -> Result<Vec<String>> {
+            let mut stmt = self.tx.prepare(&format!(
+                "SELECT DISTINCT CASE WHEN q.partner = '{SMTP}'
+                                      THEN COALESCE(NULLIF(q.recipient, ''), m.to_addr, q.partner)
+                                      ELSE q.partner END
+                 FROM forward_queue q JOIN messages m ON m.id = q.message_id
+                 WHERE q.message_id = ?1 AND q.state IN ({states})
+                 ORDER BY 1"
+            ))?;
+            let rows = stmt.query_map([message_id], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        };
+        let out = Withdrawn {
+            stopped: names("'pending', 'deferred', 'held'")?,
+            in_flight: names("'offered'")?,
+        };
         self.tx.execute(
-            "UPDATE forward_queue SET state = 'withdrawn',
+            "UPDATE forward_queue SET state = 'withdrawn', withdrawn_by = ?2,
                     updated_at = CAST(strftime('%s', 'now') AS INTEGER)
              WHERE message_id = ?1 AND state IN ('pending', 'deferred', 'held')",
-            [message_id],
+            params![message_id, by],
         )?;
-        Ok(partners)
+        // In flight: withdrawn if the offer doesn't go through. And a stop
+        // takes over from a kill, so undoing the kill doesn't send it.
+        self.tx.execute(
+            "UPDATE forward_queue SET withdrawn_by = ?2
+             WHERE message_id = ?1
+               AND ((state = 'offered' AND (withdrawn_by IS NULL OR ?2 = 'stop'))
+                    OR (state = 'withdrawn' AND withdrawn_by = 'kill' AND ?2 = 'stop'))",
+            params![message_id, by],
+        )?;
+        Ok(out)
+    }
+
+    /// Offers to BBS partners that were in flight and never finished (the
+    /// session ended without an answer, or the station stopped): back in
+    /// the queue, held if the message is held now, or withdrawn if that was
+    /// asked for meanwhile. Each partner's, or (`None`) every one's; SMTP
+    /// keeps its own (an `offered` email's outcome is unknown, for the
+    /// sysop). Returns how many.
+    pub fn release_offers(&self, partner: Option<&str>) -> Result<usize> {
+        Ok(self.tx.execute(
+            &format!(
+                "UPDATE forward_queue SET
+                        state = CASE WHEN withdrawn_by IS NOT NULL THEN 'withdrawn'
+                                     ELSE {WAITING_STATE} END,
+                        updated_at = CAST(strftime('%s', 'now') AS INTEGER)
+                 WHERE state = 'offered' AND partner <> '{SMTP}'
+                   AND (?1 IS NULL OR partner = ?1)"
+            ),
+            [partner],
+        )?)
     }
 
     /// Undoes a kill: the filing is live again, under the area's next
@@ -1213,12 +1348,20 @@ impl Tx<'_> {
         if revived == 0 {
             return Ok(None);
         }
-        // What the kill withdrew goes again.
+        // What the kill withdrew goes again: only that, not what its sender
+        // stopped, as it was (its retry schedule kept), and held if the
+        // message is held elsewhere. One in flight just goes on.
         self.tx.execute(
-            "UPDATE forward_queue SET state = 'pending', next_attempt_at = NULL,
-                    updated_at = CAST(strftime('%s', 'now') AS INTEGER)
-             WHERE state = 'withdrawn' AND message_id =
-                   (SELECT message_id FROM message_areas WHERE area_id = ?1 AND uid = ?2)",
+            &format!(
+                "UPDATE forward_queue SET
+                        state = CASE WHEN state = 'offered' THEN 'offered'
+                                     ELSE {WAITING_STATE} END,
+                        withdrawn_by = NULL,
+                        updated_at = CAST(strftime('%s', 'now') AS INTEGER)
+                 WHERE withdrawn_by = 'kill' AND state IN ('withdrawn', 'offered')
+                   AND message_id =
+                       (SELECT message_id FROM message_areas WHERE area_id = ?1 AND uid = ?2)"
+            ),
             params![area_id, uid],
         )?;
         Ok(Some(self.renumber(area_id, uid)?))
@@ -1638,12 +1781,19 @@ impl Tx<'_> {
         for (recipient, address, state) in rows {
             let requeued = retryable(&state) && chosen(&address, &state);
             if requeued {
-                // A sysop's requeue starts a new retry window (F129).
+                // A sysop's requeue starts a new retry window (F129), or,
+                // while the message is held, waits for its release, which
+                // starts one.
                 self.tx.execute(
-                    "UPDATE forward_queue SET state = 'pending', next_attempt_at = NULL,
-                            updated_at = CAST(strftime('%s', 'now') AS INTEGER),
-                            eligible_at = CAST(strftime('%s', 'now') AS INTEGER)
-                     WHERE message_id = ?1 AND partner = ?2 AND recipient = ?3",
+                    &format!(
+                        "UPDATE forward_queue SET
+                                state = CASE WHEN {HELD} THEN 'held' ELSE 'pending' END,
+                                withdrawn_by = NULL, next_attempt_at = NULL,
+                                updated_at = CAST(strftime('%s', 'now') AS INTEGER),
+                                eligible_at = CASE WHEN {HELD} THEN NULL
+                                              ELSE CAST(strftime('%s', 'now') AS INTEGER) END
+                         WHERE message_id = ?1 AND partner = ?2 AND recipient = ?3"
+                    ),
                     params![message_id, partner, recipient],
                 )?;
             }
@@ -1763,13 +1913,24 @@ impl Tx<'_> {
                 "SMTP deliveries are set one recipient at a time".into(),
             ));
         }
-        // The one row, whatever address it carries (a rewrite's, say).
+        // The one row, whatever address it carries (a rewrite's, say). One
+        // held or withdrawn isn't touched: it wasn't offered. An offer that
+        // didn't go (deferred) ends withdrawn if that was asked for while it
+        // was in flight, or held if the message was held meanwhile.
         Ok(self.tx.execute(
-            "UPDATE forward_queue SET state = ?3,
-                    attempts = attempts + CASE WHEN ?3 = 'deferred' THEN 1 ELSE 0 END,
-                    updated_at = CAST(strftime('%s', 'now') AS INTEGER),
-                    next_attempt_at = NULL
-             WHERE message_id = ?1 AND partner = ?2 AND state <> 'held'",
+            &format!(
+                "UPDATE forward_queue SET
+                        state = CASE WHEN ?3 NOT IN ('deferred', 'pending') THEN ?3
+                                     WHEN withdrawn_by IS NOT NULL THEN 'withdrawn'
+                                     WHEN {HELD} THEN 'held'
+                                     ELSE ?3 END,
+                        withdrawn_by = CASE WHEN ?3 IN ('deferred', 'pending')
+                                            THEN withdrawn_by END,
+                        attempts = attempts + CASE WHEN ?3 = 'deferred' THEN 1 ELSE 0 END,
+                        updated_at = CAST(strftime('%s', 'now') AS INTEGER),
+                        next_attempt_at = NULL
+                 WHERE message_id = ?1 AND partner = ?2 AND state NOT IN ('held', 'withdrawn')"
+            ),
             params![message_id, partner, state],
         )?)
     }
@@ -1796,12 +1957,22 @@ impl Tx<'_> {
         state: &str,
         next_attempt: Option<i64>,
     ) -> Result<bool> {
+        // An attempt that didn't go ends withdrawn if that was asked for
+        // while it was in flight, or held if the message was held meanwhile.
         Ok(self.tx.execute(
-            "UPDATE forward_queue SET state = ?4,
-                    attempts = attempts + CASE WHEN ?4 = 'deferred' THEN 1 ELSE 0 END,
-                    updated_at = CAST(strftime('%s', 'now') AS INTEGER),
-                    next_attempt_at = ?5
-             WHERE message_id = ?1 AND partner = ?2 AND recipient = ?3 AND state = 'offered'",
+            &format!(
+                "UPDATE forward_queue SET
+                        state = CASE WHEN ?4 NOT IN ('deferred', 'pending') THEN ?4
+                                     WHEN withdrawn_by IS NOT NULL THEN 'withdrawn'
+                                     WHEN {HELD} THEN 'held'
+                                     ELSE ?4 END,
+                        withdrawn_by = CASE WHEN ?4 IN ('deferred', 'pending')
+                                            THEN withdrawn_by END,
+                        attempts = attempts + CASE WHEN ?4 = 'deferred' THEN 1 ELSE 0 END,
+                        updated_at = CAST(strftime('%s', 'now') AS INTEGER),
+                        next_attempt_at = ?5
+                 WHERE message_id = ?1 AND partner = ?2 AND recipient = ?3 AND state = 'offered'"
+            ),
             params![key.message_id, key.partner, key.column(), state, next_attempt],
         )? == 1)
     }
@@ -1824,7 +1995,8 @@ impl Tx<'_> {
                     attempts = attempts + CASE WHEN ?4 = 'deferred' THEN 1 ELSE 0 END,
                     updated_at = CAST(strftime('%s', 'now') AS INTEGER),
                     next_attempt_at = ?5
-             WHERE message_id = ?1 AND partner = ?2 AND recipient = ?3 AND state <> 'held'",
+             WHERE message_id = ?1 AND partner = ?2 AND recipient = ?3
+               AND state NOT IN ('held', 'withdrawn')",
             params![key.message_id, key.partner, key.column(), state, next_attempt],
         )?)
     }
@@ -1920,6 +2092,125 @@ mod tests {
             })
             .unwrap();
         (s, user, area)
+    }
+
+    /// The state of message `id`'s delivery to Q2XYZ.
+    fn state(s: &Store, id: i64) -> String {
+        s.offer_state(id, "Q2XYZ").unwrap().unwrap()
+    }
+
+    /// A hold and a withdrawal are separate decisions; neither undoes the
+    /// other, in either order. Stopped while held: still stopped once the
+    /// hold is released. Stopped, then held, then requeued by the sysop: it
+    /// waits for the release, then goes.
+    #[test]
+    fn a_hold_and_a_stop_both_stand() {
+        let (mut s, _, area) = setup();
+        s.transaction(|tx| {
+            tx.queue_forward(1, "Q2XYZ")?;
+            tx.queue_forward(2, "Q2XYZ")
+        })
+        .unwrap();
+        s.transaction(|tx| {
+            tx.set_hold(area, 1, Some(&Hold::Manual))?;
+            tx.withdraw_unsent(1)
+        })
+        .unwrap();
+        assert_eq!(state(&s, 1), "withdrawn");
+        s.transaction(|tx| tx.set_hold(area, 1, None)).unwrap();
+        assert_eq!(state(&s, 1), "withdrawn", "the release didn't undo the stop");
+
+        s.transaction(|tx| {
+            tx.withdraw_unsent(2)?;
+            tx.set_hold(area, 2, Some(&Hold::Manual))
+        })
+        .unwrap();
+        let requeued = s.transaction(|tx| tx.requeue_deliveries(2, "Q2XYZ", Requeue::All)).unwrap();
+        assert!(requeued[0].requeued);
+        assert_eq!(state(&s, 2), "held", "the requeue didn't undo the hold");
+        assert!(s.forward_queue("Q2XYZ", 10).unwrap().is_empty());
+        s.transaction(|tx| tx.set_hold(area, 2, None)).unwrap();
+        assert_eq!(state(&s, 2), "pending");
+    }
+
+    /// KU restores what its kill withdrew, as it was (a deferred one keeps
+    /// its retry time), and nothing else: not what the sender stopped
+    /// before the kill, nor a delivery withdrawn before migration 17
+    /// recorded why.
+    #[test]
+    fn undoing_a_kill_restores_only_what_it_withdrew() {
+        let (mut s, _, area) = setup();
+        s.transaction(|tx| {
+            for id in 1..=3 {
+                tx.queue_forward(id, "Q2XYZ")?;
+            }
+            tx.set_delivery_state(
+                &QueueKey::new(1, "Q2XYZ", None),
+                "deferred",
+                Some(4_000_000_000),
+            )?;
+            tx.withdraw_unsent(2).map(|_| ())
+        })
+        .unwrap();
+        let killed: Vec<Withdrawn> = s
+            .transaction(|tx| {
+                (1..=3).map(|uid| Ok(tx.kill_withdrawing(area, uid)?.unwrap())).collect()
+            })
+            .unwrap();
+        assert_eq!(killed[0].stopped, ["Q2XYZ"]);
+        assert!(killed[1].is_empty(), "the sender had already stopped it");
+        s.conn
+            .execute("UPDATE forward_queue SET withdrawn_by = NULL WHERE message_id = 3", [])
+            .unwrap();
+        s.transaction(|tx| {
+            for uid in 1..=3 {
+                tx.unkill(area, uid)?.unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(state(&s, 1), "deferred");
+        let next: Option<i64> = s
+            .conn
+            .query_row("SELECT next_attempt_at FROM forward_queue WHERE message_id = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(next, Some(4_000_000_000), "its retry schedule kept");
+        assert_eq!(state(&s, 2), "withdrawn", "the sender's stop stands");
+        assert_eq!(state(&s, 3), "withdrawn", "withdrawn for no recorded reason: left alone");
+    }
+
+    /// A stop that comes while an offer is in flight waits on its outcome:
+    /// one that went is recorded sent; one deferred, or never finished, is
+    /// withdrawn; one not stopped goes back in the queue. A kill's request
+    /// is the sender's stop once they ask too, so KU doesn't lift it.
+    #[test]
+    fn a_stop_in_flight_waits_on_the_offer() {
+        let (mut s, _, area) = setup();
+        s.transaction(|tx| (1..=4).try_for_each(|id| tx.queue_forward(id, "Q2XYZ"))).unwrap();
+        assert_eq!(s.claim_offers("Q2XYZ", 0, 10).unwrap().len(), 4);
+        let w = s.transaction(|tx| tx.withdraw_unsent(1)).unwrap();
+        assert_eq!(w.in_flight, ["Q2XYZ"]);
+        assert!(w.stopped.is_empty());
+        s.transaction(|tx| {
+            tx.withdraw_unsent(2)?;
+            tx.kill_withdrawing(area, 3)?;
+            tx.withdraw_unsent(3)?;
+            tx.unkill(area, 3)?;
+            tx.set_offer_state(1, "Q2XYZ", "sent")?;
+            tx.set_offer_state(2, "Q2XYZ", "deferred")?;
+            tx.release_offers(Some("Q2XYZ"))
+        })
+        .unwrap();
+        assert_eq!(state(&s, 1), "sent", "it went: recorded as it happened");
+        assert_eq!(state(&s, 2), "withdrawn", "deferred after the stop");
+        assert_eq!(state(&s, 3), "withdrawn", "never finished; the KU didn't lift the stop");
+        assert_eq!(state(&s, 4), "pending", "never finished, not stopped: back in the queue");
+        // What's withdrawn isn't claimed again.
+        let next: Vec<i64> =
+            s.claim_offers("Q2XYZ", 0, 10).unwrap().iter().map(|m| m.message_id).collect();
+        assert_eq!(next, [4]);
     }
 
     fn read_uids(s: &Store, user: i64, area: i64) -> Vec<i64> {

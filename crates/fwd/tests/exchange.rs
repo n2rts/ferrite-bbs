@@ -190,7 +190,7 @@ async fn a_message_that_has_been_here_is_held_as_a_loop() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn review_ascii_roundtrip() {
+async fn an_ex_line_in_the_body_survives_the_trip() {
     let a = station("Q1ABC", "Q2XYZ");
     let b = station("Q2XYZ", "Q1ABC");
     post(&a, "tech@ww", MessageType::Bulletin, "test", "first\r\n/EX\r\nlast paragraph\r\n").await;
@@ -394,6 +394,60 @@ async fn the_log_names_each_offer_and_answer() {
     has(&["forwarding: transmitted", "partner=Q5JKL", &bid]);
     has(&["forwarding: confirmed", "partner=Q5JKL", &bid]);
     has(&["forwarding: offered to us", "partner=Q4GHI", &bid, "accepted"]);
+}
+
+/// A sender's stop arriving the instant an offer is claimed: a trigger asks
+/// for it, as `KS` would then.
+fn stop_on_claim(path: &std::path::Path) {
+    ferrite_store::rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER stop_on_claim AFTER UPDATE OF state ON forward_queue \
+             WHEN NEW.state = 'offered' BEGIN \
+               UPDATE forward_queue SET withdrawn_by = 'stop' \
+               WHERE message_id = NEW.message_id AND partner = NEW.partner; END;",
+        )
+        .unwrap();
+}
+
+/// Over ASCII, a stop while the offer is out and the partner takes it: it
+/// went, and is recorded as sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_in_flight_that_loses_records_the_send_in_ascii() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.db");
+    let a = station_with("Q1ABC", "Q2XYZ", Store::open(&path).unwrap());
+    let b = station("Q2XYZ", "Q1ABC");
+    post(&a, "tech@ww", MessageType::Bulletin, "Too late", "body\r\n").await;
+    let id = a.store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap()[0].message_id;
+    stop_on_claim(&path);
+    session(&a, &b).await;
+    let state = a.store.call(move |s| s.offer_state(id, "Q2XYZ")).await.unwrap().unwrap();
+    assert_eq!(state.as_deref(), Some("sent"));
+    assert_eq!(area_bodies(&b, "tech").await.len(), 1);
+}
+
+/// Over ASCII, a stop while the offer is out and the partner hangs up
+/// before answering: withdrawn, not put back in the queue.
+#[tokio::test]
+async fn a_stop_in_flight_holds_when_the_partner_hangs_up_in_ascii() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.db");
+    let a = station_with("Q1ABC", "Q2XYZ", Store::open(&path).unwrap());
+    let bid = post(&a, "tech@ww", MessageType::Bulletin, "Cut off", "body\r\n").await;
+    let id = a.store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap()[0].message_id;
+    stop_on_claim(&path);
+    let mut t = support::Script::new(format!("{}\r>\r>\r", ferrite_fwd::sid::ours()).as_bytes());
+    assert!(a.call(&mut t, "Q2XYZ").await.is_err());
+    assert!(String::from_utf8_lossy(&t.written).contains(&bid), "it was offered");
+    let state = a.store.call(move |s| s.offer_state(id, "Q2XYZ")).await.unwrap().unwrap();
+    assert_eq!(state.as_deref(), Some("withdrawn"));
+    // Without a stop, an offer the session didn't finish goes back.
+    let b = station_with("Q8DEF", "Q2XYZ", Store::open_in_memory().unwrap());
+    post(&b, "tech@ww", MessageType::Bulletin, "Cut off", "body\r\n").await;
+    let mut t = support::Script::new(format!("{}\r>\r>\r", ferrite_fwd::sid::ours()).as_bytes());
+    assert!(b.call(&mut t, "Q2XYZ").await.is_err());
+    assert_eq!(b.store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap().len(), 1);
 }
 
 /// The partner has the message, but marking it sent fails: the log

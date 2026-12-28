@@ -1457,3 +1457,98 @@ async fn a_killed_message_isnt_forwarded() {
     assert!(rows[0].contains("withdrawn from Q2XYZ"), "{}", rows[0]);
     assert!(rows[1].contains("waiting for Q2XYZ"), "after KU: {}", rows[1]);
 }
+
+/// KS, then a kill of the same message and KU: the kill withdrew nothing,
+/// so undoing it sends nothing; the sender's stop stands.
+#[tokio::test]
+async fn undoing_a_kill_doesnt_undo_an_earlier_ks() {
+    let (cx, store) = context(vec![]);
+    session(&cx, &["q3def", "secret-3", "SB tech@ww", "Cancelled bulletin", "body", "/EX", "B"])
+        .await;
+    let n = store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap()[0].message_id;
+    let (_, out) = session(
+        &cx,
+        &["q3def", "secret-3", &format!("KS {n}"), "A tech", "K 1", "KU 1", "SENT", "B"],
+    )
+    .await;
+    assert!(out.contains("won't go to Q2XYZ now.") && out.contains("Message 1 killed."), "{out}");
+    let due = store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap();
+    assert!(due.is_empty(), "KU restored an earlier KS: {out}");
+}
+
+/// A send to two addresses is stored once each and is one entry in SENT:
+/// KS stops both, and says so by address.
+#[tokio::test]
+async fn ks_stops_every_copy_of_a_send() {
+    let (cx, store) = context(vec![]);
+    let n = store.call(|s| s.transaction(|tx| {
+        let mut ids=Vec::new();
+        for address in ["one@example.org", "two@example.org"] {
+            let id=tx.insert_message(&ferrite_store::NewMessage {
+                kind:Some('P'), to_addr:Some(address.into()), from_addr:Some("q3def@q1abc".into()),
+                origin:"smtp:Q3DEF".into(), subject:Some("Grouped".into()),
+                raw:b"From: q3def@q1abc\r\nTo: one@example.org, two@example.org\r\nSubject: Grouped\r\n\r\nBody\r\n".to_vec(),
+                ..Default::default()
+            })?;
+            tx.queue_delivery(id,"SMTP",Some(address),false)?;
+            ids.push(id);
+        }
+        Ok(ids[0])
+    })).await.unwrap().unwrap();
+    let (_, out) =
+        session(&cx, &["q3def", "secret-3", "SENT", &format!("KS {n}"), &format!("SENT {n}"), "B"])
+            .await;
+    let (_, rows) = store.call(move |s| s.sent_where(n)).await.unwrap().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r.state == "withdrawn"), "a recipient remained pending: {out}");
+    assert!(out.contains("won't go to one@example.org, two@example.org now."), "{out}");
+}
+
+/// KS while the message is being offered: it says so, rather than claiming
+/// it stopped, and the offer's outcome decides.
+#[tokio::test]
+async fn ks_says_when_a_message_is_in_flight() {
+    let (cx, store) = context(vec![]);
+    session(&cx, &["q3def", "secret-3", "SB tech@ww", "Going now", "body", "/EX", "B"]).await;
+    let claimed = store.call(|s| s.claim_offers("Q2XYZ", 0, 10)).await.unwrap().unwrap();
+    let n = claimed[0].message_id;
+    let (_, out) = session(&cx, &["q3def", "secret-3", &format!("KS {n}"), "B"]).await;
+    assert!(
+        out.contains(&format!("#{n}: it's being sent to Q2XYZ right now;"))
+            && !out.contains("won't go to"),
+        "{out}"
+    );
+    store.call(|s| s.transaction(|tx| tx.release_offers(Some("Q2XYZ")))).await.unwrap().unwrap();
+    let state = store.call(move |s| s.offer_state(n, "Q2XYZ")).await.unwrap().unwrap();
+    assert_eq!(state.as_deref(), Some("withdrawn"), "it didn't go, so it's withdrawn");
+}
+
+/// A sysop's hold, then the sender's KS, then the sysop requeues it: the
+/// hold still stands, so it waits for a release rather than going.
+#[tokio::test]
+async fn a_requeue_after_ks_still_waits_for_the_hold() {
+    let (cx, store) = context(vec![]);
+    session(&cx, &["q3def", "secret-3", "SB tech@ww", "Held bulletin", "body", "/EX", "B"]).await;
+    let n = store
+        .call(|s| {
+            let area = s.area_id("tech")?.unwrap();
+            let item = &s.list_area(area, 0)?[0];
+            s.transaction(|tx| {
+                assert!(tx.set_hold(area, item.uid, Some(&ferrite_store::Hold::Manual))?);
+                Ok(item.message_id)
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    session(&cx, &["q3def", "secret-3", &format!("KS {n}"), "B"]).await;
+    store
+        .call(move |s| {
+            s.transaction(|tx| tx.requeue_deliveries(n, "Q2XYZ", ferrite_store::Requeue::All))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let due = store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap();
+    assert!(due.is_empty(), "manual hold still present but the delivery is eligible");
+}

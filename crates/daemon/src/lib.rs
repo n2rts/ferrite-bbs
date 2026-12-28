@@ -123,9 +123,22 @@ pub async fn run_until(
 
     // The store, on its own thread.
     let db = config.paths.database();
-    let store =
+    let mut store =
         ferrite_store::Store::open(&db).with_context(|| format!("opening {}", db.display()))?;
     tracing::info!(event = "store.open", path = %db.display(), "store: open");
+    // Offers to BBS partners left in flight when the station last stopped:
+    // back in their queues (the partner's BID check stops a duplicate), or
+    // withdrawn if that was asked for meanwhile.
+    let released = store
+        .transaction(|tx| tx.release_offers(None))
+        .context("putting back offers left in flight")?;
+    if released > 0 {
+        tracing::info!(
+            event = "forwarding.offers_released",
+            messages = released,
+            "forwarding: offers left in flight put back",
+        );
+    }
     let store = ferrite_store::StoreHandle::spawn(store);
 
     // Routing rules.

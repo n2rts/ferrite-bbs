@@ -224,6 +224,37 @@ impl StoreHandle {
         result.await.map_err(|_| StoreGone)
     }
 
+    /// Queues `f`, which may write, without waiting for it: at once if
+    /// there's a place, so it runs before anything queued after this
+    /// returns; otherwise from a task, once a place frees. For cleanup in a
+    /// `Drop`, which can't wait. Nothing comes back: `f` logs what matters.
+    pub fn call_later<F>(&self, f: F)
+    where
+        F: FnOnce(&mut Store) + Send + 'static,
+    {
+        let job: Job = Box::new(move |store| {
+            f(store);
+            None
+        });
+        match self.places.clone().try_acquire_owned() {
+            Ok(place) => {
+                let _ = self.send(job, place);
+            }
+            Err(_) => {
+                let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+                let this = self.clone();
+                // The caller's span, for what the job logs.
+                let span = tracing::Span::current();
+                rt.spawn(async move {
+                    if let Ok(place) = this.place().await {
+                        let _in = span.enter();
+                        let _ = this.send(job, place);
+                    }
+                });
+            }
+        }
+    }
+
     /// Runs `f`, a read, on the store thread and returns its result. Waits
     /// for a place first. If this future is dropped before `f` starts, `f`
     /// is skipped: nobody wants its answer.

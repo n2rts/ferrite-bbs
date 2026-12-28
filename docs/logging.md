@@ -148,7 +148,8 @@ of value gets a row here first.
 | `filed` | list | The areas a message was filed in |
 | `queued` | list | The forward queues a message is ready to go in |
 | `waiting` | list | The forward queues a message waits in, until it's released |
-| `withdrawn` | list | The forward queues a message no longer goes to: taken back before it went |
+| `withdrawn` | list | Where a message no longer goes, taken back before it went: each partner, or for email the address |
+| `in_flight` | list | Where a message was being offered when it was withdrawn: it may have gone; if not, it isn't tried again |
 | `state` | string | A delivery's state in its queue: `pending`, `sent`, `declined`, `held`, ... |
 | `proposal` | string | A forwarding proposal, exactly as sent or received |
 | `answer` | string | What was said to a proposal. The partner's: `accepted`, `declined` (text `NO`: it has it or won't take it), `rejected` (`REJ`), `deferred`, or in B1 `rejected or duplicate` (it doesn't say which) and `resume asked` (the whole message is sent). Ours: `accepted`, `declined`, `deferred` |
