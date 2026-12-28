@@ -1,5 +1,6 @@
 //! `translate-jnos`, `outstanding-jnos`, and `route simulate`.
 
+use crate::{say, say_part};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
@@ -50,7 +51,7 @@ pub fn translate_jnos(dir: &Path, output: &Path, station: &Station) -> anyhow::R
         return Err(anyhow::anyhow!(e).context("the translation doesn't load"));
     }
     std::fs::write(output, &text).with_context(|| format!("writing {}", output.display()))?;
-    println!(
+    say!(
         "{} rewrite rules: {} dropped as built in, {} rule copies placed; {} aliases; {} partners",
         t.rules_read,
         t.rules_dropped,
@@ -58,8 +59,8 @@ pub fn translate_jnos(dir: &Path, output: &Path, station: &Station) -> anyhow::R
         t.routes.alias.len(),
         t.routes.partner.len()
     );
-    println!("{} review notes (at the top of the file)", t.notes.len());
-    println!("written to {}", output.display());
+    say!("{} review notes (at the top of the file)", t.notes.len());
+    say!("written to {}", output.display());
     Ok(())
 }
 
@@ -152,30 +153,28 @@ pub fn outstanding_jnos(config_path: &Path, a: &OutstandingArgs<'_>) -> anyhow::
         .report(routing.as_ref().map(|(_, what)| (&route as outstanding::Route<'_>, what.clone())));
     let mut text = String::new();
     inv.render(&mut text, a.show)?;
-    print!("{text}");
+    say_part!("{text}");
     if let (Some(before), Some(path)) = (&before, a.compare) {
-        println!();
-        println!(
+        say!();
+        say!(
             "Compared with {} (snapshot {}, taken {})",
             path.display(),
             before.snapshot,
             before.taken_at
         );
         if !before.complete() {
-            println!(
-                "  (that run's coverage was INCOMPLETE: what it didn't see can't be compared)"
-            );
+            say!("  (that run's coverage was INCOMPLETE: what it didn't see can't be compared)");
         }
-        print!("{}", outstanding::compare(before, &inv));
+        say_part!("{}", outstanding::compare(before, &inv));
     }
     if let Some(s) = a.save {
         let json = serde_json::to_string_pretty(&inv)? + "\n";
         write_private(s, json.as_bytes())?;
-        println!();
+        say!();
         if cfg!(unix) {
-            println!("saved to {} (owner-only; it's evidence)", s.display());
+            say!("saved to {} (owner-only; it's evidence)", s.display());
         } else {
-            println!(
+            say!(
                 "saved to {} (it takes its directory's permissions: keep it somewhere \
                  access-restricted)",
                 s.display()
@@ -228,9 +227,9 @@ pub fn kind(letter: Option<char>) -> anyhow::Result<Option<MessageType>> {
 pub fn simulate_one(router: &Router, input: &Input<'_>) {
     let r = router.route(input);
     for line in &r.trace {
-        println!("  {line}");
+        say!("  {line}");
     }
-    println!("{}", outcome(&r.outcome));
+    say!("{}", outcome(&r.outcome));
 }
 
 fn outcome(o: &Outcome) -> String {
@@ -322,36 +321,37 @@ pub fn simulate_corpus(
     }
 
     let forward_only = corpus.iter().filter(|m| m.areas.is_empty()).count();
-    println!(
+    say!(
         "replayed {} messages ({forward_only} forwarded only): {same} placed as stored, {} differ",
         corpus.len(),
         corpus.len() - same
     );
-    println!(
+    say!(
         "forwarding compared for {forwarding_compared}; left out: {} killed everywhere, {} never \
          filed or queued (Sent uploads, White Pages updates)",
-        left_out.killed, left_out.unfiled
+        left_out.killed,
+        left_out.unfiled
     );
     if corpus.is_empty() && !allow_empty {
-        println!("nothing was compared: check the database (or pass --allow-empty)");
+        say!("nothing was compared: check the database (or pass --allow-empty)");
         return Ok(false);
     }
     if !groups.is_empty() {
-        println!("\ndifferences (JNOS area -> these rules), by count:");
+        say!("\ndifferences (JNOS area -> these rules), by count:");
         let mut list: Vec<_> = groups.into_iter().collect();
         list.sort_by_key(|g| std::cmp::Reverse(g.1.len()));
         for ((jnos, ours), tos) in &list {
             let sample: BTreeSet<&String> = tos.iter().collect();
             let sample: Vec<&str> = sample.into_iter().take(4).map(String::as_str).collect();
-            println!("  {:>5}  {jnos} -> {ours}   e.g. {}", tos.len(), sample.join(", "));
+            say!("  {:>5}  {jnos} -> {ours}   e.g. {}", tos.len(), sample.join(", "));
         }
     }
     for (id, to, kind, r) in &examples {
-        println!("\nmessage {id}: to {to} type {}", kind.map_or("-".to_string(), String::from));
+        say!("\nmessage {id}: to {to} type {}", kind.map_or("-".to_string(), String::from));
         for line in &r.trace {
-            println!("  {line}");
+            say!("  {line}");
         }
-        println!("  => {}", outcome(&r.outcome));
+        say!("  => {}", outcome(&r.outcome));
     }
     Ok(same == corpus.len())
 }

@@ -732,7 +732,8 @@ pub(crate) fn closed() -> io::Error {
 /// asked for meanwhile ([`release_offers`](ferrite_store::Tx::release_offers)).
 /// Released before the session too, for a station stopped mid-offer: a
 /// partner has one session at a time, either way. A session cut off
-/// outright (its time limit) is released when this is dropped.
+/// outright (its time limit) asks for its release when this is dropped;
+/// if a stop overtakes that, the next session or start does it.
 struct Offers {
     store: StoreHandle,
     partner: String,
@@ -779,7 +780,10 @@ impl Drop for Offers {
         if !self.armed {
             return;
         }
-        // Queued now, so it comes before anything the station does next.
+        // Queued at once if the store has room, so it comes before what the
+        // station does next; with the store full, it waits for room, and a
+        // stop may get there first. Either way nothing is lost: the
+        // partner's next session, or the next start, puts back what's left.
         let (partner, by) = (std::mem::take(&mut self.partner), self.by);
         self.store.call_later(move |s| {
             if let Err(e) = release_in(s, &partner, Some(by)) {

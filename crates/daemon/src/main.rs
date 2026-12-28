@@ -1,5 +1,6 @@
 //! `ferrite-bbs`: the daemon and its command-line interface.
 
+use ferrite_daemon::{say, say_part};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -441,7 +442,7 @@ fn sends_internet_mail(r: &ferrite_routing::Routes) -> bool {
 fn check_config(config_path: PathBuf, database: bool) -> anyhow::Result<ExitCode> {
     match ferrite_config::load(&config_path) {
         Ok(loaded) if database => {
-            println!("{}", loaded.config.paths.database().display());
+            say!("{}", loaded.config.paths.database().display());
             Ok(ExitCode::SUCCESS)
         }
         Ok(loaded) => {
@@ -457,18 +458,18 @@ fn check_config(config_path: PathBuf, database: bool) -> anyhow::Result<ExitCode
             for w in &loaded.warnings {
                 eprintln!("warning: {w}");
             }
-            println!("{}: OK", config_path.display());
-            println!("  station   {}", loaded.config.station.callsign);
+            say!("{}: OK", config_path.display());
+            say!("  station   {}", loaded.config.station.callsign);
             if loaded.config.station.isolated {
-                println!("  isolated  yes: nothing goes out");
+                say!("  isolated  yes: nothing goes out");
             }
-            println!("  data dir  {}", loaded.config.paths.data_dir.display());
+            say!("  data dir  {}", loaded.config.paths.data_dir.display());
             let c = &loaded.config;
             if !c.nntp.listen.is_empty() || !c.nntp.listen_tls.is_empty() {
                 // NNTP has no limit of its own: it takes SMTP's (A35.3).
-                println!("  articles  NNTP POST up to {} bytes ([smtp] max_size)", c.smtp.max_size);
+                say!("  articles  NNTP POST up to {} bytes ([smtp] max_size)", c.smtp.max_size);
             }
-            println!("  admin     {}", loaded.admin_socket().display());
+            say!("  admin     {}", loaded.admin_socket().display());
             let sources = [
                 ("[forward]", c.forward.source),
                 ("[smtp]", c.smtp.source),
@@ -477,7 +478,7 @@ fn check_config(config_path: PathBuf, database: bool) -> anyhow::Result<ExitCode
             ];
             for (section, source) in sources {
                 if let Some(s) = source {
-                    println!("  source    {section} {s}");
+                    say!("  source    {section} {s}");
                     if !ferrite_net::is_local(s) {
                         eprintln!("warning: {section}: {}", not_local(s));
                     }
@@ -485,7 +486,7 @@ fn check_config(config_path: PathBuf, database: bool) -> anyhow::Result<ExitCode
             }
             let routes = &loaded.config.paths.routes_file;
             if !routes.exists() {
-                println!("  routes    {} (not found; built-in defaults)", routes.display());
+                say!("  routes    {} (not found; built-in defaults)", routes.display());
                 return Ok(ExitCode::SUCCESS);
             }
             match ferrite_routing::Routes::load(routes) {
@@ -497,7 +498,7 @@ fn check_config(config_path: PathBuf, database: bool) -> anyhow::Result<ExitCode
                         + r.bare.len()
                         + r.nts.len()
                         + r.internet.len();
-                    println!(
+                    say!(
                         "  routes    {}: OK ({n} rules, {} aliases, {} partners)",
                         routes.display(),
                         r.alias.len(),
@@ -534,17 +535,17 @@ fn check_config(config_path: PathBuf, database: bool) -> anyhow::Result<ExitCode
                             p, login, node, &ports, source,
                         );
                         if ways.is_empty() {
-                            println!(
+                            say!(
                                 "  partner   {}: no connect line: waits to be called{relay}",
                                 p.call
                             );
                         } else if ways.iter().all(Result::is_err) {
-                            println!("  partner   {}: can't call out{relay}", p.call);
+                            say!("  partner   {}: can't call out{relay}", p.call);
                         }
                         for (i, how) in ways.iter().flatten().enumerate() {
                             match i {
-                                0 => println!("  partner   {}: {how}{relay}", p.call),
-                                _ => println!("            then {how}"),
+                                0 => say!("  partner   {}: {how}{relay}", p.call),
+                                _ => say!("            then {how}"),
                             }
                         }
                         for problem in ways.iter().filter_map(|w| w.as_ref().err()) {
@@ -604,7 +605,7 @@ fn control(
     };
     match runtime()?.block_on(admin::request(&endpoint, &req))? {
         Response::Ok { message } => {
-            println!("{message}");
+            say!("{message}");
             Ok(ExitCode::SUCCESS)
         }
         Response::Error { message } => {
@@ -637,7 +638,7 @@ fn ready(config_path: PathBuf, socket: Option<PathBuf>, wait: u64) -> anyhow::Re
         if let Some(r) = &report
             && r.ready
         {
-            println!("ready");
+            say!("ready");
             return Ok(ExitCode::SUCCESS);
         }
         if std::time::Instant::now() >= deadline {
@@ -682,7 +683,7 @@ fn status(config_path: PathBuf, socket: Option<PathBuf>, json: bool) -> anyhow::
     let response = runtime()?.block_on(admin::request(&endpoint, &Request::Status))?;
     match response {
         Response::Status(report) if json => {
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            say!("{}", serde_json::to_string_pretty(&report)?);
             Ok(ExitCode::SUCCESS)
         }
         Response::Status(report) => {
@@ -694,7 +695,7 @@ fn status(config_path: PathBuf, socket: Option<PathBuf>, json: bool) -> anyhow::
             Ok(ExitCode::FAILURE)
         }
         Response::Ok { message } => {
-            println!("{message}");
+            say!("{message}");
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -749,7 +750,7 @@ fn check(
             }
         }
     };
-    println!("{}", outcome.line(mode));
+    say!("{}", outcome.line(mode));
     ExitCode::from(outcome.code as u8)
 }
 
@@ -832,16 +833,16 @@ fn storage(
     let report = |s: &ferrite_store::Store| -> anyhow::Result<()> {
         let r = s.storage_report()?;
         let file = std::fs::metadata(&db).map(|m| m.len() as i64).unwrap_or(0);
-        println!("database     {} ({})", db.display(), bytes(file));
-        println!("messages     {} ({} raw)", r.messages, bytes(r.raw_bytes));
-        println!("filings      {} visible or held, {} killed", r.live_filings, r.killed_filings);
-        println!(
+        say!("database     {} ({})", db.display(), bytes(file));
+        say!("messages     {} ({} raw)", r.messages, bytes(r.raw_bytes));
+        say!("filings      {} visible or held, {} killed", r.live_filings, r.killed_filings);
+        say!(
             "retained     {} messages ({} raw) in no area: kept until purged",
             r.retained_messages,
             bytes(r.retained_bytes)
         );
-        println!("deliveries   {} finished, kept as history", r.finished_deliveries);
-        println!("BID history  {} (never purged)", r.bid_history);
+        say!("deliveries   {} finished, kept as history", r.finished_deliveries);
+        say!("BID history  {} (never purged)", r.bid_history);
         Ok(())
     };
     let Some(days) = older_than else {
@@ -853,7 +854,7 @@ fn storage(
         let s = ferrite_store::Store::open_existing(&db)?;
         report(&s)?;
         let p = s.purgeable(cutoff)?;
-        println!(
+        say!(
             "purge        would take {} messages ({} raw), {} filings, {} finished deliveries \
              (killed everywhere over {days} days ago, needed by nothing); --apply to purge",
             p.messages,
@@ -865,10 +866,10 @@ fn storage(
     }
     let mut s = ferrite_store::Store::open(&db)?;
     let copy = s.keep_copy("before-purge")?;
-    println!("kept a copy  {}", copy.display());
+    say!("kept a copy  {}", copy.display());
     let p = s.transaction(|tx| tx.purge(cutoff))?;
     s.checkpoint()?;
-    println!(
+    say!(
         "purged       {} messages ({} raw), {} filings, {} finished deliveries",
         p.messages,
         bytes(p.raw_bytes),
@@ -876,7 +877,7 @@ fn storage(
         p.deliveries
     );
     report(&s)?;
-    println!("(the file reuses the space; it shrinks only with a VACUUM, daemon stopped)");
+    say!("(the file reuses the space; it shrinks only with a VACUUM, daemon stopped)");
     Ok(ExitCode::SUCCESS)
 }
 
@@ -897,18 +898,18 @@ fn unresolved(
     if found.is_empty() {
         // Only what's stored: an attempt the log shows unconfirmed, or one a
         // hard stop cut off before its outcome was written, isn't here.
-        println!(
+        say!(
             "{queue}: no stored unresolved entries (check the log too: forwarding.unconfirmed, smtp.outcome_unknown)"
         );
         return Ok(ExitCode::SUCCESS);
     }
-    println!("{queue}: {} deliveries with an unconfirmed outcome", found.len());
+    say!("{queue}: {} deliveries with an unconfirmed outcome", found.len());
     for u in &found {
         let id = if u.msgid.is_empty() { String::new() } else { format!(" {}", u.msgid) };
-        println!("  message {}{id} to {}: {}", u.message_id, u.address, u.state);
+        say!("  message {}{id} to {}: {}", u.message_id, u.address, u.state);
         if let (Some(what), Some(at)) = (&u.unconfirmed, u.unconfirmed_at) {
             let at = jiff::Timestamp::from_second(at).map(|t| t.to_string()).unwrap_or_default();
-            println!("    {at}: {what}");
+            say!("    {at}: {what}");
         }
         let advice = match u.state.as_str() {
             "offered" if u.in_flight && queue == "SMTP" => {
@@ -933,7 +934,7 @@ fn unresolved(
                 "being retried; the far end may already have it, so a copy may arrive twice".into()
             }
         };
-        println!("    {advice}");
+        say!("    {advice}");
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -960,7 +961,7 @@ fn requeue(
     if station.is_some() {
         let (released, uncertain) = store.transaction(|tx| tx.recover_offers())?;
         if released + uncertain > 0 {
-            println!(
+            say!(
                 "the station isn't running: {released} offers it left in flight put back, \
                  {uncertain} interrupted emails marked uncertain"
             );
@@ -1004,9 +1005,9 @@ fn requeue(
         }
         return Ok(ExitCode::FAILURE);
     }
-    println!("message {message_id}: {put_back} put back in the {queue} queue");
+    say!("message {message_id}: {put_back} put back in the {queue} queue");
     for l in &lines {
-        println!("{l}");
+        say!("{l}");
     }
     if audited {
         let changes =
@@ -1203,11 +1204,11 @@ fn convert_jnos_config(
     if let Err(e) = ferrite_config::load(&output) {
         anyhow::bail!("{} was written but doesn't load: {e}", output.display());
     }
-    println!("written to {}", output.display());
+    say!("written to {}", output.display());
     if conv.secrets.is_some() {
-        println!("secrets written to {} (keep it private)", secrets_path.display());
+        say!("secrets written to {} (keep it private)", secrets_path.display());
     }
-    println!("{} review notes at the top of the file", conv.notes.len());
+    say!("{} review notes at the top of the file", conv.notes.len());
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1257,8 +1258,8 @@ fn import_jnos(dir: PathBuf, db: Option<PathBuf>, unread: bool) -> anyhow::Resul
         let scratch = tempfile::tempdir()?;
         let mut store = ferrite_store::Store::open(&scratch.path().join("dry-run.db"))?;
         let report = ferrite_import::import_jnos(&dir, &mut store, &opts)?;
-        print!("{report}");
-        println!("\ndry run: nothing kept");
+        say_part!("{report}");
+        say!("\ndry run: nothing kept");
         return Ok(if report.passed() { ExitCode::SUCCESS } else { ExitCode::FAILURE });
     };
     if dest.exists() {
@@ -1281,10 +1282,10 @@ fn import_jnos(dir: PathBuf, db: Option<PathBuf>, unread: bool) -> anyhow::Resul
             return Err(e);
         }
     };
-    print!("{report}");
+    say_part!("{report}");
     if !report.passed() {
         remove_database(&partial);
-        println!("\nnot written: the check failed, so {} wasn't created", dest.display());
+        say!("\nnot written: the check failed, so {} wasn't created", dest.display());
         return Ok(ExitCode::FAILURE);
     }
     let sidecar = sidecar(&partial, "-wal");
@@ -1301,7 +1302,7 @@ fn import_jnos(dir: PathBuf, db: Option<PathBuf>, unread: bool) -> anyhow::Resul
     if let Err(e) = published {
         anyhow::bail!("{}: {e}; nothing written", dest.display());
     }
-    println!("\nwritten to {}", dest.display());
+    say!("\nwritten to {}", dest.display());
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1352,7 +1353,7 @@ fn remove_database(path: &std::path::Path) {
 
 fn print_status(r: &StatusReport) {
     let station = r.config.pointer("/station/callsign").and_then(|v| v.as_str()).unwrap_or("?");
-    println!(
+    say!(
         "ferrite-bbs {}  pid {}  up {}  (since {})",
         r.version,
         r.pid,
@@ -1360,36 +1361,33 @@ fn print_status(r: &StatusReport) {
         r.started_at
     );
     if !r.build.is_empty() {
-        println!("build      {}", r.build);
+        say!("build      {}", r.build);
     }
     for w in &r.stopped_workers {
-        println!(
-            "STOPPED    {} {} at {}: that feature is off until a restart",
-            w.name, w.how, w.at
-        );
+        say!("STOPPED    {} {} at {}: that feature is off until a restart", w.name, w.how, w.at);
     }
     let isolated = r.config.pointer("/station/isolated").and_then(|v| v.as_bool()) == Some(true);
     if isolated {
-        println!("station    {station}  ISOLATED: nothing goes out");
+        say!("station    {station}  ISOLATED: nothing goes out");
     } else {
-        println!("station    {station}");
+        say!("station    {station}");
     }
-    println!("config     {}", r.config_path);
-    println!("ready      {}", if r.ready { "yes" } else { "NO: see listeners" });
+    say!("config     {}", r.config_path);
+    say!("ready      {}", if r.ready { "yes" } else { "NO: see listeners" });
     if let Some(t) = r.reloaded_at {
-        println!("reloaded   {t}");
+        say!("reloaded   {t}");
     }
     if !r.pending_restart.is_empty() {
-        println!(
+        say!(
             "restart    needed for {} (shown here as running; `status --json` has the files' \
              version under \"proposed\")",
             r.pending_restart.join(", ")
         );
     }
     if r.listeners.is_empty() {
-        println!("listeners  none");
+        say!("listeners  none");
     } else {
-        println!("listeners");
+        say!("listeners");
     }
     for l in &r.listeners {
         let state = match &l.state {
@@ -1399,25 +1397,30 @@ fn print_status(r: &StatusReport) {
             ListenerState::Failed { error } => format!("FAILED: {error}"),
             ListenerState::Unknown => "unknown (a newer daemon?)".to_string(),
         };
-        println!("  {:<8} {:<5} {:<40} {state}", l.name, l.transport, l.address);
+        say!("  {:<8} {:<5} {:<40} {state}", l.name, l.transport, l.address);
     }
-    print!("{}", links_text(&r.links));
+    say_part!("{}", links_text(&r.links));
     if let Some(o) = &r.radio_output {
-        println!(
+        say!(
             "radio      {} sessions hold {} bytes to send (at most {} each); \
              {} ended keep {} (at most {} all told)",
-            o.sessions, o.held, o.allowance, o.ended, o.kept, o.budget
+            o.sessions,
+            o.held,
+            o.allowance,
+            o.ended,
+            o.kept,
+            o.budget
         );
     }
     if r.partners.is_empty() {
-        println!("partners   none");
+        say!("partners   none");
     } else {
         match (&r.partners_error, r.partners_refreshed_at) {
             (Some(e), Some(t)) => {
-                println!("partners   (queue counts as of {t}; reading them fails: {e})")
+                say!("partners   (queue counts as of {t}; reading them fails: {e})")
             }
-            (Some(e), None) => println!("partners   (queue counts unknown: {e})"),
-            _ => println!("partners"),
+            (Some(e), None) => say!("partners   (queue counts unknown: {e})"),
+            _ => say!("partners"),
         }
         for p in &r.partners {
             let last = match (&p.last_session, &p.last_result) {
@@ -1429,17 +1432,17 @@ fn print_status(r: &StatusReport) {
                 Some(t) => format!("  (oldest waiting since {t})"),
                 None => String::new(),
             };
-            println!("  {:<8} queued {:>4}  {:<28} {last}{waiting}", p.call, p.queued, p.connect);
+            say!("  {:<8} queued {:>4}  {:<28} {last}{waiting}", p.call, p.queued, p.connect);
         }
     }
     if let Some(c) = &r.convers {
         let since = c.since.map(|t| format!(" since {t}")).unwrap_or_default();
         if c.up {
             let peer = c.peer.as_deref().map(|p| format!(" ({p})")).unwrap_or_default();
-            println!("convers    up to {}{peer}{since}, {} remote users", c.target, c.remote_users);
+            say!("convers    up to {}{peer}{since}, {} remote users", c.target, c.remote_users);
         } else {
             let why = c.reason.as_deref().unwrap_or("not connected yet");
-            println!("convers    DOWN to {}{since}: {why}", c.target);
+            say!("convers    DOWN to {}{since}: {why}", c.target);
         }
     }
     if let Some(a) = &r.aprs {
@@ -1447,10 +1450,10 @@ fn print_status(r: &StatusReport) {
         if a.connected {
             let verified = if a.verified { "verified" } else { "not verified" };
             let heard = a.last_heard.map(|t| format!(", last heard {t}")).unwrap_or_default();
-            println!("aprs-is    connected to {}{since}, {verified}{heard}", a.server);
+            say!("aprs-is    connected to {}{since}, {verified}{heard}", a.server);
         } else {
             let why = a.error.as_deref().unwrap_or("not connected yet");
-            println!("aprs-is    DOWN to {}{since}: {why}", a.server);
+            say!("aprs-is    DOWN to {}{since}: {why}", a.server);
         }
     }
     if let Some(q) = &r.smtp_queue {
@@ -1458,12 +1461,12 @@ fn print_status(r: &StatusReport) {
             Some(t) => format!("  (oldest waiting since {t})"),
             None => String::new(),
         };
-        println!("smtp       queued {:>4}  internet mail{waiting}", q.queued);
+        say!("smtp       queued {:>4}  internet mail{waiting}", q.queued);
     }
     if !r.held.is_empty() {
         let held: Vec<String> =
             r.held.iter().map(|h| format!("{} {}", h.reason, h.count)).collect();
-        println!("held       {} (`LH` lists them)", held.join(", "));
+        say!("held       {} (`LH` lists them)", held.join(", "));
     }
     let errors: Vec<String> = r
         .events
@@ -1472,17 +1475,17 @@ fn print_status(r: &StatusReport) {
         .map(|e| format!("{} x{} (last {})", e.event, e.count, e.last_at))
         .collect();
     if !errors.is_empty() {
-        println!("errors     {}", errors.join(", "));
+        say!("errors     {}", errors.join(", "));
     }
     if r.sessions.is_empty() {
-        println!("sessions   none");
+        say!("sessions   none");
     } else {
-        println!("sessions");
+        say!("sessions");
         for x in &r.sessions {
-            println!("  {:<8} {:<40} since {}", x.service, x.peer, x.since);
+            say!("  {:<8} {:<40} since {}", x.service, x.peer, x.since);
         }
     }
-    print!("{}", capacity_text(&r.capacity, r.store.as_ref()));
+    say_part!("{}", capacity_text(&r.capacity, r.store.as_ref()));
 }
 
 /// The capacity part of `status`: places in use per limit, what was turned

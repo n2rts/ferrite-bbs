@@ -967,6 +967,47 @@ pub fn station_lock(db: &std::path::Path) -> anyhow::Result<Option<std::fs::File
     }
 }
 
+/// Writes a command's output to stdout (a line with [`say!`], part of one
+/// with [`say_part!`]). A reader that has gone away
+/// (`ferrite-bbs status | head -n 4`) ends the command quietly with exit
+/// 141, as a shell reports SIGPIPE, rather than a panic; any other write
+/// error ends it with a message and exit 1. For the commands only: the
+/// daemon writes nothing to stdout.
+pub fn say(args: std::fmt::Arguments<'_>, line: bool) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let written = out.write_fmt(args).and_then(|()| {
+        if line {
+            out.write_all(
+                b"
+",
+            )
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(e) = written {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(141);
+        }
+        eprintln!("ferrite-bbs: writing the output: {e}");
+        std::process::exit(1);
+    }
+}
+
+/// A line of a command's output: [`say`].
+#[macro_export]
+macro_rules! say {
+    () => { $crate::say(format_args!(""), true) };
+    ($($arg:tt)*) => { $crate::say(format_args!($($arg)*), true) };
+}
+
+/// Part of a line of a command's output: [`say`].
+#[macro_export]
+macro_rules! say_part {
+    ($($arg:tt)*) => { $crate::say(format_args!($($arg)*), false) };
+}
+
 #[cfg(test)]
 tokio::task_local! {
     static OBSERVE_STORE: tokio::sync::mpsc::UnboundedSender<ferrite_store::StoreHandle>;
@@ -974,6 +1015,118 @@ tokio::task_local! {
 
 #[cfg(test)]
 mod shutdown_tests {
+    /// D06. With every store permit occupied, release from Drop may have
+    /// to wait for admission while Stop goes straight to the worker.
+    #[tokio::test]
+    async fn mixed_results_survive_saturated_store_shutdown_and_restart() {
+        use ferrite_store::{NewMessage, QueueKey, Store};
+        use std::time::Duration;
+        use tokio::sync::oneshot;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("bbs.toml");
+        let endpoint = if cfg!(windows) {
+            std::path::PathBuf::from(format!(r"\\.\pipe\ferrite-mixed-{}", std::process::id()))
+        } else {
+            dir.path().join("admin.sock")
+        };
+        std::fs::write(&config, format!(
+            "[station]\ncallsign = 'Q1ABC'\nisolated = true\n[paths]\ndata_dir = '.'\n[admin]\nsocket = '{}'\n",
+            endpoint.display()
+        )).unwrap();
+        let loaded = ferrite_config::load(&config).unwrap();
+        let db = loaded.config.paths.database();
+        let (capture, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(super::OBSERVE_STORE.scope(
+            capture,
+            super::run_until(loaded, async { stopped.await.unwrap() }, Duration::from_millis(100)),
+        ));
+        let handle = received.recv().await.unwrap();
+        let (first, second, by) = handle
+            .call(|s| {
+                let ids = s
+                    .transaction(|tx| {
+                        let mut ids = Vec::new();
+                        for bid in ["1_Q1ABC", "2_Q1ABC"] {
+                            let id = tx.insert_message(&NewMessage {
+                                origin: "test".into(),
+                                bid: Some(bid.to_owned()),
+                                raw: format!("Subject: {bid}\r\n\r\nbody\r\n").into_bytes(),
+                                ..Default::default()
+                            })?;
+                            tx.queue_forward(id, "Q2XYZ")?;
+                            ids.push(id);
+                        }
+                        tx.queue_forward(ids[1], "SMTP")?;
+                        Ok(ids)
+                    })
+                    .unwrap();
+                let by = s.next_offer_session().unwrap();
+                assert_eq!(s.claim_offers("Q2XYZ", 0, 2, by).unwrap().len(), 2);
+                assert!(
+                    s.claim_delivery(&QueueKey::new(ids[1], "SMTP", None), i64::MAX)
+                        .unwrap()
+                        .is_some()
+                );
+                (ids[0], ids[1], by)
+            })
+            .await
+            .unwrap();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let (entered, blocked) = oneshot::channel();
+        handle.call_later(move |_| {
+            entered.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(15)).unwrap();
+        });
+        blocked.await.unwrap();
+        let cap = handle.stats().capacity;
+        assert!(cap >= 2);
+        handle.call_later(move |s| {
+            assert_eq!(s.transaction(|tx| tx.set_offer_state(first, "Q2XYZ", "sent")).unwrap(), 1);
+        });
+        for _ in 2..cap {
+            handle.call_later(|_| {});
+        }
+        assert_eq!(handle.stats().queued, cap - 1);
+        handle.call_later(move |s| {
+            s.transaction(|tx| tx.release_offers(Some("Q2XYZ"), Some(by))).unwrap();
+        });
+        tokio::task::yield_now().await;
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap();
+        assert!(handle.is_alive());
+        assert!(super::station_lock(&db).unwrap().is_none());
+        resume.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while super::station_lock(&db).unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        {
+            let s = Store::open_existing(&db).unwrap();
+            assert_eq!(s.offer_state(first, "Q2XYZ").unwrap().as_deref(), Some("sent"));
+            let old = s.offer_state(second, "Q2XYZ").unwrap();
+            eprintln!("Before restart, unconfirmed BBS state = {old:?}");
+            assert!(matches!(old.as_deref(), Some("offered" | "pending")));
+        }
+        super::run_until(ferrite_config::load(&config).unwrap(), async {}, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let s = Store::open_existing(&db).unwrap();
+        assert_eq!(s.offer_state(first, "Q2XYZ").unwrap().as_deref(), Some("sent"));
+        assert_eq!(s.message_bid(first).unwrap().as_deref(), Some("1_Q1ABC"));
+        let due = s.due_queue("Q2XYZ", i64::MAX, 10).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!((due[0].message_id, due[0].bid.as_deref()), (second, Some("2_Q1ABC")));
+        assert!(s.forward_queue("SMTP", 10).unwrap().is_empty());
+        let uncertain = s.forward_uncertain("SMTP").unwrap();
+        assert_eq!(uncertain.len(), 1);
+        assert_eq!(uncertain[0].0, second);
+    }
+
     /// D06: the store overruns the shutdown deadline with results still
     /// queued. The daemon returns on time, but the station stays the old
     /// store's until its last write is done: no successor can take the

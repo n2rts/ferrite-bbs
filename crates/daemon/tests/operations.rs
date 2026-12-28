@@ -17,6 +17,32 @@ fn text(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr)
 }
 
+/// A command whose reader has gone (`ferrite-bbs ... | head -n 0`) ends
+/// quietly, exit 141 as a shell reports SIGPIPE, not with a panic. The
+/// pipe's read end is closed before the command starts, so its first
+/// write fails.
+#[test]
+fn a_closed_output_pipe_ends_a_command_quietly() {
+    let config = concat!(env!("CARGO_MANIFEST_DIR"), "/../../packaging/ferrite.toml.example");
+    for args in [&["check-config"][..], &["--version"][..]] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = Command::new(env!("CARGO_BIN_EXE_ferrite-bbs"))
+            .arg("--config")
+            .arg(config)
+            .args(args)
+            .stdout(writer)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains("panicked"), "{args:?}: {err}");
+        // `--version` is the argument parser's own, which exits its own way.
+        if args != ["--version"] {
+            assert_eq!(out.status.code(), Some(141), "{args:?}: {err}");
+        }
+    }
+}
+
 fn rehearse(dir: &Path, corpus: &str, extra: &[&str]) -> Output {
     let mut args = vec![
         "route",

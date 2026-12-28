@@ -2,6 +2,7 @@
 //! bootstrapping the first sysop and for scripts. SQLite's WAL mode lets this
 //! run while the daemon is up.
 
+use crate::say;
 use std::io::BufRead;
 use std::path::Path;
 
@@ -48,7 +49,7 @@ pub fn add(db: &Path, call: &str, roles: &str) -> anyhow::Result<()> {
         })?;
         tx.set_roles(id, roles)
     })?;
-    println!("added {login} ({roles}); set a password with: ferrite-bbs user passwd {login}");
+    say!("added {login} ({roles}); set a password with: ferrite-bbs user passwd {login}");
     Ok(())
 }
 
@@ -66,7 +67,7 @@ pub fn passwd(db: &Path, call: &str) -> anyhow::Result<()> {
     }
     let hash = ferrite_store::auth::hash_password(pw).map_err(|e| anyhow::anyhow!(e))?;
     store.transaction(|tx| tx.set_password_hash(user.id, &hash))?;
-    println!("password set for {login}");
+    say!("password set for {login}");
     Ok(())
 }
 
@@ -76,7 +77,7 @@ pub fn set_roles(db: &Path, call: &str, roles: &str) -> anyhow::Result<()> {
     let mut store = Store::open(db)?;
     let Some(user) = store.user_by_login(&login)? else { bail!("no such user {login}") };
     store.transaction(|tx| tx.set_roles(user.id, roles))?;
-    println!("{login}: {roles}");
+    say!("{login}: {roles}");
     Ok(())
 }
 
@@ -87,7 +88,7 @@ pub fn key_add(db: &Path, call: &str, key: &str) -> anyhow::Result<()> {
     let mut store = Store::open(db)?;
     let Some(user) = store.user_by_login(&login)? else { bail!("no such user {login}") };
     store.transaction(|tx| tx.add_ssh_key(user.id, &stored))?;
-    println!("{login}: added {fingerprint}");
+    say!("{login}: added {fingerprint}");
     Ok(())
 }
 
@@ -97,10 +98,10 @@ pub fn key_list(db: &Path, call: &str) -> anyhow::Result<()> {
     let Some(user) = store.user_by_login(&login)? else { bail!("no such user {login}") };
     let keys = store.ssh_keys(user.id)?;
     if keys.is_empty() {
-        println!("{login} has no SSH keys");
+        say!("{login} has no SSH keys");
     }
     for k in keys {
-        println!(
+        say!(
             "{}  {}",
             ferrite_mailbox::auth::ssh_fingerprint(&k),
             k.split(' ').next().unwrap_or("")
@@ -115,11 +116,11 @@ pub fn totp_remove(db: &Path, call: &str) -> anyhow::Result<()> {
     let mut store = Store::open(db)?;
     let Some(user) = store.user_by_login(&login)? else { bail!("no such user {login}") };
     if store.transaction(|tx| tx.totp_remove(user.id))? {
-        println!(
+        say!(
             "one-time codes removed for {login}: sysop commands over radio are off until new ones are set up"
         );
     } else {
-        println!("{login} has no one-time codes");
+        say!("{login} has no one-time codes");
     }
     Ok(())
 }
@@ -140,7 +141,7 @@ pub fn key_remove(db: &Path, call: &str, key: &str) -> anyhow::Result<()> {
     if !store.transaction(|tx| tx.remove_ssh_key(user.id, &wanted))? {
         bail!("{login} has no such key");
     }
-    println!("{login}: removed {}", ferrite_mailbox::auth::ssh_fingerprint(&wanted));
+    say!("{login}: removed {}", ferrite_mailbox::auth::ssh_fingerprint(&wanted));
     Ok(())
 }
 
@@ -149,9 +150,9 @@ pub fn key_remove(db: &Path, call: &str, key: &str) -> anyhow::Result<()> {
 pub fn list(db: &Path) -> anyhow::Result<()> {
     let store = Store::open_existing(db)?;
     let codes = store.totp_users()?;
-    println!("{:<10} {:<24} {:<9} {:<5} name / home BBS", "login", "roles", "password", "codes");
+    say!("{:<10} {:<24} {:<9} {:<5} name / home BBS", "login", "roles", "password", "codes");
     for u in store.users()? {
-        println!(
+        say!(
             "{:<10} {:<24} {:<9} {:<5} {} {}",
             u.login,
             u.roles,
