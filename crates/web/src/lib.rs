@@ -115,6 +115,9 @@ impl Web {
             .route("/area/{name}/{uid}/kill", post(kill))
             .route("/search", get(search))
             .route("/post", get(post_form).post(post_submit))
+            .route("/sent", get(sent_list))
+            .route("/sent/{id}", get(sent_one))
+            .route("/sent/{id}/withdraw", post(sent_withdraw))
             .route("/settings", get(account::settings))
             .route("/settings/profile", post(account::profile))
             .route("/settings/password", post(account::password))
@@ -531,7 +534,7 @@ fn page(web: &Web, title: &str, who: Option<&Login>, body: &str) -> Html<String>
             "<a href=\"/\">Areas</a> · <a href=\"/area/{}\">My mail</a>",
             seg(&l.login.to_ascii_lowercase())
         );
-        nav.push_str(" · <a href=\"/search\">Search</a>");
+        nav.push_str(" · <a href=\"/sent\">Sent</a> · <a href=\"/search\">Search</a>");
         if l.can_send {
             nav.push_str(" · <a href=\"/post\">Send</a>");
         }
@@ -1177,12 +1180,138 @@ async fn kill(
     if !may_kill(&me, &name, e.from_addr.as_deref()) {
         return (StatusCode::FORBIDDEN, "that message isn't yours to kill").into_response();
     }
-    match web.store(move |s| s.transaction(|tx| tx.kill(id, n))).await {
-        Ok(_) => {
+    match web.store(move |s| s.transaction(|tx| tx.kill_withdrawing(id, n))).await {
+        Ok(withdrawn) => {
             tracing::info!(
                 event = "web.killed", user = %me.login, area = %name, messages = n, "web: killed",
             );
+            if let Some(w) = withdrawn.filter(|w| !w.is_empty()) {
+                tracing::info!(
+                    event = "web.forward_withdrawn", user = %me.login, message_id = e.message_id,
+                    withdrawn = %ferrite_core::LogList(&w), reason = "kill",
+                    "web: deliveries that hadn't gone taken back",
+                );
+            }
             Redirect::to(&format!("/area/{}", seg(&name))).into_response()
+        }
+        Err(r) => r,
+    }
+}
+
+/// Whether `me` may see (and stop) message `id` from Sent: one they sent,
+/// or any, for the sysop. Its list entry if they sent it.
+async fn sent_by_me(web: &Web, me: &Login, id: i64) -> Result<Option<ListEntry>, Response> {
+    let (uid, login) = (me.user_id, me.login.clone());
+    let mine = web.read_store(move |s| s.sent_by(uid, &login)).await?;
+    Ok(mine.into_iter().find(|e| e.uid == id))
+}
+
+/// Sent: what this user sent, from anywhere (the web, the BBS, NNTP,
+/// email), newest first, with where each went; as `SENT` at the BBS and
+/// IMAP's Sent folder.
+async fn sent_list(State(web): State<Web>, headers: HeaderMap) -> Response {
+    let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
+    let (uid, login) = (me.user_id, me.login.clone());
+    let got = web
+        .read_store(move |s| {
+            let latest: Vec<ListEntry> =
+                s.sent_by(uid, &login)?.into_iter().rev().take(50).collect();
+            let wheres =
+                latest.iter().map(|e| s.sent_where(e.uid)).collect::<Result<Vec<_>, _>>()?;
+            Ok((latest, wheres))
+        })
+        .await;
+    let (latest, wheres) = match got {
+        Ok(g) => g,
+        Err(r) => return r,
+    };
+    if latest.is_empty() {
+        return page(&web, "Sent", Some(&me), "<p>You haven't sent anything from here.</p>")
+            .into_response();
+    }
+    let mut body = String::from(
+        "<table><tr><th>#</th><th>Date</th><th>To</th><th>Subject</th><th>Where</th></tr>",
+    );
+    for (e, (filed, deliveries)) in latest.iter().zip(&wheres) {
+        let _ = write!(
+            body,
+            "<tr><td><a href=\"/sent/{id}\">{id}</a></td><td>{}</td><td>{}</td>\
+             <td><a href=\"/sent/{id}\">{}</a></td><td>{}</td></tr>",
+            date(e),
+            esc(e.to_addr.as_deref().unwrap_or("")),
+            esc(e.subject.as_deref().unwrap_or("(no subject)")),
+            esc(&ferrite_mailbox::session::sent_where(&me.login, filed, deliveries)),
+            id = e.uid,
+        );
+    }
+    body.push_str("</table>");
+    page(&web, "Sent", Some(&me), &body).into_response()
+}
+
+/// One sent message: where it went, and a button to stop what hasn't gone.
+async fn sent_one(State(web): State<Web>, headers: HeaderMap, Path(id): Path<i64>) -> Response {
+    let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
+    let e = match sent_by_me(&web, &me, id).await {
+        Ok(Some(e)) => e,
+        Ok(None) => {
+            return (StatusCode::NOT_FOUND, "you haven't sent that message").into_response();
+        }
+        Err(r) => return r,
+    };
+    let got = web.read_store(move |s| Ok((s.message_raw(id)?, s.sent_where(id)?))).await;
+    let (raw, (filed, deliveries)) = match got {
+        Ok((Some(raw), w)) => (raw, w),
+        Ok((None, _)) => return (StatusCode::NOT_FOUND, "no such message").into_response(),
+        Err(r) => return r,
+    };
+    let unsent =
+        deliveries.iter().any(|d| matches!(d.state.as_str(), "pending" | "deferred" | "held"));
+    let mut actions = String::from("<div class=\"actions\">");
+    if unsent {
+        let _ = write!(
+            actions,
+            "<form method=\"post\" action=\"/sent/{id}/withdraw\"><button>Stop sending</button></form>"
+        );
+    }
+    actions.push_str(
+        "<form method=\"get\" action=\"/sent\"><button>Back to Sent</button></form></div>",
+    );
+    let body = format!(
+        "{actions}<p>To: {}<br>Date: {}<br>BID: {}<br>Where: {}</p><pre>{}</pre>",
+        esc(e.to_addr.as_deref().unwrap_or("")),
+        date(&e),
+        esc(e.bid.as_deref().unwrap_or("")),
+        esc(&ferrite_mailbox::session::sent_where(&me.login, &filed, &deliveries)),
+        esc(&ferrite_core::message::decode_text(ferrite_core::message::body_of(&raw))),
+    );
+    page(&web, e.subject.as_deref().unwrap_or("(no subject)"), Some(&me), &body).into_response()
+}
+
+/// Stop sending: what hasn't gone of a message this user sent is taken
+/// back, as `KS` at the BBS. The sysop may stop anyone's.
+async fn sent_withdraw(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
+    let mine = match sent_by_me(&web, &me, id).await {
+        Ok(found) => found.is_some(),
+        Err(r) => return r,
+    };
+    if !mine && !me.sysop {
+        return (StatusCode::NOT_FOUND, "you haven't sent that message").into_response();
+    }
+    match web.store(move |s| s.transaction(|tx| tx.withdraw_unsent(id))).await {
+        Ok(withdrawn) => {
+            if !withdrawn.is_empty() {
+                tracing::info!(
+                    event = "web.forward_withdrawn", user = %me.login, message_id = id,
+                    withdrawn = %ferrite_core::LogList(&withdrawn), reason = "stop",
+                    "web: deliveries that hadn't gone taken back",
+                );
+            }
+            Redirect::to(&format!("/sent/{id}")).into_response()
         }
         Err(r) => r,
     }

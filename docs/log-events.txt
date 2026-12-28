@@ -132,6 +132,7 @@ login.failed
 login.failed_repeats
 login.store_unavailable
 mailbox.b1_over_telnet
+mailbox.command
 mailbox.connect
 mailbox.connect_ended
 mailbox.connect_failed
@@ -228,6 +229,7 @@ tls.certificate_loaded
 tls.certificate_reloaded
 tls.reload_failed
 web.account_changed
+web.forward_withdrawn
 web.held_message_killed
 web.held_message_released
 web.killed

@@ -635,3 +635,44 @@ async fn a_sysop_edits_an_account() {
     let (status, r) = user_session.get("/sysop/users/Q3DEF").await;
     assert!(status == 303 && !r.contains("name=\"password\""), "{r}");
 }
+
+/// Sent: what you sent and where it went; Stop sending takes back what
+/// hasn't gone, as KS does at the BBS.
+#[tokio::test]
+async fn sent_shows_where_mail_went_and_stops_it() {
+    let (addr, store) = server().await;
+    let id = store
+        .call(|s| {
+            s.transaction(|tx| {
+                let p = tx.insert_message(&NewMessage {
+                    kind: Some('P'),
+                    from_addr: Some("Q3DEF@Q1ABC".into()),
+                    to_addr: Some("Q4GHI@Q2XYZ".into()),
+                    subject: Some("Sked <Tuesday>".into()),
+                    raw: b"Subject: Sked <Tuesday>\r\n\r\n2 m at 8 pm\r\n".to_vec(),
+                    origin: "web:Q3DEF".into(),
+                    ..Default::default()
+                })?;
+                tx.queue_forward(p, "Q2XYZ")?;
+                Ok(p)
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let me = Http::login(addr, "q3def").await;
+    let (_, r) = me.get("/sent").await;
+    assert!(r.contains(&format!("/sent/{id}\">Sked &lt;Tuesday&gt;</a>")), "{r}");
+    assert!(r.contains("waiting for Q2XYZ"), "{r}");
+    let (_, r) = me.get(&format!("/sent/{id}")).await;
+    assert!(r.contains("2 m at 8 pm") && r.contains("Stop sending"), "{r}");
+    // Someone else's isn't in their Sent.
+    let op = Http::login(addr, "q1abc").await;
+    assert_eq!(op.get(&format!("/sent/{id}")).await.0, 404);
+
+    assert_eq!(me.post(&format!("/sent/{id}/withdraw"), "").await.0, 303);
+    let (_, r) = me.get(&format!("/sent/{id}")).await;
+    assert!(r.contains("withdrawn from Q2XYZ") && !r.contains("Stop sending"), "{r}");
+    let queued = store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap();
+    assert!(queued.is_empty(), "{queued:?}");
+}

@@ -146,7 +146,11 @@ pub struct PortInfo {
 /// Where a sent message went, in words: each delivery (forwarded to a
 /// partner, emailed, waiting, being sent, held, refused, failed) and each
 /// area it's filed in.
-fn sent_where(login: &str, filed: &[String], deliveries: &[ferrite_store::DeliveryRow]) -> String {
+pub fn sent_where(
+    login: &str,
+    filed: &[String],
+    deliveries: &[ferrite_store::DeliveryRow],
+) -> String {
     // Deliveries in the same state go together: "forwarded to Q2XYZ, Q3DEF".
     // Each state is said with names after it, and without when there are
     // none (internet mail to the message's own To).
@@ -766,6 +770,11 @@ impl<'a> Session<'a> {
             Some((c, r)) => (c.to_ascii_uppercase(), r.trim()),
             None => (line.to_ascii_uppercase(), ""),
         };
+        // Every command, as JNOS's `mbox trace` keeps them: what users do.
+        tracing::info!(
+            event = "mailbox.command", user = %self.user.login, area = %self.area,
+            command = %logged_command(&cmd, rest), "mailbox: command",
+        );
         // `L>xxx`, `L<xxx`, `L@xxx`: the text may follow without a space.
         let (cmd, rest) = match cmd.as_bytes() {
             [b'L', b'>' | b'<' | b'@', _, ..] if rest.is_empty() => {
@@ -2710,8 +2719,32 @@ fn queue_line(l: &ferrite_store::QueueListing) -> String {
     )
 }
 
+/// A command for the log, as typed but with any one-time code hidden
+/// (`SYSOP 123456`, `TOTP 123456`, `TOTP OFF 123456`): it's a credential
+/// for half a minute, and the log keeps no credentials. Passwords and
+/// message text are typed at their own prompts, never on a command line.
+fn logged_command(cmd: &str, rest: &str) -> String {
+    let secret = matches!(cmd, "SYSOP" | "TOTP");
+    let words: Vec<&str> = rest
+        .split_whitespace()
+        .map(|w| if secret && w.bytes().all(|b| b.is_ascii_digit()) { "***" } else { w })
+        .collect();
+    if words.is_empty() { cmd.to_string() } else { format!("{cmd} {}", words.join(" ")) }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_time_codes_are_kept_out_of_the_log() {
+        use super::logged_command as l;
+        assert_eq!(l("SYSOP", "123456"), "SYSOP ***");
+        assert_eq!(l("TOTP", "OFF 654321"), "TOTP OFF ***");
+        assert_eq!(l("TOTP", "NEW"), "TOTP NEW");
+        assert_eq!(l("SYSOP", ""), "SYSOP");
+        assert_eq!(l("R", "12"), "R 12", "only codes are hidden");
+        assert_eq!(l("SP", "q4ghi@q2xyz  $1_Q1ABC"), "SP q4ghi@q2xyz $1_Q1ABC");
+    }
+
     use super::*;
 
     #[test]
