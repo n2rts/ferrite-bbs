@@ -126,6 +126,9 @@ pub struct Link {
     vs: u8,
     vr: u8,
     va: u8,
+    /// I frames the peer has acknowledged, all told: it only rises, when
+    /// V(A) does, and a reset doesn't take it back ([`Link::acked_frames`]).
+    acked: u64,
     /// Sent but unacknowledged: (sequence, pid, data).
     unacked: VecDeque<(u8, u8, Vec<u8>)>,
     /// Waiting for window space: (pid, data).
@@ -177,6 +180,7 @@ impl Link {
             vs: 0,
             vr: 0,
             va: 0,
+            acked: 0,
             unacked: VecDeque::new(),
             pending: VecDeque::new(),
             t1_deadline: None,
@@ -311,6 +315,15 @@ impl Link {
             out.push(self.rr(false));
         }
         out
+    }
+
+    /// How many of our I frames the peer has acknowledged, all told. It
+    /// moves only when data that was outstanding is acknowledged: an RNR, a
+    /// repeated acknowledgement, or a poll's answer that acknowledges nothing
+    /// new leaves it where it is. For telling progress from a peer that only
+    /// keeps answering.
+    pub fn acked_frames(&self) -> u64 {
+        self.acked
     }
 
     /// Whether our receiver is busy.
@@ -453,6 +466,7 @@ impl Link {
         while self.va != nr {
             self.unacked.pop_front();
             self.va = (self.va + 1) & 7;
+            self.acked += 1;
         }
         // In timer recovery T1 times the enquiry; only its answer stops it.
         if self.state == State::Connected {
@@ -974,6 +988,47 @@ mod tests {
         }
         assert_eq!(seen, ["data b", "data c", "data d"]);
         assert_eq!(kinds(&b.tick(now + REJ_HOLD * 3 + b.params.t2)), ["Rr 4"]);
+    }
+
+    /// The acknowledged-frame count moves only when outstanding data is
+    /// acknowledged: not for an RNR, a repeated acknowledgement, or the
+    /// peer resetting the link.
+    #[test]
+    fn only_new_acknowledgements_count_as_progress() {
+        let (mut a, _b, now) = connected();
+        let sent = frames(&a.send(PID_NONE, b"one", now));
+        frames(&a.send(PID_NONE, b"two", now));
+        assert_eq!(sent.len(), 1);
+        let (local, remote) = (a.local.clone(), a.remote.clone());
+        let s = |kind, nr| Frame {
+            dest: local.clone(),
+            source: remote.clone(),
+            digis: vec![],
+            command: false,
+            control: Control::S { kind, nr, pf: false },
+            pid: None,
+            info: vec![],
+        };
+        assert_eq!(a.acked_frames(), 0);
+        let rnr0 = s(Supervisory::Rnr, 0);
+        a.receive(&rnr0, now);
+        assert_eq!(a.acked_frames(), 0, "busy, nothing acknowledged");
+        let rr1 = s(Supervisory::Rr, 1);
+        a.receive(&rr1, now);
+        assert_eq!(a.acked_frames(), 1);
+        a.receive(&rr1, now);
+        let rnr1 = s(Supervisory::Rnr, 1);
+        a.receive(&rnr1, now);
+        assert_eq!(a.acked_frames(), 1, "the same acknowledgement again");
+        let rr2 = s(Supervisory::Rr, 2);
+        a.receive(&rr2, now);
+        assert_eq!(a.acked_frames(), 2);
+        // The peer resets the link: the count stays.
+        let mut sabm = rr2.clone();
+        sabm.command = true;
+        sabm.control = Control::U { kind: Unnumbered::Sabm, pf: true };
+        a.receive(&sabm, now);
+        assert_eq!(a.acked_frames(), 2);
     }
 
     /// Connected pair, with `b`'s side driven by hand.

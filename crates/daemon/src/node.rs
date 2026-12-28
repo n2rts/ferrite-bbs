@@ -26,6 +26,7 @@ use ferrite_ax25::{
 use ferrite_axip::{Received, Transport};
 use ferrite_config::{Axip, AxipKind, NetRom};
 use ferrite_fwd::Forwarder;
+use ferrite_mailbox::terminal::MAX_LINE;
 use ferrite_mailbox::{Context, Ended, Identity, Terminal};
 use ferrite_netrom::{Node, Nodes, Opcode, Out, Packet, Params as NodeParams, Route};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -152,6 +153,10 @@ pub struct RadioTerminal {
     /// The last line ended in a CR at the end of what had arrived: an LF
     /// that starts the next packet belongs to it (F72).
     after_cr: bool,
+    /// A line that went past [`MAX_LINE`]: its first `MAX_LINE` bytes, kept
+    /// while the rest of it is dropped up to its line ending, so the rest
+    /// never becomes a line of its own (a command nobody typed).
+    cut: Option<Vec<u8>>,
     peer: String,
     /// Bytes received for all circuits and not yet read: shared with the
     /// driver, which sets the links busy when it grows too large.
@@ -237,6 +242,23 @@ impl Drop for RadioTerminal {
     }
 }
 
+impl RadioTerminal {
+    /// A line cut to [`MAX_LINE`], said in the log, as telnet does.
+    fn cut_short(&self, line: Vec<u8>) -> Vec<u8> {
+        match self.chan {
+            Chan::Circuit(_) => tracing::warn!(
+                event = "netrom.line_cut_short", peer = %self.peer, max_bytes = MAX_LINE,
+                "netrom: line cut short",
+            ),
+            Chan::Link(_) => tracing::warn!(
+                event = "ax25.line_cut_short", peer = %self.peer, max_bytes = MAX_LINE,
+                "ax25: line cut short",
+            ),
+        }
+        line
+    }
+}
+
 impl Terminal for RadioTerminal {
     async fn read_line(&mut self) -> io::Result<Option<String>> {
         Ok(self.read_line_bytes().await?.map(|b| match String::from_utf8(b) {
@@ -255,7 +277,11 @@ impl Terminal for RadioTerminal {
                 }
             }
             if let Some(i) = self.buf.iter().position(|&b| b == b'\r' || b == b'\n') {
-                let line = self.buf[..i].to_vec();
+                let line = match self.cut.take() {
+                    Some(kept) => self.cut_short(kept),
+                    None if i > MAX_LINE => self.cut_short(self.buf[..MAX_LINE].to_vec()),
+                    None => self.buf[..i].to_vec(),
+                };
                 let mut end = i + 1;
                 if self.buf[i] == b'\r' {
                     match self.buf.get(end) {
@@ -269,9 +295,20 @@ impl Terminal for RadioTerminal {
                 self.buf.drain(..end);
                 return Ok(Some(line));
             }
+            // No line ending yet: a line past the limit keeps its start and
+            // drops the rest as it comes.
+            if self.cut.is_some() {
+                self.buf.clear();
+            } else if self.buf.len() > MAX_LINE {
+                self.cut = Some(self.buf[..MAX_LINE].to_vec());
+                self.buf.clear();
+            }
             match self.recv().await {
                 Some(data) => self.buf.extend(data),
-                None => return Ok((!self.buf.is_empty()).then(|| std::mem::take(&mut self.buf))),
+                None => {
+                    let last = self.cut.take().unwrap_or_else(|| std::mem::take(&mut self.buf));
+                    return Ok((!last.is_empty()).then_some(last));
+                }
             }
         }
     }
@@ -413,6 +450,9 @@ struct Driver {
     /// Stopping: nothing new is admitted (links, circuits, sessions), while
     /// what's open winds down.
     stopping: bool,
+    /// Each link in `closing` with data still to go: its acknowledged-frame
+    /// count when last seen to move, and since when ([`DRAIN_STALL`]).
+    draining: HashMap<LinkKey, (u64, Instant)>,
 }
 
 /// What a session answers with: the mailbox, the ttylink call's message
@@ -541,6 +581,14 @@ fn parse_routes(text: &str) -> Option<SavedTable> {
 /// own close, already queued, to be handled before the driver closes for it.
 const ABANDON_GRACE: Duration = Duration::from_secs(5);
 
+/// How long a link waiting to disconnect after its session (draining what
+/// it was sent) may go with none of its data acknowledged before it's
+/// disconnected anyway: a peer that keeps answering busy, or acknowledging
+/// nothing new, would otherwise hold it for good. A slow link that's moving
+/// takes as long as it needs (124 KB took about two minutes over AXIP, and
+/// would take many more at 1200 baud).
+const DRAIN_STALL: Duration = Duration::from_secs(5 * 60);
+
 /// How long a stopping node goes on reading and answering frames while its
 /// links disconnect: well inside the daemon's own wait for its workers.
 const STOP_DRAIN: Duration = Duration::from_secs(3);
@@ -624,6 +672,7 @@ pub async fn start(
         releasing: HashMap::new(),
         waiting: HashMap::new(),
         stopping: false,
+        draining: HashMap::new(),
         cmd_tx: cmd_tx.clone(),
         mailbox,
         fwd,
@@ -924,6 +973,7 @@ impl Driver {
                 .chain(self.node.next_deadline())
                 .chain(self.node.forget_by())
                 .chain(self.cancelled_links.values().copied())
+                .chain(self.draining.values().map(|(_, since)| *since + DRAIN_STALL))
                 .chain(self.abandoned.values().map(|since| *since + ABANDON_GRACE))
                 .min()
                 .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
@@ -1516,6 +1566,7 @@ impl Driver {
                     }
                     self.direct.remove(key);
                     self.closing.remove(key);
+                    self.draining.remove(key);
                     self.netrom_links.remove(key);
                     self.abandoned.remove(&Chan::Link(key.clone()));
                     self.links.remove(key);
@@ -1576,19 +1627,52 @@ impl Driver {
     }
 
     /// Disconnects the links waiting to, whose data has all been taken. One
-    /// that has started carrying NET/ROM meanwhile stays up.
+    /// that has started carrying NET/ROM meanwhile stays up. One whose data
+    /// hasn't moved (no frame of it acknowledged) for [`DRAIN_STALL`] is
+    /// disconnected anyway, and what it still held is said in the log.
     async fn close_drained(&mut self) {
-        let now = Instant::now();
+        self.close_drained_at(Instant::now()).await;
+    }
+
+    async fn close_drained_at(&mut self, now: Instant) {
         let netrom = &self.netrom_links;
         self.closing.retain(|k| !netrom.contains(k));
-        let ready: Vec<LinkKey> = self
-            .closing
-            .iter()
-            .filter(|k| self.links.get(*k).is_none_or(|l| l.backlog() == 0))
-            .cloned()
-            .collect();
-        for key in ready {
+        let closing = &self.closing;
+        self.draining.retain(|k, _| closing.contains(k));
+        let mut ready = Vec::new();
+        for key in &self.closing {
+            let Some(link) = self.links.get(key) else {
+                ready.push((key.clone(), 0));
+                continue;
+            };
+            let left = link.backlog();
+            if left == 0 {
+                ready.push((key.clone(), 0));
+                continue;
+            }
+            let acked = link.acked_frames();
+            match self.draining.get_mut(key) {
+                // Progress: data acknowledged since last seen.
+                Some(seen) if seen.0 != acked => *seen = (acked, now),
+                Some((_, since)) if now.duration_since(*since) >= DRAIN_STALL => {
+                    ready.push((key.clone(), left))
+                }
+                Some(_) => {}
+                None => {
+                    self.draining.insert(key.clone(), (acked, now));
+                }
+            }
+        }
+        for (key, left) in ready {
             self.closing.remove(&key);
+            self.draining.remove(&key);
+            if left > 0 {
+                tracing::warn!(
+                    event = "ax25.drain_abandoned", neighbor = %key.1, local = %key.0,
+                    bytes = left,
+                    "ax25: nothing acknowledged while draining; disconnected with data left",
+                );
+            }
             let evs = self.links.get_mut(&key).map(|l| l.disconnect(now)).unwrap_or_default();
             self.on_link_events(&key, evs).await;
         }
@@ -1755,6 +1839,7 @@ impl Driver {
             cmd: self.cmd_tx.clone(),
             buf: Vec::new(),
             after_cr: false,
+            cut: None,
             peer,
             queued: self.queued.clone(),
         }
@@ -2170,6 +2255,7 @@ mod tests {
             cmd,
             buf: Vec::new(),
             after_cr: false,
+            cut: None,
             peer: "test".into(),
             queued: Arc::new(AtomicUsize::new(n)),
         };
@@ -2198,6 +2284,25 @@ mod tests {
         }
         assert_eq!(lines(&[b"one\r", b"\ntwo\r"]).await, ["one", "two"]);
         assert_eq!(lines(&[b"one\r", b"\r"]).await, ["one", ""], "CR CR is an empty line");
+    }
+
+    /// S14: a line past MAX_LINE keeps its first MAX_LINE bytes, and the
+    /// rest is dropped up to its line ending, never read as a line of its
+    /// own; however it arrives. A line of exactly MAX_LINE is whole.
+    #[tokio::test]
+    async fn a_long_line_is_cut_not_split() {
+        let long = vec![b'x'; MAX_LINE + 2000];
+        let mut input = long.clone();
+        input.extend_from_slice(b"\rnext\r");
+        let want = ["x".repeat(MAX_LINE), "next".into()];
+        assert_eq!(lines(&[&input]).await, want, "in one packet");
+        let pieces: Vec<&[u8]> = input.chunks(700).collect();
+        assert_eq!(lines(&pieces).await, want, "in pieces");
+        let mut exact = vec![b'y'; MAX_LINE];
+        exact.extend_from_slice(b"\r");
+        assert_eq!(lines(&[&exact]).await, ["y".repeat(MAX_LINE)]);
+        // Cut short, and the circuit closes before its line ending.
+        assert_eq!(lines(&[&long]).await, ["x".repeat(MAX_LINE)]);
     }
 
     /// A line read, then binary: an LF after the CR is data, kept.
@@ -2274,6 +2379,7 @@ mod tests {
             releasing: HashMap::new(),
             waiting: HashMap::new(),
             stopping: false,
+            draining: HashMap::new(),
             cmd_tx,
             mailbox,
             fwd,
@@ -3895,6 +4001,46 @@ mod tests {
         d.on_frame(0, delayed_ua(&bbs, &far, true)).await;
         assert!(heard(&peers[0]).await.iter().any(is(Unnumbered::Disc)));
         assert!(!d.direct.contains_key(&key), "no session on it");
+    }
+
+    /// A17: a link draining after its session is disconnected once none of
+    /// its data has been acknowledged for DRAIN_STALL: a peer answering busy
+    /// (RNR) acknowledging nothing doesn't count as progress; one that
+    /// acknowledges data restarts the wait.
+    #[tokio::test]
+    async fn a_drain_that_makes_no_progress_is_ended() {
+        let (node, caller) = (Address::parse("Q1ABC-7").unwrap(), Address::parse("Q3DEF").unwrap());
+        let key = (node.clone(), caller.clone());
+        let s = |kind, nr| Control::S { kind, nr, pf: false };
+        for progress in [false, true] {
+            let (mut d, mut cmds, peer) = direct(&caller).await;
+            d.on_frame(0, frame(&node, &caller, sabm(), b"")).await;
+            let mut t = d.new_terminal(Chan::Link(key.clone()), "t".into());
+            t.write_text(&"X".repeat(3000)).await.unwrap();
+            drop(t);
+            pump(&mut d, &mut cmds).await;
+            let _ = heard(&peer).await;
+            let base = Instant::now();
+            assert!(d.closing.contains(&key) && d.links[&key].backlog() > 0);
+            let minutes = |m: u64| base + Duration::from_secs(m * 60 + 1);
+            let rnr0 = frame(&node, &caller, s(ferrite_ax25::Supervisory::Rnr, 0), b"");
+            d.on_frame(0, rnr0).await;
+            d.close_drained_at(minutes(4)).await;
+            if progress {
+                let rr1 = frame(&node, &caller, s(ferrite_ax25::Supervisory::Rr, 1), b"");
+                d.on_frame(0, rr1).await;
+                d.close_drained_at(minutes(4)).await;
+            }
+            let _ = heard(&peer).await;
+            d.close_drained_at(minutes(5)).await;
+            let at_five = heard(&peer).await.iter().any(is(Unnumbered::Disc));
+            assert_eq!(at_five, !progress, "progress {progress}: DISC at five minutes");
+            if progress {
+                d.close_drained_at(minutes(9)).await;
+                assert!(heard(&peer).await.iter().any(is(Unnumbered::Disc)), "five more without");
+            }
+            assert!(!d.closing.contains(&key) && d.draining.is_empty());
+        }
     }
 
     fn delayed_ua(local: &Address, remote: &Address, final_bit: bool) -> Frame {

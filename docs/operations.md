@@ -103,6 +103,15 @@ starts there (the far end's UA couldn't say which it answers): `C port
 call` says to try again in a moment, and a NET/ROM call's packets wait
 for the release, then go on a new link. Another port is unaffected.
 
+When a direct AX.25 session ends, its link stays up until the far end
+has taken everything it was sent (a long listing on a slow path can take
+many minutes), then disconnects. If none of that data is acknowledged for
+five minutes (a far end that only keeps answering busy, say), the link is
+disconnected anyway and `ax25.drain_abandoned` says how many bytes were
+left. An input line over 4,096 bytes keeps its first 4,096, and the rest
+up to its line ending is dropped (`ax25.line_cut_short`,
+`netrom.line_cut_short`), as over telnet.
+
 At a stop, the node admits nothing new: connects asked for are refused,
 a station starting a link gets DM, a new NET/ROM circuit is refused, and
 no session starts. It aborts its circuits, disconnects each link once it
