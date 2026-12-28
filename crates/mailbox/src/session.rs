@@ -160,12 +160,14 @@ fn sent_where(login: &str, filed: &[String], deliveries: &[ferrite_store::Delive
             }
             ("held", true) => ("email held for", "email held"),
             ("offered", true) => ("being emailed to", "being emailed"),
+            ("withdrawn", true) => ("email withdrawn:", "email withdrawn"),
             (_, true) => ("waiting to be emailed to", "waiting to be emailed"),
             ("sent", false) => ("forwarded to", ""),
             ("held", false) => ("held for", ""),
             ("declined", false) => ("declined by", ""),
             ("rejected", false) => ("refused by", ""),
             ("offered", false) => ("being forwarded to", ""),
+            ("withdrawn", false) => ("withdrawn from", ""),
             (_, false) => ("waiting for", ""),
         };
         let name = if email { d.recipient.clone() } else { Some(d.partner.clone()) };
@@ -832,6 +834,7 @@ impl<'a> Session<'a> {
             "P" | "PORTS" => self.ports(t).await?,
             "J" | "JHEARD" => self.jheard(t).await?,
             "SENT" => self.sent(t, rest).await?,
+            "KS" => self.kill_sent(t, rest).await?,
             "NAME" => self.register(t, Some(rest).filter(|r| !r.is_empty()), None, None).await?,
             "NH" => self.register(t, None, Some(rest), None).await?,
             "NE" => self.register(t, None, None, Some(rest)).await?,
@@ -908,7 +911,7 @@ impl<'a> Session<'a> {
              SC call         send, with copies (asks Cc:); SF call [n] send a copy on\n\
              SR [n]  SENT [n] reply to a message; what you sent, and where it went\n\
              K n...  KM  KA  kill messages / your read mail / all of your mailbox\n\
-             KU n            undo a kill made this session\n\
+             KU n  KS n      undo a kill this session; stop one you sent going on\n\
              NAME name  NH bbs  NE email   register your name, home BBS, email\n\
              X               expert mode on/off\n\
              N [node] NR C n nodes (routes to one), neighbors; C n or C port call connects\n\
@@ -1254,6 +1257,10 @@ impl<'a> Session<'a> {
         let Some(mut args) = SendArgs::parse(rest) else {
             return t.write_text("Usage: SP call[@bbs] [< from] [$bid]\n").await;
         };
+        // A mistyped address is caught now, not after the message is typed.
+        if let Err(e) = ferrite_core::address::check_syntax(&args.to) {
+            return t.write_text(&format!("Not an address: {} ({e}).\n", args.to)).await;
+        }
         // Naming yourself is allowed: the RRI/DTN batch format puts the
         // station of origin there (`ST 75025@NTSTX < Q1ABC`), normally the
         // operator's own call.
@@ -1445,7 +1452,10 @@ impl<'a> Session<'a> {
                 let _ = writeln!(out, "Message {n} isn't yours to kill.");
                 continue;
             }
-            let killed = self.store(move |s| s.transaction(|tx| tx.kill(area, n))).await?;
+            let killed =
+                self.store(move |s| s.transaction(|tx| tx.kill_withdrawing(area, n))).await?;
+            let withdrawn = killed.clone().unwrap_or_default();
+            let killed = killed.is_some();
             // Each as it's done: a later one failing doesn't hide it.
             if killed {
                 if e.held.is_none() {
@@ -1462,8 +1472,48 @@ impl<'a> Session<'a> {
                 "{}",
                 if killed { format!("Message {n} killed.") } else { format!("No message {n}.") }
             );
+            if !withdrawn.is_empty() {
+                self.log_withdrawn(e.message_id, &withdrawn, "kill");
+                let _ = writeln!(out, "  It won't go to {} now.", withdrawn.join(", "));
+            }
         }
         t.write_text(&out).await
+    }
+
+    /// `KS n`: the deliveries of a message this user sent that haven't gone
+    /// yet are taken back (a sysop, anyone's): what's gone can't be. The
+    /// message stays in what they sent, and wherever it's filed here.
+    async fn kill_sent<T: Terminal>(&mut self, t: &mut T, rest: &str) -> io::Result<()> {
+        let Some(n) = rest.trim().trim_start_matches('#').parse::<i64>().ok() else {
+            return t.write_text("Usage: KS n (a number from SENT)\n").await;
+        };
+        let (uid, login) = (self.user.id, self.user.login.clone());
+        let mine =
+            self.read_store(move |s| s.sent_by(uid, &login)).await?.iter().any(|e| e.uid == n);
+        let exists = mine || self.read_store(move |s| s.message_raw(n)).await?.is_some();
+        if !mine && !(self.user.is_sysop() && exists) {
+            return t.write_text(&format!("You haven't sent a message {n}.\n")).await;
+        }
+        let withdrawn = self.store(move |s| s.transaction(|tx| tx.withdraw_unsent(n))).await?;
+        let (filed, deliveries) = self.read_store(move |s| s.sent_where(n)).await?;
+        let now = sent_where(&self.user.login, &filed, &deliveries);
+        if withdrawn.is_empty() {
+            return t.write_text(&format!("Nothing of #{n} left to stop: {now}.\n")).await;
+        }
+        self.log_withdrawn(n, &withdrawn, "ks");
+        t.write_text(&format!(
+            "#{n} won't go to {} now. Where it is: {now}.\n",
+            withdrawn.join(", ")
+        ))
+        .await
+    }
+
+    fn log_withdrawn(&self, message_id: i64, partners: &[String], how: &str) {
+        tracing::info!(
+            event = "mailbox.forward_withdrawn", user = %self.user.login, message_id,
+            withdrawn = %LogList(partners), reason = how,
+            "mailbox: deliveries that hadn't gone taken back",
+        );
     }
 
     /// `KA`: everything in this area, as JNOS's does: in your own mailbox,

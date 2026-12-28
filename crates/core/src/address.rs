@@ -164,6 +164,8 @@ pub enum AddressError {
     /// `a..b`, or a leading or trailing dot in the host.
     EmptyComponent,
     InvalidChar(char),
+    /// `call@@bbs`: a slip of the keyboard, never an address.
+    DoubledAt,
 }
 
 impl fmt::Display for AddressError {
@@ -174,11 +176,43 @@ impl fmt::Display for AddressError {
             Self::EmptyHost => write!(f, "nothing after the @"),
             Self::EmptyComponent => write!(f, "empty component in the host"),
             Self::InvalidChar(c) => write!(f, "address contains invalid character {c:?}"),
+            Self::DoubledAt => write!(f, "two @ together"),
         }
     }
 }
 
 impl std::error::Error for AddressError {}
+
+/// Whether `raw` has an address's shape, before anything is looked up: not
+/// empty, no spaces or control characters, something on both sides of the
+/// last `@` and no `@@`, and no empty part in the host. What
+/// [`Classifier::classify`] checks first; a front end can ask before taking
+/// a message's subject and body.
+pub fn check_syntax(raw: &str) -> Result<(), AddressError> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(AddressError::Empty);
+    }
+    if let Some(c) = raw.chars().find(|c| c.is_whitespace() || c.is_control()) {
+        return Err(AddressError::InvalidChar(c));
+    }
+    if raw.contains("@@") {
+        return Err(AddressError::DoubledAt);
+    }
+    if let Some((user, host)) = raw.rsplit_once('@') {
+        if user.is_empty() {
+            return Err(AddressError::EmptyUser);
+        }
+        if host.is_empty() {
+            return Err(AddressError::EmptyHost);
+        }
+        // A foreign NTS destination (`call@-deu`) is its own form.
+        if !host.starts_with('-') && host.split('.').any(str::is_empty) {
+            return Err(AddressError::EmptyComponent);
+        }
+    }
+    Ok(())
+}
 
 /// Continent codes used as the last component of hierarchical addresses.
 ///
@@ -237,12 +271,7 @@ impl Classifier {
         kind: Option<MessageType>,
     ) -> Result<Classified, AddressError> {
         let raw = raw.trim();
-        if raw.is_empty() {
-            return Err(AddressError::Empty);
-        }
-        if let Some(c) = raw.chars().find(|c| c.is_whitespace() || c.is_control()) {
-            return Err(AddressError::InvalidChar(c));
-        }
+        check_syntax(raw)?;
         let lower = raw.to_lowercase();
 
         // The last @ separates user from host: an RFC 5322 local part may contain one.
@@ -484,6 +513,15 @@ mod tests {
         let k = Classifier::default();
         assert_eq!(k.classify("  ", None), Err(AddressError::Empty));
         assert_eq!(k.classify("@q2xyz", None), Err(AddressError::EmptyUser));
+        assert_eq!(k.classify("q3def@@q2xyz", None), Err(AddressError::DoubledAt));
+        assert_eq!(check_syntax("q3def@@q2xyz.ny"), Err(AddressError::DoubledAt));
+        assert_eq!(check_syntax("q3def@q2xyz..ny"), Err(AddressError::EmptyComponent));
+        assert_eq!(check_syntax("q3def@"), Err(AddressError::EmptyHost));
+        for fine in
+            ["q3def", "q3def@q2xyz.#nyc.ny.usa.noam", "75025@ntstx", "q3def@-deu", "tech@ww"]
+        {
+            assert_eq!(check_syntax(fine), Ok(()), "{fine}");
+        }
         assert_eq!(k.classify("q3def@", None), Err(AddressError::EmptyHost));
         assert_eq!(k.classify("q3def@a..b", None), Err(AddressError::EmptyComponent));
         assert_eq!(k.classify("q3def@.usa", None), Err(AddressError::EmptyComponent));

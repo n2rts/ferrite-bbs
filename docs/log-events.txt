@@ -136,6 +136,7 @@ mailbox.connect
 mailbox.connect_ended
 mailbox.connect_failed
 mailbox.copied
+mailbox.forward_withdrawn
 mailbox.gateway_failed
 mailbox.gateway_finger
 mailbox.gateway_telnet

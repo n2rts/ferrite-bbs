@@ -64,7 +64,7 @@ every mailbox command).
 | `S`, `SP`, `SB`, `ST`, `SR` | Implemented | |
 | `SC` (copies, asks Cc:) | Implemented | Each copy is its own message |
 | `SF user [n]` (send a copy on) | Implemented | |
-| `K n`, `KM` | Implemented | |
+| `K n`, `KM` | Implemented | As in JNOS, a killed message isn't forwarded: killing its last live copy withdraws what hasn't gone (`KU` undoes both). `KS n` stops a message you sent that isn't filed here (personal mail for another BBS), from `SENT` |
 | `KA`, `KU` (unkill) | Implemented | `KA` in your own mailbox (anywhere for the sysop); `KU` undoes this session's kills, the message getting a new number |
 | `M`, `ML [n \| call]` | Partial | `M` (and `U`) who's on now; `ML` who has been on and when. Not planned: JNOS's connection counts |
 | `MS` (system statistics) | Not planned | `ferrite-bbs status` gives the sysop the station's state; `I` tells users about the station |

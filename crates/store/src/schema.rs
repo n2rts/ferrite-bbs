@@ -302,4 +302,33 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     CREATE INDEX forward_queue_partner ON forward_queue (partner, state);
     CREATE INDEX forward_queue_due ON forward_queue (partner, state, next_attempt_at);
     "#,
+    // 16: `withdrawn`, a delivery taken back before it went: its message
+    // killed (the last live copy), or `KS` by its sender. Final unless a
+    // sysop requeues it, or the kill is undone.
+    r#"
+    CREATE TABLE forward_queue_16 (
+        message_id      INTEGER NOT NULL REFERENCES messages (id),
+        partner         TEXT NOT NULL,
+        recipient       TEXT NOT NULL DEFAULT '',
+        state           TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (state IN ('held', 'pending', 'offered', 'sent', 'rejected',
+                                         'deferred', 'declined', 'withdrawn')),
+        attempts        INTEGER NOT NULL DEFAULT 0,
+        updated_at      INTEGER NOT NULL,
+        next_attempt_at INTEGER,
+        unconfirmed     TEXT,
+        unconfirmed_at  INTEGER,
+        eligible_at     INTEGER,
+        PRIMARY KEY (message_id, partner, recipient)
+    );
+    INSERT INTO forward_queue_16 (message_id, partner, recipient, state, attempts, updated_at,
+                                  next_attempt_at, unconfirmed, unconfirmed_at, eligible_at)
+        SELECT message_id, partner, recipient, state, attempts, updated_at,
+               next_attempt_at, unconfirmed, unconfirmed_at, eligible_at
+        FROM forward_queue;
+    DROP TABLE forward_queue;
+    ALTER TABLE forward_queue_16 RENAME TO forward_queue;
+    CREATE INDEX forward_queue_partner ON forward_queue (partner, state);
+    CREATE INDEX forward_queue_due ON forward_queue (partner, state, next_attempt_at);
+    "#,
 ];

@@ -1392,3 +1392,68 @@ Body
         assert_eq!(out.matches(said).count(), 2, "{said}: {out}");
     }
 }
+
+/// A doubled @ is refused when the message is begun, before its subject
+/// and body are typed, and nothing is stored.
+#[tokio::test]
+async fn a_doubled_at_is_refused_at_once() {
+    let (cx, _) = context(vec![]);
+    let (_, out) = session(&cx, &["q3def", "secret-3", "SP q4ghi@@q2xyz", "B"]).await;
+    assert!(out.contains("Not an address: q4ghi@@q2xyz (two @ together)."), "{out}");
+    assert!(!out.contains("Subject:"), "{out}");
+    let (_, out) = session(&cx, &["q3def", "secret-3", "SENT", "B"]).await;
+    assert!(out.contains("You haven't sent anything from here."), "{out}");
+}
+
+/// `KS n`: what hasn't gone of a message you sent is taken back; it stays
+/// in what you sent, marked withdrawn. Only yours (or, for the sysop,
+/// anyone's).
+#[tokio::test]
+async fn ks_takes_back_what_hasnt_gone() {
+    let (cx, store) = context(vec![]);
+    let send = ["SP q4ghi@q2xyz.ny.usa.noam", "Sked tonight", "80 m at 0100Z?", "/EX"];
+    let lines: Vec<&str> = ["q3def", "secret-3"].into_iter().chain(send).chain(["B"]).collect();
+    session(&cx, &lines).await;
+    let (_, out) = session(&cx, &["q3def", "secret-3", "SENT", "B"]).await;
+    let row = out.lines().find(|l| l.contains("Sked tonight")).unwrap_or_else(|| panic!("{out}"));
+    let n: i64 = row.split_whitespace().next().unwrap().parse().unwrap();
+    let (_, out) =
+        session(&cx, &["q3def", "secret-3", &format!("KS {n}"), &format!("SENT {n}"), "B"]).await;
+    assert!(out.contains(&format!("#{n} won't go to Q2XYZ now.")), "{out}");
+    assert!(out.contains("Where: withdrawn from Q2XYZ"), "{out}");
+    let due = store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap();
+    assert!(due.is_empty(), "still queued: {due:?}");
+    let (_, out) = session(&cx, &["q3def", "secret-3", &format!("KS {n}"), "B"]).await;
+    assert!(out.contains(&format!("Nothing of #{n} left to stop: withdrawn from Q2XYZ.")), "{out}");
+    // Not someone else's; the sysop's may.
+    let (_, out) = session(&cx, &["q1abc", "sysop-pw", &format!("KS {n}"), "B"]).await;
+    assert!(out.contains(&format!("Nothing of #{n} left to stop")), "{out}");
+}
+
+/// Killing the last live copy of a message withdraws what hasn't gone of
+/// it (as JNOS doesn't forward a killed message); undoing the kill sends it
+/// again.
+#[tokio::test]
+async fn a_killed_message_isnt_forwarded() {
+    let (cx, _) = context(vec![]);
+    let lines = [
+        "q3def",
+        "secret-3",
+        "SB tech@ww",
+        "Net tonight",
+        "On 3.950 at 0100Z.",
+        "/EX",
+        "A tech",
+        "K 1",
+        "SENT",
+        "KU 1",
+        "SENT",
+        "B",
+    ];
+    let (_, out) = session(&cx, &lines).await;
+    assert!(out.contains("Message 1 killed.\n  It won't go to Q2XYZ now."), "{out}");
+    let rows: Vec<&str> = out.lines().filter(|l| l.contains("Net tonight")).collect();
+    assert_eq!(rows.len(), 2, "{out}");
+    assert!(rows[0].contains("withdrawn from Q2XYZ"), "{}", rows[0]);
+    assert!(rows[1].contains("waiting for Q2XYZ"), "after KU: {}", rows[1]);
+}

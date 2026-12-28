@@ -319,7 +319,7 @@ const PURGEABLE: &str = "
            AND m.origin NOT LIKE 'imap:%'
            OR EXISTS (SELECT 1 FROM sent_hidden h WHERE h.message_id = m.id))
       AND NOT EXISTS (SELECT 1 FROM forward_queue q WHERE q.message_id = m.id
-                      AND (q.state NOT IN ('sent', 'rejected', 'declined')
+                      AND (q.state NOT IN ('sent', 'rejected', 'declined', 'withdrawn')
                            OR (q.unconfirmed IS NOT NULL AND q.state <> 'sent')))
       AND NOT EXISTS (SELECT 1 FROM wp_pending w WHERE w.message_id = m.id)";
 
@@ -758,7 +758,7 @@ impl Store {
                     (SELECT 1 FROM message_areas ma
                      WHERE ma.message_id = m.id AND ma.killed_at IS NULL)),
                 (SELECT COUNT(*) FROM forward_queue
-                 WHERE state IN ('sent', 'rejected', 'declined')),
+                 WHERE state IN ('sent', 'rejected', 'declined', 'withdrawn')),
                 (SELECT COUNT(*) FROM bid_history)",
             [],
             |r| {
@@ -1132,9 +1132,17 @@ impl Tx<'_> {
 
     /// Kills a message in one area. Returns false if there was no such message.
     /// Killing the last held copy turns the message away: what waited for its
-    /// release isn't sent.
+    /// release isn't sent. Killing the last live copy of one that wasn't held
+    /// withdraws its deliveries that haven't gone ([`kill_withdrawing`](Self::kill_withdrawing)).
     pub fn kill(&self, area_id: i64, uid: i64) -> Result<bool> {
-        let Some((message_id, hold)) = self.filing(area_id, uid)? else { return Ok(false) };
+        Ok(self.kill_withdrawing(area_id, uid)?.is_some())
+    }
+
+    /// [`kill`](Self::kill), saying where the message no longer goes: the
+    /// partners whose deliveries were withdrawn (none if it had none left,
+    /// or a live copy remains). `None` if there was no such message.
+    pub fn kill_withdrawing(&self, area_id: i64, uid: i64) -> Result<Option<Vec<String>>> {
+        let Some((message_id, hold)) = self.filing(area_id, uid)? else { return Ok(None) };
         self.tx.execute(
             "UPDATE message_areas SET killed_at = CAST(strftime('%s', 'now') AS INTEGER)
              WHERE area_id = ?1 AND uid = ?2 AND killed_at IS NULL",
@@ -1157,8 +1165,37 @@ impl Tx<'_> {
                     Some("its last held copy was killed"),
                 )?;
             }
+            return Ok(Some(Vec::new()));
         }
-        Ok(true)
+        let live: bool = self.tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM message_areas WHERE message_id = ?1 AND killed_at IS NULL)",
+            [message_id],
+            |r| r.get(0),
+        )?;
+        Ok(Some(if live { Vec::new() } else { self.withdraw_unsent(message_id)? }))
+    }
+
+    /// Takes back a message's deliveries that haven't gone (pending,
+    /// deferred, held): they become `withdrawn`, and aren't sent unless a
+    /// sysop requeues them. Returns the partners they were for, each once.
+    /// One being offered right now isn't taken back.
+    pub fn withdraw_unsent(&self, message_id: i64) -> Result<Vec<String>> {
+        let partners: Vec<String> = {
+            let mut stmt = self.tx.prepare(
+                "SELECT DISTINCT partner FROM forward_queue
+                 WHERE message_id = ?1 AND state IN ('pending', 'deferred', 'held')
+                 ORDER BY partner",
+            )?;
+            let rows = stmt.query_map([message_id], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        self.tx.execute(
+            "UPDATE forward_queue SET state = 'withdrawn',
+                    updated_at = CAST(strftime('%s', 'now') AS INTEGER)
+             WHERE message_id = ?1 AND state IN ('pending', 'deferred', 'held')",
+            [message_id],
+        )?;
+        Ok(partners)
     }
 
     /// Undoes a kill: the filing is live again, under the area's next
@@ -1176,6 +1213,14 @@ impl Tx<'_> {
         if revived == 0 {
             return Ok(None);
         }
+        // What the kill withdrew goes again.
+        self.tx.execute(
+            "UPDATE forward_queue SET state = 'pending', next_attempt_at = NULL,
+                    updated_at = CAST(strftime('%s', 'now') AS INTEGER)
+             WHERE state = 'withdrawn' AND message_id =
+                   (SELECT message_id FROM message_areas WHERE area_id = ?1 AND uid = ?2)",
+            params![area_id, uid],
+        )?;
         Ok(Some(self.renumber(area_id, uid)?))
     }
 
@@ -1578,8 +1623,9 @@ impl Tx<'_> {
             })?;
             rows.collect::<rusqlite::Result<_>>()?
         };
-        let retryable =
-            |state: &str| matches!(state, "offered" | "rejected" | "declined" | "deferred");
+        let retryable = |state: &str| {
+            matches!(state, "offered" | "rejected" | "declined" | "deferred" | "withdrawn")
+        };
         let uncertain = rows.iter().filter(|(_, _, s)| s == "offered").count();
         let single = rows.len() == 1;
         let chosen = |address: &str, state: &str| match which {
