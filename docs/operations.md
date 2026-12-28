@@ -82,6 +82,17 @@ commands wait for a one-time code; and a partner that sends its SID
 forwards. Each session takes a place under `[limits]` (`netrom` and `ax25`)
 and shows in `status`.
 
+Outgoing AX.25 and NET/ROM calls wait up to two minutes for an answer.
+If the caller gives up, ferrite stops retrying that call and withdraws
+its unsent requests. Other circuits sharing the same link stay up.
+Each retry of an unanswered NET/ROM call uses the best route then
+available, keeping the same circuit numbers and retry limit. If no route
+remains, the call ends. Established circuits keep their original next hop.
+
+An AX.25 link stays on its port through the final acknowledgement and
+disconnect. A learned NET/ROM neighbor can be heard on a different port
+after its routes age out. Configured neighbors keep their assigned ports.
+
 The node's table of NET/ROM routes is saved every 20 minutes and at
 shutdown, in `netrom-routes.txt` in the data directory, and read back at the
 next start, aged by the NODES broadcasts it missed while it was down, so a

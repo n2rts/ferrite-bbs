@@ -27,7 +27,7 @@ use ferrite_axip::{Received, Transport};
 use ferrite_config::{Axip, AxipKind, NetRom};
 use ferrite_fwd::Forwarder;
 use ferrite_mailbox::{Context, Ended, Identity, Terminal};
-use ferrite_netrom::{Node, Nodes, Out, Params as NodeParams, Route};
+use ferrite_netrom::{Node, Nodes, Opcode, Out, Packet, Params as NodeParams, Route};
 use tokio::sync::{mpsc, oneshot, watch};
 
 /// An AX.25 link, by its two ends: (ours, theirs). Ours is the node's call
@@ -214,6 +214,8 @@ impl RadioTerminal {
 
 impl Drop for RadioTerminal {
     fn drop(&mut self) {
+        // No further deliveries may be counted after we drain the receiver.
+        self.rx.close();
         while let Ok(data) = self.rx.try_recv() {
             self.queued.fetch_sub(data.len(), Ordering::Relaxed);
         }
@@ -849,16 +851,20 @@ impl Driver {
                 .chain(self.abandoned.values().map(|since| *since + ABANDON_GRACE))
                 .min()
                 .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
-            let deadline = if self.busy {
-                deadline.min(Instant::now() + Duration::from_millis(250))
-            } else {
-                deadline
-            };
+            // Dropping a connect future closes its reply receiver without
+            // sending a command. Notice it promptly even on an idle node.
+            let deadline =
+                if self.busy || !self.connecting.is_empty() || !self.connecting_links.is_empty() {
+                    deadline.min(Instant::now() + Duration::from_millis(250))
+                } else {
+                    deadline
+                };
             tokio::select! {
                 Some((port, frame)) = frames.recv() => self.on_frame(port, frame).await,
                 Some(cmd) = cmds.recv() => self.on_cmd(cmd).await,
                 () = tokio::time::sleep_until(deadline.into()) => {
                     let now = Instant::now();
+                    self.cancel_opens(now).await;
                     let keys: Vec<LinkKey> = self.links.keys().cloned().collect();
                     for k in keys {
                         let evs = self.links.get_mut(&k).map(|l| l.tick(now)).unwrap_or_default();
@@ -1026,6 +1032,11 @@ impl Driver {
         for (n, alias) in self.neighbors.clone() {
             self.node.add_neighbor(&n, &alias);
         }
+        // A learned next hop's port expires with its routes. Configured
+        // neighbors were refreshed above. Live links keep their own port.
+        let next_hops: HashSet<_> =
+            self.node.table().values().flat_map(|d| d.routes.iter().map(|r| &r.neighbor)).collect();
+        self.port_of.retain(|n, _| next_hops.contains(n));
         self.publish();
         self.send_nodes().await;
     }
@@ -1205,8 +1216,20 @@ impl Driver {
             .links
             .entry(key.clone())
             .or_insert_with(|| Link::new(key.0.clone(), remote, params));
-        let evs = link.receive(&f, Instant::now());
+        let now = Instant::now();
+        let mut evs = link.receive(&f, now);
+        // A new link or an SABM reset can arrive while the driver is
+        // already busy. Announce RNR after the UA in that case.
+        if self.busy && link.state() == State::Connected {
+            evs.extend(link.set_busy(true, now));
+        }
         self.on_link_events(&key, evs).await;
+        // TEST, repeated DISC and other stateless exchanges can require a
+        // reply on this port without ever entering a connected state.
+        if self.links.get(&key).is_some_and(|l| l.state() == State::Disconnected) {
+            self.links.remove(&key);
+            self.link_port.remove(&key);
+        }
     }
 
     /// Sets the links busy when sessions fall behind, and clears them when
@@ -1257,6 +1280,11 @@ impl Driver {
                     received.push(data);
                 }
                 Event::Data { pid: PID_NONE, data } => {
+                    // A final CR may cross the goodbye before its ACK.
+                    // The link still handles ACKs and NET/ROM traffic.
+                    if self.closing.contains(key) {
+                        continue;
+                    }
                     if !self.direct.contains_key(key) {
                         self.start_direct(key);
                     }
@@ -1322,15 +1350,18 @@ impl Driver {
         self.spawn_session(t, user.clone(), "ax25", what);
     }
 
-    /// Text for `key`'s session; one that has gone ends the link.
+    /// A dropped receiver can still have writes ahead of its Close in
+    /// the command queue. Only Close or the abandonment sweep retires it.
     fn deliver_direct(&mut self, key: &LinkKey, data: Vec<u8>) {
         let Some((tx, _)) = self.direct.get(key) else { return };
+        self.deliver(tx, data);
+    }
+
+    fn deliver(&self, tx: &mpsc::UnboundedSender<Vec<u8>>, data: Vec<u8>) {
         let n = data.len();
         self.queued.fetch_add(n, Ordering::Relaxed);
         if tx.send(data).is_err() {
             self.queued.fetch_sub(n, Ordering::Relaxed);
-            self.direct.remove(key);
-            self.end_direct(key);
         }
     }
 
@@ -1361,11 +1392,52 @@ impl Driver {
         }
     }
 
+    // A NET/ROM request can still be waiting for its AX.25 link to open
+    // or its window to clear. Withdraw unsent copies on retry or completion.
+    // Leave transit packets and other calls on the same link alone.
+    fn discard_request(&mut self, circuit: u8, retry_via: Option<&Address>) {
+        let here = &self.node.call;
+        let mut idle = Vec::new();
+        for (key, link) in &mut self.links {
+            if &key.0 != here {
+                continue;
+            }
+            let removed = link.discard_pending(|pid, bytes| {
+                pid == PID_NETROM
+                    && Packet::decode(bytes).is_some_and(|p| {
+                        p.opcode == Opcode::ConnectRequest
+                            && &p.origin == here
+                            && p.index == circuit
+                    })
+            });
+            if removed
+                && retry_via != Some(&key.1)
+                && link.state() == State::AwaitingConnection
+                && link.backlog() == 0
+                && !self.connecting_links.contains_key(key)
+            {
+                idle.push(key.clone());
+            }
+        }
+        for key in idle {
+            self.links.remove(&key);
+            self.link_port.remove(&key);
+            self.netrom_links.remove(&key);
+        }
+    }
+
     async fn on_node(&mut self, outs: Vec<Out>) {
         let now = Instant::now();
         for o in outs {
             match o {
                 Out::Send { neighbor, packet } => {
+                    if !self.connecting.is_empty()
+                        && let Some(p) = Packet::decode(&packet)
+                        && p.opcode == Opcode::ConnectRequest
+                        && p.origin == self.node.call
+                    {
+                        self.discard_request(p.index, Some(&neighbor));
+                    }
                     let key: LinkKey = (self.node.call.clone(), neighbor.clone());
                     // A link already up stays where it is; a new one goes
                     // on the neighbor's port.
@@ -1398,20 +1470,13 @@ impl Driver {
                 }
                 Out::Connected { circuit } => {
                     if let Some((reply, t)) = self.connecting.remove(&circuit) {
+                        self.discard_request(circuit, None);
                         let _ = reply.send(Ok(t));
                     }
                 }
                 Out::Data { circuit, data } => {
                     if let Some((tx, _)) = self.circuits.get(&circuit) {
-                        let n = data.len();
-                        self.queued.fetch_add(n, Ordering::Relaxed);
-                        if tx.send(data).is_err() {
-                            // Its session has gone: close it (once).
-                            self.queued.fetch_sub(n, Ordering::Relaxed);
-                            self.circuits.remove(&circuit);
-                            let outs = self.node.close(circuit, now);
-                            Box::pin(self.on_node(outs)).await;
-                        }
+                        self.deliver(tx, data);
                     }
                 }
                 Out::Closed { circuit, reason } => {
@@ -1423,6 +1488,7 @@ impl Driver {
                     );
                     self.circuits.remove(&circuit);
                     if let Some((reply, _)) = self.connecting.remove(&circuit) {
+                        self.discard_request(circuit, None);
                         let _ = reply.send(Err(reason.to_string()));
                     }
                 }
@@ -1472,7 +1538,37 @@ impl Driver {
         self.close_abandoned_at(Instant::now()).await;
     }
 
+    // While opening, we hold the terminal ourselves. Only the oneshot
+    // receiver tells us whether anyone is still waiting for it.
+    async fn cancel_opens(&mut self, now: Instant) {
+        let cancelled: Vec<_> = self
+            .connecting
+            .iter()
+            .filter(|(_, (reply, _))| reply.is_closed())
+            .map(|(&c, _)| c)
+            .collect();
+        for c in cancelled {
+            let outs = self.node.abort(c, now);
+            self.on_node(outs).await;
+        }
+        let cancelled: Vec<_> = self
+            .connecting_links
+            .iter()
+            .filter(|(_, (reply, _))| reply.is_closed())
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in cancelled {
+            if self.netrom_links.contains(&key) {
+                self.connecting_links.remove(&key);
+                self.direct.remove(&key);
+            } else {
+                self.on_link_events(&key, vec![Event::Disconnected("connect cancelled")]).await;
+            }
+        }
+    }
+
     async fn close_abandoned_at(&mut self, now: Instant) {
+        self.cancel_opens(now).await;
         let gone: Vec<Chan> = self
             .circuits
             .iter()
@@ -1577,6 +1673,10 @@ impl Driver {
         reply: oneshot::Sender<Result<RadioTerminal, String>>,
         now: Instant,
     ) {
+        if reply.is_closed() {
+            return;
+        }
+        self.cancel_opens(now).await;
         let Some(idx) = self.port_names.iter().position(|p| p.eq_ignore_ascii_case(port)) else {
             // Saying which there are, since a user can't look them up.
             let names = self.port_names.join(", ");
@@ -1613,6 +1713,7 @@ impl Driver {
     async fn on_cmd(&mut self, cmd: Cmd) {
         let now = Instant::now();
         match cmd {
+            Cmd::Connect { reply, .. } if reply.is_closed() => {}
             Cmd::Connect { user, dest, reply } => match self.node.connect(&user, &dest, now) {
                 Ok((circuit, outs)) => {
                     let t = self.terminal(circuit, format!("netrom {dest}"));
@@ -2640,6 +2741,264 @@ mod tests {
         let mut f = frame(node, remote, Control::I { ns, nr, poll: false }, &packet.encode());
         f.pid = Some(PID_NETROM);
         f
+    }
+
+    #[tokio::test]
+    async fn lifecycle_duplicate_disc_does_not_reserve_the_old_port() {
+        let (node, caller) = (Address::parse("Q1ABC-7").unwrap(), Address::parse("Q3DEF").unwrap());
+        let (mut d, _cmds) = driver();
+        let peers = two_ports(&mut d).await;
+        let disc = Control::U { kind: Unnumbered::Disc, pf: true };
+        d.on_frame(0, frame(&node, &caller, sabm(), b"")).await;
+        d.on_frame(0, frame(&node, &caller, disc, b"")).await;
+        d.on_frame(0, frame(&node, &caller, disc, b"")).await;
+        let old = heard(&peers[0]).await;
+        assert_eq!(old.iter().filter(|f| is(Unnumbered::Ua)(f)).count(), 2);
+        assert!(old.iter().any(is(Unnumbered::Dm)));
+        d.on_frame(1, frame(&node, &caller, sabm(), b"")).await;
+        let got = heard(&peers[1]).await;
+        assert!(got.iter().any(is(Unnumbered::Ua)), "reconnect after repeated DISC: {got:?}");
+    }
+
+    #[tokio::test]
+    async fn lifecycle_late_input_preserves_the_ax25_goodbye() {
+        let (bbs, caller) = (Address::parse("Q1ABC").unwrap(), Address::parse("Q3DEF").unwrap());
+        let (mut d, mut cmds, peer) = direct(&caller).await;
+        let mut nr = 0;
+        d.on_frame(0, frame(&bbs, &caller, sabm(), b"")).await;
+        let _ = converse(&mut d, &mut cmds, &peer, (&bbs, &caller), &mut nr).await;
+        d.on_frame(0, frame(&bbs, &caller, Control::I { ns: 0, nr, poll: false }, b"B\r")).await;
+        let key = (bbs.clone(), caller.clone());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !d.direct[&key].0.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(cmds.len() >= 2);
+        // The frame wins the driver's select while final writes and Close are queued.
+        d.on_frame(0, frame(&bbs, &caller, Control::I { ns: 1, nr, poll: false }, b"\r")).await;
+        d.close_drained().await;
+        pump(&mut d, &mut cmds).await;
+        let got = heard(&peer).await;
+        assert!(
+            text(&got).0.contains("73!"),
+            "goodbye lost, DISC={}",
+            got.iter().any(is(Unnumbered::Disc))
+        );
+        assert!(!got.iter().any(is(Unnumbered::Disc)));
+    }
+
+    #[tokio::test]
+    async fn lifecycle_late_input_preserves_the_netrom_write() {
+        use ferrite_netrom::{Opcode, Packet};
+        let far = Address::parse("Q2XYZ-7").unwrap();
+        let (mut d, mut cmds, peer) = direct(&far).await;
+        let local = d.node.call.clone();
+        d.on_frame(0, frame(&local, &far, sabm(), b"")).await;
+        d.node.add_neighbor(&far, "QXYZ");
+        let (reply, wait) = oneshot::channel();
+        d.on_cmd(Cmd::Connect { user: Address::parse("Q3DEF").unwrap(), dest: far.clone(), reply })
+            .await;
+        let req = heard(&peer).await.into_iter().find_map(|f| Packet::decode(&f.info)).unwrap();
+        assert_eq!(req.opcode, Opcode::ConnectRequest);
+        let ack = Packet {
+            origin: far.clone(),
+            dest: local.clone(),
+            ttl: 9,
+            index: req.index,
+            id: req.id,
+            tx: 3,
+            rx: 4,
+            opcode: Opcode::ConnectAck,
+            flags: 0,
+            payload: vec![4],
+        };
+        let mut f = frame(&local, &far, Control::I { ns: 0, nr: 1, poll: false }, &ack.encode());
+        f.pid = Some(PID_NETROM);
+        d.on_frame(0, f).await;
+        let mut t =
+            tokio::time::timeout(Duration::from_secs(1), wait).await.unwrap().unwrap().unwrap();
+        t.write_bytes(b"last").await.unwrap();
+        drop(t);
+        assert!(cmds.len() >= 2);
+        let data = Packet { opcode: Opcode::Info, tx: 0, rx: 0, payload: vec![13], ..ack };
+        let mut f = frame(&local, &far, Control::I { ns: 1, nr: 1, poll: false }, &data.encode());
+        f.pid = Some(PID_NETROM);
+        d.on_frame(0, f).await;
+        pump(&mut d, &mut cmds).await;
+        let got: Vec<_> =
+            heard(&peer).await.into_iter().filter_map(|f| Packet::decode(&f.info)).collect();
+        assert!(
+            got.iter().any(|p| p.opcode == Opcode::Info && p.payload == b"last"),
+            "received {got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lifecycle_new_link_observes_existing_receiver_busy() {
+        let (node, caller) = (Address::parse("Q1ABC-7").unwrap(), Address::parse("Q3DEF").unwrap());
+        let (mut d, _cmds, peer) = direct(&caller).await;
+        d.queued.store(BUSY_HIGH + 1, Ordering::Relaxed);
+        d.check_busy().await;
+        assert!(d.busy);
+        let key = (node.clone(), caller.clone());
+        for _ in 0..2 {
+            // Both the initial connect and a reset clear the link's own busy flag.
+            d.on_frame(0, frame(&node, &caller, sabm(), b"")).await;
+            d.check_busy().await;
+            assert!(d.links[&key].busy(), "new link accepts input during receiver busy");
+            assert!(heard(&peer).await.iter().any(|f| matches!(
+                f.control,
+                Control::S { kind: ferrite_ax25::Supervisory::Rnr, .. }
+            )));
+        }
+        d.queued.store(0, Ordering::Relaxed);
+        d.check_busy().await;
+        assert!(!d.links[&key].busy());
+        assert!(
+            heard(&peer).await.iter().any(|f| matches!(
+                f.control,
+                Control::S { kind: ferrite_ax25::Supervisory::Rr, .. }
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn lifecycle_cancelled_ax25_open_stops_calling() {
+        let (bbs, far) = (Address::parse("Q1ABC").unwrap(), Address::parse("Q2XYZ").unwrap());
+        let (mut d, _cmds) = driver();
+        let peers = two_ports(&mut d).await;
+        let (reply, wait) = oneshot::channel();
+        let start = Instant::now();
+        d.open_link(bbs.clone(), "FIRST", far.clone(), reply, start).await;
+        let key = (bbs, far);
+        let timeout = start + Duration::from_secs(120);
+        while let Some(due) =
+            d.links.get(&key).and_then(Link::next_deadline).filter(|t| *t < timeout)
+        {
+            let events = d.links.get_mut(&key).unwrap().tick(due);
+            d.on_link_events(&key, events).await;
+        }
+        assert!(heard(&peers[0]).await.iter().any(is(Unnumbered::Sabm)));
+        drop(wait);
+        d.close_abandoned_at(timeout).await;
+        d.close_abandoned_at(timeout + ABANDON_GRACE).await;
+        if let Some(l) = d.links.get_mut(&key)
+            && let Some(due) = l.next_deadline()
+        {
+            let events = l.tick(due);
+            d.on_link_events(&key, events).await;
+        }
+        assert!(
+            !heard(&peers[0]).await.iter().any(is(Unnumbered::Sabm)),
+            "retried SABM after caller left"
+        );
+        let (reply, _wait) = oneshot::channel();
+        d.open_link(key.0, "SECOND", key.1, reply, Instant::now()).await;
+        assert!(heard(&peers[1]).await.iter().any(is(Unnumbered::Sabm)), "redial was blocked");
+    }
+
+    #[tokio::test]
+    async fn lifecycle_cancelled_netrom_open_stops_calling() {
+        let far = Address::parse("Q2XYZ-7").unwrap();
+        let (mut d, _cmds, _peer) = direct(&far).await;
+        d.node.add_neighbor(&far, "QXYZ");
+        let (reply, wait) = oneshot::channel();
+        d.on_cmd(Cmd::Connect { user: Address::parse("Q3DEF").unwrap(), dest: far, reply }).await;
+        let timeout = Instant::now() + Duration::from_secs(120);
+        while let Some(due) = d.node.next_deadline().filter(|t| *t <= timeout) {
+            let outs = d.node.tick(due);
+            d.on_node(outs).await;
+        }
+        drop(wait);
+        d.close_abandoned_at(timeout).await;
+        d.close_abandoned_at(timeout + ABANDON_GRACE).await;
+        assert!(d.node.next_deadline().is_none(), "left a circuit timer running");
+        assert!(d.links.is_empty(), "orphan link still trying to connect");
+        assert!(d.circuits.is_empty() && d.connecting.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_one_netrom_call_preserves_the_other_on_the_same_link() {
+        let far = Address::parse("Q2XYZ-7").unwrap();
+        let (mut d, _cmds, peer) = direct(&far).await;
+        d.node.add_neighbor(&far, "QXYZ");
+        let (first, cancel) = oneshot::channel();
+        let (second, _keep) = oneshot::channel();
+        for (call, reply) in [("Q3DEF", first), ("Q4GHI", second)] {
+            d.on_cmd(Cmd::Connect {
+                user: Address::parse(call).unwrap(),
+                dest: far.clone(),
+                reply,
+            })
+            .await;
+        }
+        // Neither request has gone on the wire while the common link is opening.
+        drop(cancel);
+        d.close_abandoned().await;
+        assert_eq!(d.connecting.len(), 1);
+        let ua = Control::U { kind: Unnumbered::Ua, pf: true };
+        d.on_frame(0, frame(&d.node.call.clone(), &far, ua, b"")).await;
+        let packets: Vec<_> =
+            heard(&peer).await.into_iter().filter_map(|f| Packet::decode(&f.info)).collect();
+        assert_eq!(packets.len(), 1, "unsent request survived cancellation");
+        assert_eq!(packets[0].opcode, Opcode::ConnectRequest);
+        let (_, user, _) =
+            ferrite_netrom::wire::parse_connect_request(&packets[0].payload).unwrap();
+        assert_eq!(user, Address::parse("Q4GHI").unwrap());
+    }
+
+    #[tokio::test]
+    async fn lifecycle_aged_neighbor_can_return_on_a_new_port() {
+        use ferrite_netrom::Nodes;
+        let (mut d, _cmds) = driver();
+        let peers = two_ports(&mut d).await;
+        let far = Address::parse("Q2XYZ-7").unwrap();
+        let nodes = Nodes { alias: "QXYZ".into(), entries: vec![] };
+        let mut broadcast = frame(
+            &Address::parse("NODES").unwrap(),
+            &far,
+            Control::U { kind: Unnumbered::Ui, pf: false },
+            &nodes.encode(),
+        );
+        broadcast.pid = Some(PID_NETROM);
+        d.on_frame(0, broadcast.clone()).await;
+        assert_eq!(d.node.route_to(&far), Some(far.clone()));
+        for _ in 0..20 {
+            d.broadcast().await;
+        }
+        assert!(d.node.route_to(&far).is_none());
+        d.on_frame(1, broadcast).await;
+        assert_eq!(d.node.route_to(&far), Some(far.clone()));
+        let (reply, _wait) = oneshot::channel();
+        d.on_cmd(Cmd::Connect { user: Address::parse("Q3DEF").unwrap(), dest: far, reply }).await;
+        let old = heard(&peers[0]).await.iter().any(is(Unnumbered::Sabm));
+        let new = heard(&peers[1]).await.iter().any(is(Unnumbered::Sabm));
+        assert_eq!((old, new), (false, true), "SABM on (expired port, newly heard port)");
+    }
+
+    #[tokio::test]
+    async fn lifecycle_text_during_drain_does_not_reopen_mailbox() {
+        let (bbs, caller) = (Address::parse("Q1ABC").unwrap(), Address::parse("Q3DEF").unwrap());
+        let (mut d, mut cmds, peer) = direct(&caller).await;
+        let mut nr = 0;
+        d.on_frame(0, frame(&bbs, &caller, sabm(), b"")).await;
+        let _ = converse(&mut d, &mut cmds, &peer, (&bbs, &caller), &mut nr).await;
+        d.on_frame(0, frame(&bbs, &caller, Control::I { ns: 0, nr, poll: false }, b"B\r")).await;
+        pump(&mut d, &mut cmds).await;
+        assert!(text(&heard(&peer).await).0.contains("73!"));
+        let key = (bbs.clone(), caller.clone());
+        assert!(!d.direct.contains_key(&key));
+        // Crossing the unacknowledged goodbye, one more CR arrives on the same link.
+        d.on_frame(0, frame(&bbs, &caller, Control::I { ns: 1, nr, poll: false }, b"\r")).await;
+        pump(&mut d, &mut cmds).await;
+        let after = text(&heard(&peer).await).0;
+        assert!(
+            !d.direct.contains_key(&key) && !after.contains("Hello"),
+            "mailbox restarted before DISC: {after:?}"
+        );
     }
 
     /// Two ports, each with a peer listening, and their names.

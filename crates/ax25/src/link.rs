@@ -403,6 +403,14 @@ impl Link {
             + self.pending.iter().map(|(_, d)| d.len()).sum::<usize>()
     }
 
+    /// Withdraw queued frames that have not yet been assigned a sequence
+    /// number. Frames already sent remain part of the link's ACK window.
+    pub fn discard_pending(&mut self, mut discard: impl FnMut(u8, &[u8]) -> bool) -> bool {
+        let before = self.pending.len();
+        self.pending.retain(|(pid, data)| !discard(*pid, data));
+        self.pending.len() != before
+    }
+
     fn outstanding(&self) -> u8 {
         self.vs.wrapping_sub(self.va) & 7
     }

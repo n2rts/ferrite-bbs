@@ -548,6 +548,12 @@ impl Node {
     pub fn abort(&mut self, circuit: Circuit, now: Instant) -> Vec<Out> {
         let timeout = self.params.timeout;
         let Some(c) = self.circuits.get_mut(&circuit) else { return vec![] };
+        // Before ConnectAck we have no remote circuit numbers. A DISC
+        // addressed to the placeholders would be for the wrong circuit.
+        if c.state == CState::Connecting {
+            self.circuits.remove(&circuit);
+            return vec![Out::Closed { circuit, reason: "connect cancelled" }];
+        }
         c.state = CState::Disconnecting;
         c.pending.clear();
         c.unacked.clear();
@@ -865,6 +871,16 @@ impl Node {
                 self.circuits.remove(&index);
                 out.push(Out::Closed { circuit: index, reason: "timed out" });
                 continue;
+            }
+            // Keep the same circuit numbers and retry budget, but a
+            // withdrawn first hop must not strand an unanswered call.
+            if c.state == CState::Connecting {
+                let Some(best) = self.table.get(&c.remote).and_then(|d| d.routes.first()) else {
+                    self.circuits.remove(&index);
+                    out.push(Out::Closed { circuit: index, reason: "no route to that node" });
+                    continue;
+                };
+                c.neighbor = best.neighbor.clone();
             }
             c.deadline = Some(now + timeout);
             let (remote, nb, ti, tid, id, user, state, vr) = (
@@ -1557,6 +1573,69 @@ mod tests {
             }
         }
         assert!(closed, "the retries end it");
+    }
+
+    #[test]
+    fn lifecycle_retry_uses_remaining_route_after_withdrawal() {
+        let mut x = Node::new(a("Q1ABC-7"), "A", Params::default());
+        let (dest, primary, backup) = (a("Q3DEF-7"), a("Q2XYZ-7"), a("Q4GHI-7"));
+        let advertise = |x: &mut Node, via: &Address, quality: u8| {
+            x.receive_nodes(
+                via,
+                &Nodes {
+                    alias: "VIA".into(),
+                    entries: vec![NodesEntry {
+                        dest: dest.clone(),
+                        alias: "DEST".into(),
+                        neighbor: dest.clone(),
+                        quality,
+                    }],
+                },
+            )
+        };
+        advertise(&mut x, &primary, 255);
+        advertise(&mut x, &backup, 240);
+        let now = Instant::now();
+        let (c, first) = x.connect(&a("Q5JKL"), &dest, now).unwrap();
+        assert!(matches!(&first[0], Out::Send {neighbor,..} if *neighbor == primary));
+        advertise(&mut x, &primary, 100);
+        assert_eq!(x.route_to(&dest), Some(backup.clone()));
+        let retry = x.tick(x.next_deadline().unwrap());
+        let Out::Send { neighbor, packet } = &retry[0] else { panic!("{retry:?}") };
+        assert_eq!(neighbor, &backup, "retried via a withdrawn route");
+        let Out::Send { packet: original, .. } = &first[0] else { unreachable!() };
+        assert_eq!(packet, original, "the retry must identify the same call");
+        assert_eq!(x.circuits[&c].neighbor, backup);
+    }
+
+    #[test]
+    fn pending_call_loses_its_only_route() {
+        let (mut x, y) = pair();
+        let (c, _) = x.connect(&a("Q3DEF"), &y.call, Instant::now()).unwrap();
+        for _ in 0..Params::default().obsolescence {
+            x.obsolesce();
+        }
+        assert!(x.route_to(&y.call).is_none());
+        assert_eq!(
+            x.tick(x.next_deadline().unwrap()),
+            vec![Out::Closed { circuit: c, reason: "no route to that node" }]
+        );
+        assert!(x.next_deadline().is_none());
+    }
+
+    #[test]
+    fn cancelled_call_ignores_a_late_acceptance_and_can_redial() {
+        let (mut x, mut y) = pair();
+        let now = Instant::now();
+        let (c, outs) = x.connect(&a("Q3DEF"), &y.call, now).unwrap();
+        let Out::Send { packet, .. } = &outs[0] else { panic!() };
+        let replies = y.receive(&x.call, packet, now);
+        let Out::Send { packet, .. } = &replies[0] else { panic!() };
+        assert_eq!(x.close(c, now), vec![Out::Closed { circuit: c, reason: "connect cancelled" }]);
+        let (next, _) = x.connect(&a("Q3DEF"), &y.call, now).unwrap();
+        assert!(x.receive(&y.call, packet, now).is_empty());
+        assert_eq!(x.circuits[&next].state, CState::Connecting);
+        assert_eq!(x.circuits.len(), 1);
     }
 
     /// F71: a neighbor's advertisement below the minimum quality drops its
