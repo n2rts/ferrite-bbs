@@ -335,13 +335,14 @@ impl Forwarder {
         partner: &str,
         caller: bool,
         summary: &mut Summary,
+        own: Option<i64>,
     ) -> io::Result<()> {
         // Transmitted, but not yet confirmed: the partner's next normal turn
         // says it got them. An abort, a dropped connection, or the session's
         // time limit leaves them queued, to be offered again (its BID check
         // stops a duplicate), and the log says so for each.
         let mut unconfirmed = Unconfirmed::new(partner);
-        let result = self.fbb_turns(t, partner, caller, summary, &mut unconfirmed.sent).await;
+        let result = self.fbb_turns(t, partner, caller, summary, &mut unconfirmed.sent, own).await;
         if let Err(e) = &result {
             unconfirmed.failed(e);
         }
@@ -355,6 +356,7 @@ impl Forwarder {
         caller: bool,
         summary: &mut Summary,
         unconfirmed: &mut Vec<(i64, String)>,
+        own: Option<i64>,
     ) -> io::Result<()> {
         // The last message id offered: the session pages through the queue.
         let mut after = 0;
@@ -362,8 +364,13 @@ impl Forwarder {
         let mut our_turn = caller;
         loop {
             if our_turn {
-                let offered =
-                    self.fbb_propose(t, partner, &mut after, summary, unconfirmed).await?;
+                // A receive-only session (`own` none) offers nothing.
+                let offered = match own {
+                    Some(by) => {
+                        self.fbb_propose(t, partner, &mut after, summary, unconfirmed, by).await?
+                    }
+                    None => false,
+                };
                 if !offered {
                     if their_ff {
                         t.write_text("FQ\n").await?;
@@ -418,13 +425,14 @@ impl Forwarder {
         after: &mut i64,
         summary: &mut Summary,
         unconfirmed: &mut Vec<(i64, String)>,
+        by: i64,
     ) -> io::Result<bool> {
         // Claimed before they're proposed: from here a withdrawal waits on
         // each one's outcome (see `Offers`).
         let (p, from) = (partner.to_string(), *after);
         let batch = self
             .store
-            .call(move |s| s.claim_offers(&p, from, BATCH as i64))
+            .call(move |s| s.claim_offers(&p, from, BATCH as i64, by))
             .await
             .map_err(io::Error::other)?
             .map_err(io::Error::other)?;

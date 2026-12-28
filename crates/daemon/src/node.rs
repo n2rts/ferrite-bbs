@@ -480,9 +480,26 @@ struct Driver {
     credits: HashMap<Chan, Credit>,
 }
 
-/// What one ended session keeps: its bytes, and its draining link or its
-/// closing circuit.
-type Kept = (usize, Option<LinkKey>, Option<u8>);
+/// What an ended session keeps, and where: in bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Kept {
+    /// A link disconnecting once its last data is acknowledged: all of it
+    /// is the session's.
+    Draining(LinkKey, usize),
+    /// A link that stays up after its session (it carries NET/ROM too):
+    /// only its text (PID 0xF0) is the session's.
+    Shared(LinkKey, usize),
+    /// A circuit closing once its last data is acknowledged.
+    Circuit(u8, usize),
+}
+
+impl Kept {
+    fn bytes(&self) -> usize {
+        match self {
+            Kept::Draining(_, n) | Kept::Shared(_, n) | Kept::Circuit(_, n) => *n,
+        }
+    }
+}
 
 /// A terminal's output allowance, as the driver keeps it. Dropped (the
 /// terminal gone, or its connection ended), it's closed: a writer waiting
@@ -1238,14 +1255,18 @@ impl Driver {
     /// What's kept for ended sessions: each draining link or closing
     /// circuit with data left, and its bytes; and the total.
     fn retained(&self) -> (Vec<Kept>, usize) {
-        let kept: Vec<Kept> = self
-            .closing
-            .iter()
-            .filter_map(|k| self.links.get(k).map(|l| (l.backlog(), Some(k.clone()), None)))
-            .chain(self.node.closing().into_iter().map(|(c, n)| (n, None, Some(c))))
-            .filter(|(n, _, _)| *n > 0)
-            .collect();
-        let total = kept.iter().map(|(n, _, _)| n).sum();
+        let mut kept = Vec::new();
+        for (key, link) in &self.links {
+            if self.closing.contains(key) {
+                kept.push(Kept::Draining(key.clone(), link.backlog()));
+            } else if !self.direct.contains_key(key) {
+                // No session on it now: text still on it is an ended one's.
+                kept.push(Kept::Shared(key.clone(), link.backlog_of(PID_NONE)));
+            }
+        }
+        kept.extend(self.node.closing().into_iter().map(|(c, n)| Kept::Circuit(c, n)));
+        kept.retain(|k| k.bytes() > 0);
+        let total = kept.iter().map(Kept::bytes).sum();
         (kept, total)
     }
 
@@ -1764,30 +1785,49 @@ impl Driver {
         if total <= RETAINED_BUDGET {
             return;
         }
-        kept.sort_by_key(|k| std::cmp::Reverse(k.0));
-        for (bytes, link, circuit) in kept {
+        kept.sort_by_key(|k| std::cmp::Reverse(k.bytes()));
+        for k in kept {
             if total <= RETAINED_BUDGET {
                 break;
             }
-            total -= bytes;
-            if let Some(key) = link {
-                tracing::warn!(
-                    event = "ax25.drain_over_budget", neighbor = %key.1, local = %key.0, bytes,
-                    "ax25: too much kept for ended sessions; disconnected with data left",
-                );
-                self.closing.remove(&key);
-                self.draining.remove(&key);
-                let evs = self.links.get_mut(&key).map(|l| l.disconnect(now)).unwrap_or_default();
-                self.on_link_events(&key, evs).await;
-            } else if let Some(circuit) = circuit {
-                tracing::warn!(
-                    event = "netrom.drain_over_budget",
-                    circuit,
-                    bytes,
-                    "netrom: too much kept for ended sessions; circuit cut off with data left",
-                );
-                let outs = self.node.abort(circuit, now);
-                self.on_node(outs).await;
+            match k {
+                Kept::Draining(key, bytes) => {
+                    total -= bytes;
+                    tracing::warn!(
+                        event = "ax25.drain_over_budget", neighbor = %key.1, local = %key.0, bytes,
+                        "ax25: too much kept for ended sessions; disconnected with data left",
+                    );
+                    self.closing.remove(&key);
+                    self.draining.remove(&key);
+                    let evs =
+                        self.links.get_mut(&key).map(|l| l.disconnect(now)).unwrap_or_default();
+                    self.on_link_events(&key, evs).await;
+                }
+                // The link carries NET/ROM too: only the ended session's
+                // text not yet sent goes; the link, its NET/ROM, and what's
+                // out awaiting acknowledgement (a window at most) stay.
+                Kept::Shared(key, before) => {
+                    let Some(link) = self.links.get_mut(&key) else { continue };
+                    link.discard_pending(|pid, _| pid == PID_NONE);
+                    let bytes = before - link.backlog_of(PID_NONE);
+                    total -= bytes;
+                    tracing::warn!(
+                        event = "ax25.ended_text_dropped", neighbor = %key.1, local = %key.0,
+                        bytes,
+                        "ax25: too much kept for ended sessions; their unsent text dropped",
+                    );
+                }
+                Kept::Circuit(circuit, bytes) => {
+                    total -= bytes;
+                    tracing::warn!(
+                        event = "netrom.drain_over_budget",
+                        circuit,
+                        bytes,
+                        "netrom: too much kept for ended sessions; circuit cut off with data left",
+                    );
+                    let outs = self.node.abort(circuit, now);
+                    self.on_node(outs).await;
+                }
             }
         }
     }
@@ -1990,8 +2030,16 @@ impl Driver {
             Chan::Circuit(c) => self.circuits.insert(*c, (tx, epoch)),
             Chan::Link(key) => self.direct.insert(key.clone(), (tx, epoch)),
         };
-        let room = Arc::new(Semaphore::new(OUTPUT_ALLOWANCE));
-        self.credits.insert(chan.clone(), Credit { room: room.clone(), epoch, owed: 0 });
+        // Text an ended session left on the link (one that stays up for
+        // NET/ROM) counts against this one until it's acknowledged: sessions
+        // one after another can't each add an allowance of their own.
+        let left = match &chan {
+            Chan::Link(key) => self.links.get(key).map_or(0, |l| l.backlog_of(PID_NONE)),
+            Chan::Circuit(_) => 0,
+        }
+        .min(OUTPUT_ALLOWANCE);
+        let room = Arc::new(Semaphore::new(OUTPUT_ALLOWANCE - left));
+        self.credits.insert(chan.clone(), Credit { room: room.clone(), epoch, owed: left });
         RadioTerminal {
             credit: room,
             chan,
@@ -4417,11 +4465,284 @@ mod tests {
         assert_eq!(d.closing.len(), 16);
     }
 
+    /// A direct mailbox session ends on a link that stays up for NET/ROM,
+    /// with text still unacknowledged (the peer busy): that text counts as
+    /// kept for an ended session, though the link isn't disconnecting.
+    #[tokio::test]
+    async fn text_left_on_a_shared_link_counts_as_kept() {
+        let far = Address::parse("Q3DEF").unwrap();
+        let (mut d, mut cmds, _peer) = direct(&far).await;
+        let node = d.node.call.clone();
+        let key = (node.clone(), far.clone());
+        d.on_frame(0, frame(&node, &far, sabm(), b"")).await;
+        d.on_frame(0, nr_ack(&node, &far, 0, 0)).await;
+        assert!(d.netrom_links.contains(&key));
+        let busy = Control::S { kind: ferrite_ax25::Supervisory::Rnr, nr: 0, pf: false };
+        d.on_frame(0, frame(&node, &far, busy, b"")).await;
+        d.on_frame(0, frame(&node, &far, Control::I { ns: 1, nr: 0, poll: false }, b"B\r")).await;
+        pump(&mut d, &mut cmds).await;
+        d.settle_credits();
+        d.close_drained().await;
+        assert!(!d.direct.contains_key(&key));
+        assert!(d.credits.is_empty());
+        let text = d.links[&key].backlog_of(PID_NONE);
+        let (_, retained) = d.retained();
+        assert_eq!(retained, text, "ended text on the shared link must be charged while pending");
+    }
+
+    /// Session after session on a busy shared link, each writing an
+    /// allowance and ending: each new one starts charged with what the last
+    /// left, so together they hold one allowance, not one each.
+    #[tokio::test]
+    async fn sessions_on_a_shared_link_share_one_allowance() {
+        let far = Address::parse("Q3DEF").unwrap();
+        let (mut d, mut cmds, _peer) = direct(&far).await;
+        let node = d.node.call.clone();
+        let key = (node.clone(), far.clone());
+        d.on_frame(0, frame(&node, &far, sabm(), b"")).await;
+        d.on_frame(0, nr_ack(&node, &far, 0, 0)).await;
+        let busy = Control::S { kind: ferrite_ax25::Supervisory::Rnr, nr: 0, pf: false };
+        d.on_frame(0, frame(&node, &far, busy, b"")).await;
+        for _ in 0..17 {
+            if !d.links.contains_key(&key) || d.closing.contains(&key) {
+                break;
+            }
+            let mut terminal = d.new_terminal(Chan::Link(key.clone()), "Q3DEF".into());
+            let data = "x".repeat(OUTPUT_ALLOWANCE);
+            let _ =
+                tokio::time::timeout(Duration::from_millis(300), terminal.write_text(&data)).await;
+            drop(terminal);
+            while let Ok(cmd) = cmds.try_recv() {
+                d.on_cmd(cmd).await;
+                d.settle_credits();
+            }
+            d.close_drained().await;
+        }
+        let text = d.links.get(&key).map_or(0, |l| l.backlog_of(PID_NONE));
+        assert!(text <= RETAINED_BUDGET, "{text} bytes remain, {} reported", d.retained().1);
+    }
+
+    /// Our call to a partner and its call to us cross: the call holds the
+    /// partner and an offer in flight. The incoming session is answered
+    /// receive-only, and touches neither the offer nor its outcome.
+    #[tokio::test]
+    async fn a_crossed_call_leaves_the_calling_sessions_offers_alone() {
+        use ferrite_store::{NewMessage, UserRecord};
+        let (mut d, _cmds) = driver();
+        let fwd = d.fwd.clone();
+        let _guard = fwd.sessions.begin("Q2XYZ").unwrap();
+        let id = fwd
+            .store
+            .call(|s| {
+                let id = s
+                    .transaction(|tx| {
+                        let u = tx.upsert_user(&UserRecord {
+                            login: "Q2XYZ".into(),
+                            ..Default::default()
+                        })?;
+                        tx.set_roles(u, "user,bbs")?;
+                        let id = tx.insert_message(&NewMessage {
+                            bid: Some("F10_Q1ABC".into()),
+                            kind: Some('B'),
+                            to_addr: Some("tech@ww".into()),
+                            from_addr: Some("q1abc@q1abc".into()),
+                            raw: b"Subject: F10\r\n\r\nData\r\n".to_vec(),
+                            origin: "test".into(),
+                            ..Default::default()
+                        })?;
+                        tx.queue_forward(id, "Q2XYZ")?;
+                        Ok(id)
+                    })
+                    .unwrap();
+                assert_eq!(s.claim_offers("Q2XYZ", 0, 1, 1).unwrap().len(), 1);
+                id
+            })
+            .await
+            .unwrap();
+        // The outgoing session still owns its proposal. The partner calls in and quits.
+        let mut incoming = d.terminal(7, "Q2XYZ".into());
+        d.on_node(vec![Out::Data { circuit: 7, data: b"FQ\r".to_vec() }]).await;
+        crate::forward::answer(&mut incoming, &fwd, "Q2XYZ", ferrite_mailbox::SID_B1).await;
+        let state = fwd.store.call(move |s| s.offer_state(id, "Q2XYZ").unwrap()).await.unwrap();
+        assert_eq!(
+            state.as_deref(),
+            Some("offered"),
+            "incoming SID released the outgoing session's live claim"
+        );
+    }
+
+    /// Over the budget, a shared link loses only the ended session's text
+    /// not yet sent: its NET/ROM frames stay, and so does the link.
+    #[tokio::test]
+    async fn the_budget_spares_net_rom_on_a_shared_link() {
+        let far = Address::parse("Q3DEF").unwrap();
+        let (mut d, _cmds, _peer) = direct(&far).await;
+        let node = d.node.call.clone();
+        let key = (node.clone(), far.clone());
+        d.on_frame(0, frame(&node, &far, sabm(), b"")).await;
+        d.on_frame(0, nr_ack(&node, &far, 0, 0)).await;
+        let busy = Control::S { kind: ferrite_ax25::Supervisory::Rnr, nr: 0, pf: false };
+        d.on_frame(0, frame(&node, &far, busy, b"")).await;
+        let now = Instant::now();
+        let link = d.links.get_mut(&key).unwrap();
+        link.send(PID_NETROM, &[7u8; 2000], now);
+        link.send(PID_NONE, &vec![b'X'; RETAINED_BUDGET + 4096], now);
+        d.keep_to_budget(now).await;
+        let link = &d.links[&key];
+        assert_eq!(link.backlog_of(PID_NETROM), 2000, "NET/ROM untouched");
+        assert_eq!(link.backlog_of(PID_NONE), 0, "the text, none of it sent, all dropped");
+        assert_eq!(link.state(), State::Connected, "the link stays up");
+        assert!(d.retained().1 <= RETAINED_BUDGET);
+    }
+
+    /// The charge a new session starts with for text left on its link comes
+    /// back once, as that text is acknowledged, however often it's settled.
+    #[tokio::test]
+    async fn text_left_on_a_link_is_charged_until_acknowledged() {
+        let far = Address::parse("Q3DEF").unwrap();
+        let (mut d, mut cmds, peer) = direct(&far).await;
+        let node = d.node.call.clone();
+        let key = (node.clone(), far.clone());
+        let chan = Chan::Link(key.clone());
+        d.on_frame(0, frame(&node, &far, sabm(), b"")).await;
+        let busy = Control::S { kind: ferrite_ax25::Supervisory::Rnr, nr: 0, pf: false };
+        d.on_frame(0, frame(&node, &far, busy, b"")).await;
+        d.links.get_mut(&key).unwrap().send(PID_NONE, &[b'X'; 1000], Instant::now());
+        let t = d.new_terminal(chan.clone(), "Q3DEF".into());
+        assert_eq!(d.credits[&chan].room.available_permits(), OUTPUT_ALLOWANCE - 1000);
+        // Ready again: the text goes, and is acknowledged.
+        let rr = |nr| Control::S { kind: ferrite_ax25::Supervisory::Rr, nr, pf: false };
+        d.on_frame(0, frame(&node, &far, rr(0), b"")).await;
+        let sent = text(&heard(&peer).await).1;
+        assert!(sent > 0);
+        d.on_frame(0, frame(&node, &far, rr(sent % 8), b"")).await;
+        d.settle_credits();
+        d.settle_credits();
+        assert_eq!(d.credits[&chan].room.available_permits(), OUTPUT_ALLOWANCE, "back, once");
+        assert_eq!(d.credits[&chan].owed, 0);
+        // The session ends: its allowance goes with it, nothing owed.
+        drop(t);
+        pump(&mut d, &mut cmds).await;
+        d.settle_credits();
+        assert!(!d.credits.contains_key(&chan));
+    }
+
     fn delayed_ua(local: &Address, remote: &Address, final_bit: bool) -> Frame {
         let mut reply =
             frame(local, remote, Control::U { kind: Unnumbered::Ua, pf: final_bit }, b"");
         reply.command = false;
         reply
+    }
+
+    /// F07: a B1 confirmation whose write waits on the store while the
+    /// session is cut off, its terminal dropped and its circuit number given
+    /// to a new one: the write still commits once, logged in the original
+    /// session with its BID, and nothing is logged unconfirmed. Ignored for
+    /// the ordinary run: it needs a process-wide log subscriber, which
+    /// another test here installs; CI runs it on its own.
+    #[tokio::test]
+    #[ignore = "uses a process-wide logging subscriber; run on its own"]
+    async fn a_late_confirmation_after_the_slot_is_reused_is_recorded_once() {
+        use ferrite_store::{NewMessage, Store, StoreHandle};
+        use tracing::Instrument;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("test.db");
+        let log = tmp.path().join("capture.log");
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(std::fs::File::create(&log).unwrap()))
+            .try_init()
+            .unwrap();
+        let (mut d, mut cmds) = driver();
+        let mut db = Store::open(&path).unwrap();
+        let id = db
+            .transaction(|tx| {
+                let id = tx.insert_message(&NewMessage {
+                    bid: Some("F07_Q1ABC".into()),
+                    kind: Some('B'),
+                    to_addr: Some("tech@ww".into()),
+                    from_addr: Some("q1abc@q1abc".into()),
+                    subject: Some("F07 test".into()),
+                    raw: b"Subject: F07 test\r\n\r\nData\r\n".to_vec(),
+                    origin: "test".into(),
+                    ..Default::default()
+                })?;
+                tx.queue_forward(id, "Q2XYZ")?;
+                Ok(id)
+            })
+            .unwrap();
+        Arc::get_mut(&mut d.fwd).unwrap().store = StoreHandle::spawn(db);
+        let fwd = d.fwd.clone();
+        let mut t = d.terminal(5, "first".into());
+        let epoch = t.epoch;
+        let input = |text: String| Out::Data { circuit: 5, data: text.into_bytes() };
+        d.on_node(vec![input(format!("{}\r>\rFS +\r", ferrite_mailbox::SID_B1))]).await;
+        let mut session = Box::pin(
+            fwd.call(&mut t, "Q2XYZ").instrument(ferrite_fwd::session_span("Q2XYZ", "out")),
+        );
+        let mut observed = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    r=&mut session => panic!("ended before peer confirmation: {r:?}"),
+                    c=cmds.recv() => {
+                        let Some(Cmd::Send{data,..})=c else {panic!("no payload")};
+                        let block=data.first()==Some(&1);
+                        observed.extend_from_slice(&data);
+                        if block {break;}
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(String::from_utf8_lossy(&observed).contains("F07_Q1ABC"));
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (ready, blocked) = tokio::sync::oneshot::channel();
+        fwd.store.call_later(move |_| {
+            ready.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        });
+        blocked.await.unwrap();
+        // The only outstanding read gets its complete confirmation. Poll to the store wait.
+        d.on_node(vec![input("FQ\r".into())]).await;
+        std::future::poll_fn(|cx| {
+            assert!(session.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let read_log = || std::fs::read_to_string(&log).unwrap();
+        assert!(!read_log().contains("forwarding.confirmed"));
+        drop(session);
+        d.on_node(vec![Out::Closed { circuit: 5, reason: "peer closed" }]).await;
+        drop(t);
+        let second = d.terminal(5, "second".into());
+        assert_ne!(epoch, second.epoch);
+        let stale = cmds.recv().await.unwrap();
+        assert!(matches!(stale, Cmd::Close { .. }));
+        d.on_cmd(stale).await;
+        let next = ferrite_fwd::session_span("Q3DEF", "out");
+        let _guard = next.enter();
+        release.send(()).unwrap();
+        fwd.store.call(|_| ()).await.unwrap();
+        assert!(d.current(&Chan::Circuit(5), second.epoch));
+        fwd.store.shutdown();
+        let reopened = Store::open_existing(&path).unwrap();
+        assert_eq!(reopened.offer_state(id, "Q2XYZ").unwrap().as_deref(), Some("sent"));
+        assert_eq!(reopened.message_queue(id).unwrap().len(), 1);
+        let logs = read_log();
+        let matches: Vec<_> = logs.lines().filter(|l| l.contains("forwarding.confirmed")).collect();
+        assert_eq!(matches.len(), 1, "{logs}");
+        let transmitted = logs.lines().find(|l| l.contains("forwarding.transmitted")).unwrap();
+        let token =
+            transmitted.split("session=").nth(1).unwrap().split_whitespace().next().unwrap();
+        assert!(
+            matches[0].contains(&format!("session={token} "))
+                && matches[0].contains("Q2XYZ")
+                && matches[0].contains("F07_Q1ABC"),
+            "{logs}"
+        );
+        assert!(!logs.contains("forwarding.unconfirmed"), "{logs}");
     }
 
     #[tokio::test]

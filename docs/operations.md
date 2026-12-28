@@ -116,7 +116,10 @@ session waits until the far end takes some, so a slow or busy station
 holds back only its own session. A session that ends leaves at most that
 much to finish sending, and what all ended sessions leave is held to
 256 KiB in all: past it, the largest is cut off
-(`ax25.drain_over_budget`, `netrom.drain_over_budget`). The `radio` line
+(`ax25.drain_over_budget`, `netrom.drain_over_budget`). On a link that
+also carries NET/ROM, which stays up after the session, the next session
+there starts with what the last one left counted against it, and only the
+unsent text is dropped, never the NET/ROM (`ax25.ended_text_dropped`). The `radio` line
 of `ferrite-bbs status` shows both totals.
 
 An input line over 4,096 bytes keeps its first 4,096, and the rest
@@ -174,6 +177,11 @@ password = "..."
 `telnet to host:port`, `NET/ROM to CALL-n`, or `waits to be called`. A
 telnet partner without a login gets a warning, and so does a `secrets.toml`
 beside the config that isn't named.
+
+A partner has one forwarding session with ferrite at a time. If it calls
+in while ferrite is calling it (the calls cross), the incoming session is
+answered, but only takes the partner's mail: ferrite's own call offers
+ferrite's, and owns what it has offered (`forwarding.crossed_call`).
 
 **TLS.** If you use `[tls]`, the daemon can't read `/etc/letsencrypt/live`.
 Have certbot copy the files to it on each renewal, with a deploy hook in

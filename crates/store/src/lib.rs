@@ -205,6 +205,9 @@ pub struct AreaCount {
 #[derive(Debug)]
 pub struct Store {
     conn: Connection,
+    /// The last forwarding session number given out
+    /// ([`next_offer_session`](Store::next_offer_session)).
+    offer_sessions: i64,
 }
 
 impl Store {
@@ -255,7 +258,7 @@ impl Store {
             )));
         }
         add_functions(&conn)?;
-        Ok(Self { conn })
+        Ok(Self { conn, offer_sessions: 0 })
     }
 
     /// An in-memory database, for tests.
@@ -269,7 +272,7 @@ impl Store {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         migrate(&mut conn)?;
         fill_msgids(&mut conn)?;
-        Ok(Self { conn })
+        Ok(Self { conn, offer_sessions: 0 })
     }
 
     /// Keeps an exact copy of the database beside it, named

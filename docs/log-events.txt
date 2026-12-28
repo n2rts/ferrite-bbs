@@ -31,6 +31,7 @@ aprs_is.receive_only_login
 ax25.data_after_end
 ax25.drain_abandoned
 ax25.drain_over_budget
+ax25.ended_text_dropped
 ax25.frame_from_another_port
 ax25.incoming_session
 ax25.late_answer_disconnected
@@ -93,6 +94,7 @@ forwarding.calling
 forwarding.confirmed
 forwarding.connect_failed
 forwarding.connected
+forwarding.crossed_call
 forwarding.declined
 forwarding.delivered_held_meanwhile
 forwarding.delivered_not_recorded

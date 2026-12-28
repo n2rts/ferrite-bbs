@@ -153,7 +153,9 @@ impl Forwarder {
         line
     }
 
-    /// We were called. The partner logged in and has sent its SID.
+    /// We were called. The partner logged in and has sent its SID. The
+    /// caller holds the partner's session ([`Sessions::begin`](crate::Sessions::begin)):
+    /// this one may offer it mail.
     pub async fn answer<T: Terminal>(
         &self,
         t: &mut T,
@@ -161,16 +163,31 @@ impl Forwarder {
         their_sid: &Sid,
     ) -> io::Result<Summary> {
         let offers = Offers::open(&self.store, partner).await?;
-        let result = self.answer_session(t, partner, their_sid).await;
+        let result = self.answer_session(t, partner, their_sid, Some(offers.by)).await;
         offers.close().await;
         result
     }
 
+    /// We were called by a partner already in session with us (our call to
+    /// it crossed its call to us): this one takes what it sends and offers
+    /// nothing. The other session owns the partner's queue, its offers and
+    /// their outcomes; this one touches none of them.
+    pub async fn answer_receive_only<T: Terminal>(
+        &self,
+        t: &mut T,
+        partner: &str,
+        their_sid: &Sid,
+    ) -> io::Result<Summary> {
+        self.answer_session(t, partner, their_sid, None).await
+    }
+
+    /// `own`: the session number its claims carry, or `None` to offer nothing.
     async fn answer_session<T: Terminal>(
         &self,
         t: &mut T,
         partner: &str,
         their_sid: &Sid,
+        own: Option<i64>,
     ) -> io::Result<Summary> {
         let b1 = t.binary() && their_sid.b1();
         tracing::info!(
@@ -180,24 +197,29 @@ impl Forwarder {
         if b1 {
             // The mailbox's prompt already went out with our SID; the caller
             // proposes straight after its own SID.
-            self.fbb_exchange(t, partner, false, &mut summary).await?;
+            self.fbb_exchange(t, partner, false, &mut summary, own).await?;
         } else {
             t.write_text(">\n").await?;
-            self.exchange(t, partner, false, &mut summary).await?;
+            self.exchange(t, partner, false, &mut summary, own).await?;
         }
         Ok(summary)
     }
 
     /// We called and are logged in. Reads the partner's SID and prompt, sends
-    /// ours, and sends first.
+    /// ours, and sends first. The caller holds the partner's session.
     pub async fn call<T: Terminal>(&self, t: &mut T, partner: &str) -> io::Result<Summary> {
         let offers = Offers::open(&self.store, partner).await?;
-        let result = self.call_session(t, partner).await;
+        let result = self.call_session(t, partner, offers.by).await;
         offers.close().await;
         result
     }
 
-    async fn call_session<T: Terminal>(&self, t: &mut T, partner: &str) -> io::Result<Summary> {
+    async fn call_session<T: Terminal>(
+        &self,
+        t: &mut T,
+        partner: &str,
+        own: i64,
+    ) -> io::Result<Summary> {
         let mut their_sid = None;
         loop {
             let Some(line) = read(t).await? else { return Err(closed()) };
@@ -225,11 +247,11 @@ impl Forwarder {
         t.write_text(&format!("{}\n", sid::ours_for(t.binary()))).await?;
         let mut summary = Summary::default();
         if b1 {
-            self.fbb_exchange(t, partner, true, &mut summary).await?;
+            self.fbb_exchange(t, partner, true, &mut summary, Some(own)).await?;
         } else {
             // The answering side prompts again once it has our SID.
             wait_prompt(t).await?;
-            self.exchange(t, partner, true, &mut summary).await?;
+            self.exchange(t, partner, true, &mut summary, Some(own)).await?;
         }
         Ok(summary)
     }
@@ -240,6 +262,7 @@ impl Forwarder {
         partner: &str,
         mut our_turn: bool,
         summary: &mut Summary,
+        own: Option<i64>,
     ) -> io::Result<()> {
         // Whether the partner sent anything in its last turn. The caller starts
         // without having heard from the partner, so it never ends the session
@@ -247,7 +270,10 @@ impl Forwarder {
         let mut heard = true;
         loop {
             if our_turn {
-                let sent = self.send_phase(t, partner, summary).await?;
+                let sent = match own {
+                    Some(by) => self.send_phase(t, partner, summary, by).await?,
+                    None => 0,
+                };
                 if sent == 0 && !heard {
                     t.write_text("*** Done\n").await?;
                     return Ok(());
@@ -272,6 +298,7 @@ impl Forwarder {
         t: &mut T,
         partner: &str,
         summary: &mut Summary,
+        by: i64,
     ) -> io::Result<usize> {
         // The keys first, then each message as it's offered: a long queue
         // isn't read into memory at once (F97).
@@ -289,7 +316,7 @@ impl Forwarder {
             // skipped.
             let Some(m) = self
                 .store
-                .call(move |s| s.claim_delivery(&key, i64::MAX))
+                .call(move |s| s.claim_offer(&key, by))
                 .await
                 .map_err(io::Error::other)?
                 .map_err(io::Error::other)?
@@ -709,18 +736,36 @@ pub(crate) fn closed() -> io::Error {
 struct Offers {
     store: StoreHandle,
     partner: String,
+    /// This session's number, on each row it claims: its end puts back
+    /// only those, so a cleanup that runs late can't take a later
+    /// session's offers.
+    by: i64,
     armed: bool,
 }
 
 impl Offers {
+    /// Starts a session that owns `partner`'s queue (the caller holds the
+    /// partner's session): any offers left in flight are a gone session's,
+    /// and go back now.
     async fn open(store: &StoreHandle, partner: &str) -> io::Result<Self> {
-        release_offers(store, partner).await?;
-        Ok(Offers { store: store.clone(), partner: partner.to_string(), armed: true })
+        let p = partner.to_string();
+        let by = store
+            .call(move |s| {
+                release_in(s, &p, None)?;
+                s.next_offer_session()
+            })
+            .await
+            .map_err(io::Error::other)?
+            .map_err(io::Error::other)?;
+        Ok(Offers { store: store.clone(), partner: partner.to_string(), by, armed: true })
     }
 
     async fn close(mut self) {
         self.armed = false;
-        if let Err(e) = release_offers(&self.store, &self.partner).await {
+        let (p, by) = (self.partner.clone(), self.by);
+        let released = self.store.call(move |s| release_in(s, &p, Some(by))).await;
+        if let Err(e) = released.map_err(io::Error::other).and_then(|r| r.map_err(io::Error::other))
+        {
             tracing::warn!(
                 event = "forwarding.release_failed", partner = %self.partner, error = %e,
                 "forwarding: unfinished offers not put back; the next session will",
@@ -735,9 +780,9 @@ impl Drop for Offers {
             return;
         }
         // Queued now, so it comes before anything the station does next.
-        let partner = std::mem::take(&mut self.partner);
+        let (partner, by) = (std::mem::take(&mut self.partner), self.by);
         self.store.call_later(move |s| {
-            if let Err(e) = release_in(s, &partner) {
+            if let Err(e) = release_in(s, &partner, Some(by)) {
                 tracing::warn!(
                     event = "forwarding.release_failed", %partner, error = %e,
                     "forwarding: unfinished offers not put back; the next session will",
@@ -747,21 +792,17 @@ impl Drop for Offers {
     }
 }
 
-async fn release_offers(store: &StoreHandle, partner: &str) -> io::Result<usize> {
-    let p = partner.to_string();
-    store
-        .call(move |s| release_in(s, &p))
-        .await
-        .map_err(io::Error::other)?
-        .map_err(io::Error::other)
-}
-
-/// Puts back `partner`'s unfinished offers, writing only if there are any.
-fn release_in(s: &mut ferrite_store::Store, partner: &str) -> ferrite_store::Result<usize> {
-    if !s.has_offered(partner)? {
+/// Puts back `partner`'s unfinished offers, those of session `by` or (`None`)
+/// all, writing only if there are any.
+fn release_in(
+    s: &mut ferrite_store::Store,
+    partner: &str,
+    by: Option<i64>,
+) -> ferrite_store::Result<usize> {
+    if !s.has_offered(partner, by)? {
         return Ok(0);
     }
-    s.transaction(|tx| tx.release_offers(Some(partner)))
+    s.transaction(|tx| tx.release_offers(Some(partner), by))
 }
 
 /// Messages transmitted that the partner hasn't confirmed yet, as

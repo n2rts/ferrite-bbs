@@ -342,4 +342,38 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ALTER TABLE forward_queue ADD COLUMN withdrawn_by TEXT
         CHECK (withdrawn_by IN ('stop', 'kill'));
     "#,
+    // 18: `refused`, a third reason: the sysop killed the last held copy, so
+    // what was in flight then isn't tried again, and no undone kill sends it.
+    // And `offered_by`, the forwarding session an `offered` row belongs to:
+    // only that session's end puts it back, so a late cleanup can't take a
+    // later session's offers.
+    r#"
+    CREATE TABLE forward_queue_18 (
+        message_id      INTEGER NOT NULL REFERENCES messages (id),
+        partner         TEXT NOT NULL,
+        recipient       TEXT NOT NULL DEFAULT '',
+        state           TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (state IN ('held', 'pending', 'offered', 'sent', 'rejected',
+                                         'deferred', 'declined', 'withdrawn')),
+        attempts        INTEGER NOT NULL DEFAULT 0,
+        updated_at      INTEGER NOT NULL,
+        next_attempt_at INTEGER,
+        unconfirmed     TEXT,
+        unconfirmed_at  INTEGER,
+        eligible_at     INTEGER,
+        withdrawn_by    TEXT CHECK (withdrawn_by IN ('stop', 'kill', 'refused')),
+        offered_by      INTEGER,
+        PRIMARY KEY (message_id, partner, recipient)
+    );
+    INSERT INTO forward_queue_18 (message_id, partner, recipient, state, attempts, updated_at,
+                                  next_attempt_at, unconfirmed, unconfirmed_at, eligible_at,
+                                  withdrawn_by)
+        SELECT message_id, partner, recipient, state, attempts, updated_at,
+               next_attempt_at, unconfirmed, unconfirmed_at, eligible_at, withdrawn_by
+        FROM forward_queue;
+    DROP TABLE forward_queue;
+    ALTER TABLE forward_queue_18 RENAME TO forward_queue;
+    CREATE INDEX forward_queue_partner ON forward_queue (partner, state);
+    CREATE INDEX forward_queue_due ON forward_queue (partner, state, next_attempt_at);
+    "#,
 ];

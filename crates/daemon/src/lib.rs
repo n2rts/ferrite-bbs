@@ -130,7 +130,7 @@ pub async fn run_until(
     // back in their queues (the partner's BID check stops a duplicate), or
     // withdrawn if that was asked for meanwhile.
     let released = store
-        .transaction(|tx| tx.release_offers(None))
+        .transaction(|tx| tx.release_offers(None, None))
         .context("putting back offers left in flight")?;
     if released > 0 {
         tracing::info!(

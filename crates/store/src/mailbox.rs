@@ -578,13 +578,15 @@ impl Store {
         )?)
     }
 
-    /// Whether a delivery to `partner` is in flight (`offered`): what
+    /// Whether a delivery to `partner` is in flight (`offered`), by forwarding
+    /// session `by`, or (`None`) by any: what
     /// [`release_offers`](Tx::release_offers) would put back. A read, so a
-    /// session with nothing to put back doesn't need to write to start.
-    pub fn has_offered(&self, partner: &str) -> Result<bool> {
+    /// session with nothing to put back doesn't need to write.
+    pub fn has_offered(&self, partner: &str, by: Option<i64>) -> Result<bool> {
         Ok(self.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM forward_queue WHERE partner = ?1 AND state = 'offered')",
-            [partner],
+            "SELECT EXISTS (SELECT 1 FROM forward_queue WHERE partner = ?1 AND state = 'offered'
+                            AND (?2 IS NULL OR offered_by = ?2))",
+            params![partner, by],
             |r| r.get(0),
         )?)
     }
@@ -657,11 +659,14 @@ impl Store {
     /// waits on the offer's outcome rather than taking it back
     /// ([`withdraw_unsent`](Tx::withdraw_unsent)). What the session doesn't
     /// finish, [`release_offers`](Tx::release_offers) puts back.
+    /// The session (`by`, [`next_offer_session`](Self::next_offer_session))
+    /// owns them until it finishes them or its end puts them back.
     pub fn claim_offers(
         &mut self,
         partner: &str,
         after_id: i64,
         limit: i64,
+        by: i64,
     ) -> Result<Vec<QueuedMessage>> {
         let batch = self.queued(partner, None, after_id, limit)?;
         if batch.is_empty() {
@@ -670,20 +675,48 @@ impl Store {
         let claimed = self.transaction(|tx| {
             let mut claimed = Vec::with_capacity(batch.len());
             for m in &batch {
-                claimed.push(
-                    tx.tx.execute(
-                        "UPDATE forward_queue SET state = 'offered',
-                                updated_at = CAST(strftime('%s', 'now') AS INTEGER)
-                         WHERE message_id = ?1 AND partner = ?2
-                           AND recipient = COALESCE(?3, '')
-                           AND state IN ('pending', 'deferred')",
-                        params![m.message_id, m.partner, m.recipient],
-                    )? == 1,
-                );
+                claimed.push(tx.claim_row(m.message_id, &m.partner, m.recipient.as_deref(), by)?);
             }
             Ok(claimed)
         })?;
         Ok(batch.into_iter().zip(claimed).filter_map(|(m, c)| c.then_some(m)).collect())
+    }
+
+    /// Claims one delivery for forwarding session `by`, as
+    /// [`claim_offers`](Self::claim_offers) does: `None` if it isn't waiting
+    /// any more (withdrawn, held, gone).
+    pub fn claim_offer(&mut self, key: &QueueKey, by: i64) -> Result<Option<QueuedMessage>> {
+        let claimed = self.transaction(|tx| {
+            tx.claim_row(key.message_id, &key.partner, key.recipient.as_deref(), by)
+        })?;
+        if !claimed {
+            return Ok(None);
+        }
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT q.message_id, q.partner, q.attempts, q.updated_at, m.bid, m.kind,
+                        m.to_addr, m.from_addr, m.subject, m.raw, m.received_at,
+                        NULLIF(q.recipient, ''), q.eligible_at
+                 FROM forward_queue q JOIN messages m ON m.id = q.message_id
+                 WHERE q.message_id = ?1 AND q.partner = ?2 AND q.recipient = ?3",
+                params![key.message_id, key.partner, key.column()],
+                queued_message,
+            )
+            .optional()?)
+    }
+
+    /// A number for a new forwarding session's claims, never one in use:
+    /// above every one in the queue, and above every one given out since
+    /// the store opened.
+    pub fn next_offer_session(&mut self) -> Result<i64> {
+        let most: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(offered_by), 0) FROM forward_queue",
+            [],
+            |r| r.get(0),
+        )?;
+        self.offer_sessions = self.offer_sessions.max(most) + 1;
+        Ok(self.offer_sessions)
     }
 
     /// One delivery with its message, if it's still waiting.
@@ -1330,21 +1363,42 @@ impl Tx<'_> {
     /// Offers to BBS partners that were in flight and never finished (the
     /// session ended without an answer, or the station stopped): back in
     /// the queue, held if the message is held now, or withdrawn if that was
-    /// asked for meanwhile. Each partner's, or (`None`) every one's; SMTP
-    /// keeps its own (an `offered` email's outcome is unknown, for the
-    /// sysop). Returns how many.
-    pub fn release_offers(&self, partner: Option<&str>) -> Result<usize> {
+    /// asked for meanwhile. Those of forwarding session `by` (its end), or
+    /// (`None`) of every session: at startup, or as a partner's session
+    /// starts, which holds the partner to itself, so any left are a gone
+    /// session's. Each partner's, or (`None`) every one's; SMTP keeps its
+    /// own (an `offered` email's outcome is unknown, for the sysop). Returns
+    /// how many.
+    pub fn release_offers(&self, partner: Option<&str>, by: Option<i64>) -> Result<usize> {
         Ok(self.tx.execute(
             &format!(
                 "UPDATE forward_queue SET
                         state = CASE WHEN withdrawn_by IS NOT NULL THEN 'withdrawn'
                                      ELSE {WAITING_STATE} END,
+                        offered_by = NULL,
                         updated_at = CAST(strftime('%s', 'now') AS INTEGER)
                  WHERE state = 'offered' AND partner <> '{SMTP}'
-                   AND (?1 IS NULL OR partner = ?1)"
+                   AND (?1 IS NULL OR partner = ?1) AND (?2 IS NULL OR offered_by = ?2)"
             ),
-            [partner],
+            params![partner, by],
         )?)
+    }
+
+    /// Claims one waiting delivery for forwarding session `by`.
+    fn claim_row(
+        &self,
+        message_id: i64,
+        partner: &str,
+        recipient: Option<&str>,
+        by: i64,
+    ) -> Result<bool> {
+        Ok(self.tx.execute(
+            "UPDATE forward_queue SET state = 'offered', offered_by = ?4,
+                    updated_at = CAST(strftime('%s', 'now') AS INTEGER)
+             WHERE message_id = ?1 AND partner = ?2 AND recipient = COALESCE(?3, '')
+               AND state IN ('pending', 'deferred')",
+            params![message_id, partner, recipient, by],
+        )? == 1)
     }
 
     /// Undoes a kill: the filing is live again, under the area's next
@@ -1802,7 +1856,7 @@ impl Tx<'_> {
                     &format!(
                         "UPDATE forward_queue SET
                                 state = CASE WHEN {HELD} THEN 'held' ELSE 'pending' END,
-                                withdrawn_by = NULL, next_attempt_at = NULL,
+                                withdrawn_by = NULL, offered_by = NULL, next_attempt_at = NULL,
                                 updated_at = CAST(strftime('%s', 'now') AS INTEGER),
                                 eligible_at = CASE WHEN {HELD} THEN NULL
                                               ELSE CAST(strftime('%s', 'now') AS INTEGER) END
@@ -2034,6 +2088,15 @@ impl Tx<'_> {
                 "DELETE FROM forward_queue WHERE message_id = ?1 AND state = 'held'",
                 [message_id],
             )?;
+            // In flight as the sysop refuses it: if that offer doesn't go
+            // through, it's withdrawn, for good (a sender's stop stands as it
+            // is). One that goes through went.
+            self.tx.execute(
+                "UPDATE forward_queue SET withdrawn_by = 'refused'
+                 WHERE message_id = ?1 AND state = 'offered'
+                   AND (withdrawn_by IS NULL OR withdrawn_by = 'kill')",
+                [message_id],
+            )?;
         } else {
             self.tx.execute(
                 "UPDATE forward_queue SET state = 'pending', next_attempt_at = NULL,
@@ -2203,7 +2266,7 @@ mod tests {
     fn a_stop_in_flight_waits_on_the_offer() {
         let (mut s, _, area) = setup();
         s.transaction(|tx| (1..=4).try_for_each(|id| tx.queue_forward(id, "Q2XYZ"))).unwrap();
-        assert_eq!(s.claim_offers("Q2XYZ", 0, 10).unwrap().len(), 4);
+        assert_eq!(s.claim_offers("Q2XYZ", 0, 10, 1).unwrap().len(), 4);
         let w = s.transaction(|tx| tx.withdraw_unsent(1)).unwrap();
         assert_eq!(w.in_flight, ["Q2XYZ"]);
         assert!(w.stopped.is_empty());
@@ -2214,7 +2277,7 @@ mod tests {
             tx.unkill(area, 3)?;
             tx.set_offer_state(1, "Q2XYZ", "sent")?;
             tx.set_offer_state(2, "Q2XYZ", "deferred")?;
-            tx.release_offers(Some("Q2XYZ"))
+            tx.release_offers(Some("Q2XYZ"), None)
         })
         .unwrap();
         assert_eq!(state(&s, 1), "sent", "it went: recorded as it happened");
@@ -2223,8 +2286,119 @@ mod tests {
         assert_eq!(state(&s, 4), "pending", "never finished, not stopped: back in the queue");
         // What's withdrawn isn't claimed again.
         let next: Vec<i64> =
-            s.claim_offers("Q2XYZ", 0, 10).unwrap().iter().map(|m| m.message_id).collect();
+            s.claim_offers("Q2XYZ", 0, 10, 1).unwrap().iter().map(|m| m.message_id).collect();
         assert_eq!(next, [4]);
+    }
+
+    /// The sysop holds each of three messages in flight and kills its last
+    /// held copy: the one confirmed stays sent; the one deferred and the
+    /// one never finished (put back as at a restart) are withdrawn, not
+    /// offered again.
+    #[test]
+    fn killing_the_last_held_copy_stops_what_is_in_flight() {
+        let (mut s, _, area) = setup();
+        s.transaction(|tx| (1..=3).try_for_each(|id| tx.queue_forward(id, "Q2XYZ"))).unwrap();
+        assert_eq!(s.claim_offers("Q2XYZ", 0, 10, 1).unwrap().len(), 3);
+        s.transaction(|tx| {
+            for uid in 1..=3 {
+                assert!(tx.set_hold(area, uid, Some(&Hold::Manual))?);
+                assert!(tx.kill(area, uid)?);
+            }
+            tx.set_offer_state(1, "Q2XYZ", "sent")?;
+            tx.set_offer_state(2, "Q2XYZ", "deferred")?;
+            tx.release_offers(Some("Q2XYZ"), None)
+        })
+        .unwrap();
+        assert_eq!(state(&s, 1), "sent", "a confirmed delivery stays sent");
+        let due = s
+            .forward_queue("Q2XYZ", 10)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.message_id)
+            .collect::<Vec<_>>();
+        assert!(due.is_empty(), "killed held messages became eligible again: {due:?}");
+        assert_eq!(state(&s, 2), "withdrawn");
+        assert_eq!(state(&s, 3), "withdrawn");
+    }
+
+    /// A refusal is final: undoing the kill of another filing of the same
+    /// message (one that wasn't held) doesn't send what was refused, and a
+    /// sender's stop already asked for stays as it was.
+    #[test]
+    fn a_refusal_outlasts_an_undone_kill_and_keeps_a_stop() {
+        let (mut s, _, area) = setup();
+        let other =
+            s.transaction(|tx| tx.ensure_area("other", None, AreaKind::Public, true)).unwrap();
+        let second = s
+            .transaction(|tx| {
+                tx.queue_forward(1, "Q2XYZ")?;
+                tx.queue_forward(2, "Q2XYZ")?;
+                tx.add_to_area(1, other, None)
+            })
+            .unwrap();
+        assert_eq!(s.claim_offers("Q2XYZ", 0, 10, 1).unwrap().len(), 2);
+        s.transaction(|tx| {
+            // 1: filed twice; the plain copy killed, then the held one.
+            tx.kill(other, second)?;
+            tx.set_hold(area, 1, Some(&Hold::Manual))?;
+            tx.kill(area, 1)?;
+            tx.unkill(other, second)?;
+            // 2: its sender stopped it, then the sysop refused it.
+            tx.withdraw_unsent(2)?;
+            tx.set_hold(area, 2, Some(&Hold::Manual))?;
+            tx.kill(area, 2)?;
+            tx.release_offers(Some("Q2XYZ"), None)
+        })
+        .unwrap();
+        assert_eq!(state(&s, 1), "withdrawn", "the undone kill didn't lift the refusal");
+        let by: Option<String> = s
+            .conn
+            .query_row("SELECT withdrawn_by FROM forward_queue WHERE message_id = 2", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(by.as_deref(), Some("stop"), "the sender's stop stands as it was");
+    }
+
+    /// The same for email in flight: refused, and the attempt deferred, it's
+    /// withdrawn.
+    #[test]
+    fn a_refusal_stops_an_email_in_flight() {
+        let (mut s, _, area) = setup();
+        let key = QueueKey::new(1, "SMTP", Some("q3def@example.org"));
+        s.transaction(|tx| tx.queue_delivery(1, "SMTP", Some("q3def@example.org"), false)).unwrap();
+        assert!(s.claim_delivery(&key, i64::MAX).unwrap().is_some());
+        s.transaction(|tx| {
+            tx.set_hold(area, 1, Some(&Hold::Manual))?;
+            tx.kill(area, 1)?;
+            tx.finish_delivery(&key, "deferred", Some(4_000_000_000))
+        })
+        .unwrap();
+        assert_eq!(s.delivery_state(&key).unwrap().as_deref(), Some("withdrawn"));
+    }
+
+    /// Each forwarding session's end puts back its own offers only: a
+    /// cleanup that runs late (a session cut off) can't take a later
+    /// session's live ones. A session starting puts back any (it holds its
+    /// partner, so any left are a gone session's), as a restart does.
+    #[test]
+    fn a_sessions_end_puts_back_only_its_own_offers() {
+        let (mut s, _, _) = setup();
+        s.transaction(|tx| (1..=2).try_for_each(|id| tx.queue_forward(id, "Q2XYZ"))).unwrap();
+        let (old, new) = (s.next_offer_session().unwrap(), s.next_offer_session().unwrap());
+        assert_ne!(old, new);
+        assert_eq!(s.claim_offers("Q2XYZ", 0, 1, old).unwrap().len(), 1);
+        assert_eq!(s.claim_offers("Q2XYZ", 1, 1, new).unwrap().len(), 1);
+        assert!(s.has_offered("Q2XYZ", Some(old)).unwrap());
+        assert_eq!(s.transaction(|tx| tx.release_offers(Some("Q2XYZ"), Some(old))).unwrap(), 1);
+        assert_eq!(state(&s, 1), "pending");
+        assert_eq!(state(&s, 2), "offered", "the later session's offer is still its own");
+        assert!(!s.has_offered("Q2XYZ", Some(old)).unwrap());
+        assert_eq!(s.transaction(|tx| tx.release_offers(Some("Q2XYZ"), None)).unwrap(), 1);
+        assert_eq!(state(&s, 2), "pending");
+        // Numbers given out later are never one still in the queue.
+        let n = s.next_offer_session().unwrap();
+        assert!(n > new);
     }
 
     fn read_uids(s: &Store, user: i64, area: i64) -> Vec<i64> {

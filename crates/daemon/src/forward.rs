@@ -42,11 +42,25 @@ async fn answer_in_session<T: Terminal>(t: &mut T, fwd: &Forwarder, login: &str,
         return;
     };
     // In session meanwhile, so the scheduler doesn't call it too. If we're
-    // calling it already, it's still answered.
-    let _in_session = fwd.sessions.begin(login);
+    // calling it already (the calls crossed), it's still answered, but only
+    // to take what it sends: that call owns the partner's queue.
+    let in_session = fwd.sessions.begin(login);
+    if in_session.is_none() {
+        tracing::info!(
+            event = "forwarding.crossed_call", partner = %login,
+            "forwarding: called while calling it; taking its mail, offering none",
+        );
+    }
     // As long as a call may take: while it lasts, the partner isn't called.
     let limit = *fwd.session_limit.get();
-    let result = match tokio::time::timeout(limit, fwd.answer(t, login, &sid)).await {
+    let session = async {
+        if in_session.is_some() {
+            fwd.answer(t, login, &sid).await
+        } else {
+            fwd.answer_receive_only(t, login, &sid).await
+        }
+    };
+    let result = match tokio::time::timeout(limit, session).await {
         Ok(r) => r,
         Err(_) => Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,

@@ -1510,7 +1510,7 @@ async fn ks_stops_every_copy_of_a_send() {
 async fn ks_says_when_a_message_is_in_flight() {
     let (cx, store) = context(vec![]);
     session(&cx, &["q3def", "secret-3", "SB tech@ww", "Going now", "body", "/EX", "B"]).await;
-    let claimed = store.call(|s| s.claim_offers("Q2XYZ", 0, 10)).await.unwrap().unwrap();
+    let claimed = store.call(|s| s.claim_offers("Q2XYZ", 0, 10, 1)).await.unwrap().unwrap();
     let n = claimed[0].message_id;
     let (_, out) = session(&cx, &["q3def", "secret-3", &format!("KS {n}"), "B"]).await;
     assert!(
@@ -1518,7 +1518,11 @@ async fn ks_says_when_a_message_is_in_flight() {
             && !out.contains("won't go to"),
         "{out}"
     );
-    store.call(|s| s.transaction(|tx| tx.release_offers(Some("Q2XYZ")))).await.unwrap().unwrap();
+    store
+        .call(|s| s.transaction(|tx| tx.release_offers(Some("Q2XYZ"), None)))
+        .await
+        .unwrap()
+        .unwrap();
     let state = store.call(move |s| s.offer_state(n, "Q2XYZ")).await.unwrap().unwrap();
     assert_eq!(state.as_deref(), Some("withdrawn"), "it didn't go, so it's withdrawn");
 }
