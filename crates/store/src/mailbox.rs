@@ -1992,6 +1992,7 @@ impl Tx<'_> {
                                      WHEN withdrawn_by IS NOT NULL THEN 'withdrawn'
                                      WHEN {HELD} THEN 'held'
                                      ELSE ?3 END,
+                        offered_by = NULL,
                         withdrawn_by = CASE WHEN ?3 IN ('deferred', 'pending')
                                             THEN withdrawn_by END,
                         attempts = attempts + CASE WHEN ?3 = 'deferred' THEN 1 ELSE 0 END,
@@ -2034,6 +2035,7 @@ impl Tx<'_> {
                                      WHEN withdrawn_by IS NOT NULL THEN 'withdrawn'
                                      WHEN {HELD} THEN 'held'
                                      ELSE ?4 END,
+                        offered_by = NULL,
                         withdrawn_by = CASE WHEN ?4 IN ('deferred', 'pending')
                                             THEN withdrawn_by END,
                         attempts = attempts + CASE WHEN ?4 = 'deferred' THEN 1 ELSE 0 END,
@@ -2281,6 +2283,11 @@ mod tests {
         })
         .unwrap();
         assert_eq!(state(&s, 1), "sent", "it went: recorded as it happened");
+        let owners: i64 = s
+            .conn
+            .query_row("SELECT COUNT(offered_by) FROM forward_queue", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(owners, 0, "only an offer in flight has an owning session");
         assert_eq!(state(&s, 2), "withdrawn", "deferred after the stop");
         assert_eq!(state(&s, 3), "withdrawn", "never finished; the KU didn't lift the stop");
         assert_eq!(state(&s, 4), "pending", "never finished, not stopped: back in the queue");
