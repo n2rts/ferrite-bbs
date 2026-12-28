@@ -108,6 +108,7 @@ of value gets a row here first.
 | `neighbor` | callsign | An AX.25 or NET/ROM neighbor |
 | `call` | callsign | Our own callsign, as sent somewhere (APRS-IS) |
 | `node` | callsign | A NET/ROM node |
+| `called` | callsign | The NET/ROM node a call of ours was placed to, beside a `node` that answered |
 | `alias` | string | A NET/ROM alias |
 | `circuit` | number | A NET/ROM circuit |
 | `port` | string | An AXIP port, by its name in the config |

@@ -130,6 +130,13 @@ pub enum Out {
         circuit: Circuit,
         reason: &'static str,
     },
+    /// A Connect Ack with a call's numbers (live, or given up lately) from
+    /// another call than the one called: ignored, said for the log.
+    StrayAck {
+        circuit: Circuit,
+        from: Address,
+        called: Address,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,11 +195,15 @@ struct Cancelled {
     until: Instant,
 }
 
-/// Whether a Connect Ack from `origin` answers a call to `remote`: from the
-/// call asked for, or from one with the same base (the node hosting it;
-/// see [`Node::claim`]), whichever neighbor it came through.
+/// Whether a Connect Ack from `origin` answers a call to `remote`, whether
+/// it accepts or refuses: only from the call asked for, SSID and all,
+/// whichever neighbor it came through. Every peer seen answers so (JNOS
+/// 2.0, and LinBPQ 6.0.26.1 for a BBS it hosts, which sends from the
+/// node's call only after the ack: [`Node::claim`] takes that up on the
+/// open circuit). A peer found to answer from another call would get an
+/// explicit exception, not a looser rule.
 fn answers_for(origin: &Address, remote: &Address) -> bool {
-    origin == remote || origin.call() == remote.call()
+    origin == remote
 }
 
 #[derive(Debug)]
@@ -747,6 +758,26 @@ impl Node {
                     // has a circuit for it now, so it's told to let go, with
                     // the numbers the ack gave.
                     self.cancelled.retain(|k| k.until > now);
+                    // The call's numbers, but from another call: said, and
+                    // left alone.
+                    let called = self
+                        .circuits
+                        .get(&p.index)
+                        .filter(|c| c.id == p.id && c.state == CState::Connecting)
+                        .map(|c| &c.remote)
+                        .or_else(|| {
+                            let k =
+                                self.cancelled.iter().find(|k| k.index == p.index && k.id == p.id);
+                            k.map(|k| &k.remote)
+                        });
+                    if let Some(called) = called.filter(|c| !answers_for(&p.origin, c)) {
+                        out.push(Out::StrayAck {
+                            circuit: p.index,
+                            from: p.origin.clone(),
+                            called: called.clone(),
+                        });
+                        return out;
+                    }
                     let late = self.cancelled.iter().any(|k| {
                         k.index == p.index && k.id == p.id && answers_for(&p.origin, &k.remote)
                     });
@@ -1749,7 +1780,40 @@ mod tests {
         let mut unrelated = Packet::decode(ack).unwrap();
         unrelated.origin = a("Q4GHI-7");
         let unexpected = x.receive(&y.call, &unrelated.encode(), now);
-        assert!(unexpected.is_empty(), "sent DISC for another origin: {unexpected:?}");
+        assert!(
+            !unexpected.iter().any(|o| matches!(o, Out::Send { .. })),
+            "sent DISC for another origin: {unexpected:?}"
+        );
+        assert_eq!(first_packet(&x.receive(&y.call, ack, now)).opcode, Opcode::DisconnectRequest);
+    }
+
+    /// A Connect Ack with the call's numbers from another SSID of the node
+    /// called (Q2XYZ-9 for Q2XYZ-7): not the answer, whether it accepts,
+    /// refuses, or comes after the call was given up. Said, and ignored;
+    /// the exact call's answer still counts.
+    #[test]
+    fn a_connect_ack_counts_only_from_the_exact_call() {
+        let (mut x, mut y) = pair();
+        let now = Instant::now();
+        let (c, req) = x.connect(&a("Q3DEF"), &y.call, now).unwrap();
+        let Out::Send { packet, .. } = &req[0] else { panic!() };
+        let answer = y.receive(&x.call, packet, now);
+        let Out::Send { packet: ack, .. } = &answer[0] else { panic!() };
+        let other_ssid = |flags: u8| {
+            let mut p = Packet::decode(ack).unwrap();
+            p.origin = a("Q2XYZ-9");
+            p.flags = flags;
+            p.encode()
+        };
+        let stray = Out::StrayAck { circuit: c, from: a("Q2XYZ-9"), called: y.call.clone() };
+        // Accepting, and refusing: neither, and the call goes on.
+        assert_eq!(x.receive(&y.call, &other_ssid(0), now), std::slice::from_ref(&stray));
+        assert_eq!(x.receive(&y.call, &other_ssid(wire::CHOKE), now), std::slice::from_ref(&stray));
+        assert_eq!(x.circuits[&c].state, CState::Connecting);
+        // Given up, a late one from the other SSID gets no disconnect.
+        x.close(c, now);
+        assert_eq!(x.receive(&y.call, &other_ssid(0), now), [stray]);
+        // The exact call's late answer still does.
         assert_eq!(first_packet(&x.receive(&y.call, ack, now)).opcode, Opcode::DisconnectRequest);
     }
 

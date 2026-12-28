@@ -1709,6 +1709,10 @@ impl Driver {
                         self.deliver(tx, data);
                     }
                 }
+                Out::StrayAck { circuit, from, called } => tracing::debug!(
+                    event = "netrom.stray_connect_ack", circuit, node = %from, called = %called,
+                    "netrom: connect ack from another call than the one called; ignored",
+                ),
                 Out::Closed { circuit, reason } => {
                     tracing::info!(
                         event = "netrom.circuit_closed",
