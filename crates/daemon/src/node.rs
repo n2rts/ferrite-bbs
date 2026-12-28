@@ -534,6 +534,15 @@ fn parse_routes(text: &str) -> Option<SavedTable> {
 /// own close, already queued, to be handled before the driver closes for it.
 const ABANDON_GRACE: Duration = Duration::from_secs(5);
 
+/// How long a stopping node goes on reading and answering frames while its
+/// links disconnect: well inside the daemon's own wait for its workers.
+const STOP_DRAIN: Duration = Duration::from_secs(3);
+
+/// The radio's own work, which the daemon runs as a worker: the driver and
+/// a reader per socket. It finishes after a stop once the driver has wound
+/// down and every reader has let go of its socket.
+pub type Radio = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
 /// Starts the node if `[netrom] call` and at least one `[[axip]]` port are set.
 pub async fn start(
     nr: &NetRom,
@@ -543,7 +552,7 @@ pub async fn start(
     fwd: Arc<Forwarder>,
     registry: Arc<crate::registry::Registry>,
     stop: watch::Receiver<bool>,
-) -> Option<NodeHandle> {
+) -> Option<(NodeHandle, Radio)> {
     let call = Address::parse(nr.call.as_deref()?)?;
     if ports.is_empty() {
         tracing::warn!(
@@ -702,19 +711,26 @@ pub async fn start(
     // here could carry nothing.
     driver.restore_routes(jiff::Timestamp::now().as_second());
     // One reader per socket: each frame once, to the port of the peer that
-    // sent it.
+    // sent it. Each ends at the stop, waiting or not, and lets its socket go.
+    let mut readers = tokio::task::JoinSet::new();
     for (shared, transport, by_peer) in sockets {
         if by_peer.is_empty() {
             continue;
         }
         let tx = frame_tx.clone();
-        tokio::spawn(async move {
+        let mut stop = stop.clone();
+        readers.spawn(async move {
             loop {
-                match transport.recv().await {
+                let got = tokio::select! {
+                    got = transport.recv() => got,
+                    () = stopped(&mut stop) => return,
+                };
+                match got {
                     Ok(Received::Frame { frame, from }) => {
                         let Some(&idx) = by_peer.get(&shared.peer_key(from)) else { continue };
-                        if tx.send((idx, frame)).await.is_err() {
-                            return;
+                        tokio::select! {
+                            sent = tx.send((idx, frame)) => if sent.is_err() { return },
+                            () = stopped(&mut stop) => return,
                         }
                     }
                     Ok(Received::Dropped { from, why }) => {
@@ -728,12 +744,16 @@ pub async fn start(
                             event = "axip.receive_failed", local = %shared, error = %e,
                             "axip: receive failed",
                         );
-                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        tokio::select! {
+                            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                            () = stopped(&mut stop) => return,
+                        }
                     }
                 }
             }
         });
     }
+    drop(frame_tx);
     if driver.ports.is_empty() {
         return None;
     }
@@ -756,8 +776,38 @@ pub async fn start(
     let every = Duration::from_secs(nr.broadcast_minutes.max(1) * 60);
     let (bc_tx, bc_rx) = mpsc::channel(4);
     registry.set_broadcast(bc_tx);
-    tokio::spawn(driver.run(cmd_rx, frame_rx, bc_rx, every, stop));
-    Some(NodeHandle { cmd: cmd_tx, call })
+    let radio = Box::pin(supervise(
+        driver.run(cmd_rx, frame_rx, bc_rx, every, stop.clone()),
+        readers,
+        stop,
+    ));
+    Some((NodeHandle { cmd: cmd_tx, call }, radio))
+}
+
+/// Runs the driver to its end (a stop), saying if a reader ends before
+/// then; then waits for the readers, which end at the same stop.
+async fn supervise(
+    driver: impl std::future::Future<Output = ()>,
+    mut readers: tokio::task::JoinSet<()>,
+    stop: watch::Receiver<bool>,
+) {
+    tokio::pin!(driver);
+    loop {
+        tokio::select! {
+            () = &mut driver => break,
+            Some(done) = readers.join_next() => if !*stop.borrow() {
+                tracing::error!(
+                    event = "axip.reader_stopped",
+                    reason = if done.is_err() { "panicked" } else { "returned" },
+                    "axip: a socket's reader stopped; its ports hear nothing until a restart",
+                );
+            },
+        }
+    }
+    let finished = async { while readers.join_next().await.is_some() {} };
+    if tokio::time::timeout(Duration::from_secs(1), finished).await.is_err() {
+        readers.abort_all();
+    }
 }
 
 /// The first NET/ROM circuit's index (0 to 255) and ID (1 to 255), which
@@ -894,13 +944,92 @@ impl Driver {
                 _ = mail_for.tick(), if self.mail_for.is_some() => self.send_mail_for().await,
                 Some(()) = broadcasts.recv() => self.requested_broadcast().await,
                 () = stopped(&mut stop) => {
-                    // Each far end is told, so none keeps a session this node
-                    // has forgotten (LinBPQ joins the next connect to it).
-                    let outs = self.node.abort_all(Instant::now());
-                    self.on_node(outs).await;
+                    self.wind_down(&mut cmds, &mut frames).await;
                     self.save_routes(jiff::Timestamp::now().as_second());
                     return;
                 }
+            }
+        }
+    }
+
+    /// At a stop: each far end is told, so none keeps a session this node
+    /// has forgotten (LinBPQ joins the next connect to it). Circuits are
+    /// aborted, and each link is disconnected once it has sent what it
+    /// holds; links still opening are dropped. Frames are still read and
+    /// timers run for that, up to [`STOP_DRAIN`]: what's left then ends
+    /// with the process.
+    async fn wind_down(
+        &mut self,
+        cmds: &mut mpsc::Receiver<Cmd>,
+        frames: &mut mpsc::Receiver<(usize, Frame)>,
+    ) {
+        let started = Instant::now();
+        let outs = self.node.abort_all(started);
+        self.on_node(outs).await;
+        self.cancelled_links.clear();
+        let until = started + STOP_DRAIN;
+        loop {
+            let now = Instant::now();
+            let keys: Vec<LinkKey> = self.links.keys().cloned().collect();
+            for key in keys {
+                let Some(link) = self.links.get_mut(&key) else { continue };
+                let evs = match link.state() {
+                    State::Connected | State::TimerRecovery if link.backlog() == 0 => {
+                        link.disconnect(now)
+                    }
+                    State::Disconnected | State::AwaitingConnection => {
+                        vec![Event::Disconnected("stopping")]
+                    }
+                    _ => continue,
+                };
+                self.on_link_events(&key, evs).await;
+            }
+            if self.links.is_empty() && self.releasing.is_empty() {
+                break;
+            }
+            if now >= until {
+                tracing::warn!(
+                    event = "ax25.links_left_at_stop",
+                    entries = self.links.len() + self.releasing.len(),
+                    "ax25: links not disconnected in time at a stop",
+                );
+                break;
+            }
+            let deadline = self
+                .links
+                .values()
+                .chain(self.releasing.values())
+                .filter_map(Link::next_deadline)
+                .chain(self.node.next_deadline())
+                .min()
+                .map_or(until, |d| d.min(until));
+            tokio::select! {
+                Some((port, frame)) = frames.recv() => self.on_frame(port, frame).await,
+                // Sessions ending say so; nothing new is opened.
+                Some(cmd) = cmds.recv() => match cmd {
+                    Cmd::Connect { reply, .. } | Cmd::ConnectAx25 { reply, .. } => {
+                        let _ = reply.send(Err("the node is stopping".into()));
+                    }
+                    cmd => self.on_cmd(cmd).await,
+                },
+                () = tokio::time::sleep_until(deadline.into()) => {
+                    let now = Instant::now();
+                    self.tick_releasing(now).await;
+                    let keys: Vec<LinkKey> = self.links.keys().cloned().collect();
+                    for k in keys {
+                        let evs = self.links.get_mut(&k).map(|l| l.tick(now)).unwrap_or_default();
+                        self.on_link_events(&k, evs).await;
+                    }
+                    let outs = self.node.tick(now);
+                    self.on_node(outs).await;
+                }
+            }
+        }
+        // Connects still queued are told why, rather than left to find the
+        // channel closed.
+        while let Ok(cmd) = cmds.try_recv() {
+            if let Cmd::Connect { reply, .. } | Cmd::ConnectAx25 { reply, .. } = cmd {
+                let _ = reply.send(Err("the node is stopping".into()));
             }
         }
     }
@@ -1230,6 +1359,13 @@ impl Driver {
             return;
         }
         let params = self.params_on(port);
+        let sabm =
+            matches!(f.control, Control::U { kind: Unnumbered::Sabm | Unnumbered::Sabme, .. });
+        if sabm && !self.links.contains_key(&key) {
+            // The far end starts a link here: a cancelled open's guard gives
+            // way. (A link disconnecting here took this frame already.)
+            self.admit(&key, port);
+        }
         self.link_port.entry(key.clone()).or_insert(port);
         let link = self
             .links
@@ -1436,7 +1572,7 @@ impl Driver {
             });
             if removed
                 && retry_via != Some(&key.1)
-                && link.state() == State::AwaitingConnection
+                && matches!(link.state(), State::AwaitingConnection | State::Disconnected)
                 && link.backlog() == 0
                 && !self.connecting_links.contains_key(key)
             {
@@ -1445,7 +1581,10 @@ impl Driver {
         }
         let now = Instant::now();
         for key in idle {
-            self.remember_cancelled(&key, now);
+            // One that sent a SABM may yet be answered.
+            if self.links.get(&key).is_some_and(|l| l.state() == State::AwaitingConnection) {
+                self.remember_cancelled(&key, now);
+            }
             self.links.remove(&key);
             self.link_port.remove(&key);
             self.netrom_links.remove(&key);
@@ -1475,12 +1614,17 @@ impl Driver {
                     let params = self.params_on(idx);
                     self.link_port.entry(key.clone()).or_insert(idx);
                     self.netrom_links.insert(key.clone());
+                    // A link to open: unless one is disconnecting on that
+                    // port, when the packets wait for it to finish.
+                    let down =
+                        self.links.get(&key).is_none_or(|l| l.state() == State::Disconnected);
+                    let open = down && self.admit(&key, idx);
                     let link = self
                         .links
                         .entry(key.clone())
                         .or_insert_with(|| Link::new(key.0.clone(), neighbor.clone(), params));
                     let mut evs = Vec::new();
-                    if link.state() == State::Disconnected {
+                    if open {
                         evs = link.connect(now);
                     }
                     evs.extend(link.send(PID_NETROM, &packet, now));
@@ -1596,6 +1740,21 @@ impl Driver {
         }
     }
 
+    /// Whether a new link between `key`'s calls may start on `port`: the
+    /// one rule for every way a link begins (`C`, forwarding, a NET/ROM
+    /// call, an incoming SABM). Not while a link there is disconnecting:
+    /// its DISC is out, and the UA that answers it can't be told from one
+    /// answering a new SABM. A cancelled open there, which sent no DISC,
+    /// gives way to the new link, which takes whatever UA comes next.
+    fn admit(&mut self, key: &LinkKey, port: usize) -> bool {
+        let slot = (key.clone(), port);
+        if self.releasing.contains_key(&slot) {
+            return false;
+        }
+        self.cancelled_links.remove(&slot);
+        true
+    }
+
     /// Remembers that the link `key`, opening, was given up: a UA on its
     /// port for a while yet is the answer to a SABM it sent.
     fn remember_cancelled(&mut self, key: &LinkKey, now: Instant) {
@@ -1652,10 +1811,26 @@ impl Driver {
                 Event::Transmit(frame) => self.transmit_on(slot.1, &slot.0.1, &frame).await,
                 Event::Disconnected(_) => {
                     self.releasing.remove(slot);
+                    self.open_waiting(slot).await;
                 }
                 _ => {}
             }
         }
+    }
+
+    /// Opens the link that waited on `slot` for a release to finish (a
+    /// NET/ROM call's, its packets queued), if one did.
+    async fn open_waiting(&mut self, slot: &(LinkKey, usize)) {
+        let (key, port) = slot;
+        if self.link_port.get(key) != Some(port) {
+            return;
+        }
+        let Some(link) = self.links.get_mut(key) else { return };
+        if link.state() != State::Disconnected || link.backlog() == 0 {
+            return;
+        }
+        let evs = link.connect(Instant::now());
+        self.on_link_events(key, evs).await;
     }
 
     async fn tick_releasing(&mut self, now: Instant) {
@@ -1799,10 +1974,13 @@ impl Driver {
             let _ = reply.send(Err(format!("already connected to {dest}")));
             return;
         }
+        if !self.admit(&key, idx) {
+            let _ = reply.send(Err(format!(
+                "still disconnecting from {dest} on {port}; try again in a moment"
+            )));
+            return;
+        }
         let params = self.params_on(idx);
-        // On the same port a UA can't say which SABM it answers: the new
-        // link takes it. On another, the old port's cleanup stays.
-        self.cancelled_links.remove(&(key.clone(), idx));
         self.link_port.insert(key.clone(), idx);
         let t = self.new_terminal(Chan::Link(key.clone()), format!("ax25 {dest} on {port}"));
         self.connecting_links.insert(key.clone(), (reply, t));
@@ -3142,6 +3320,192 @@ mod tests {
             !d.direct.contains_key(&key) && !after.contains("Hello"),
             "mailbox restarted before DISC: {after:?}"
         );
+    }
+
+    /// One owner on a port between two calls, even while a late answer's
+    /// link disconnects: a redial there waits or is refused while the DISC
+    /// is out; if it sends SABM, the next valid UA is its.
+    #[tokio::test]
+    async fn a_redial_has_one_owner_while_a_release_is_out() {
+        let (here, far) = (Address::parse("Q1ABC").unwrap(), Address::parse("Q2XYZ").unwrap());
+        let (mut d, _cmds) = driver();
+        let peers = two_ports(&mut d).await;
+        let (reply, wait) = oneshot::channel();
+        d.open_link(here.clone(), "FIRST", far.clone(), reply, Instant::now()).await;
+        assert!(heard(&peers[0]).await.iter().any(is(Unnumbered::Sabm)));
+        drop(wait);
+        d.close_abandoned().await;
+        d.on_frame(0, delayed_ua(&here, &far, true)).await;
+        assert!(heard(&peers[0]).await.iter().any(is(Unnumbered::Disc)));
+
+        let (reply, mut next) = oneshot::channel();
+        d.open_link(here.clone(), "FIRST", far.clone(), reply, Instant::now()).await;
+        let sent = heard(&peers[0]).await.iter().any(is(Unnumbered::Sabm));
+        if !sent {
+            // Complete release. A deferred call must start, or report busy.
+            d.on_frame(0, delayed_ua(&here, &far, true)).await;
+            if matches!(next.try_recv(), Ok(Err(_))) {
+                return;
+            }
+            assert!(heard(&peers[0]).await.iter().any(is(Unnumbered::Sabm)));
+        }
+        d.on_frame(0, delayed_ua(&here, &far, true)).await;
+        assert!(
+            matches!(next.try_recv(), Ok(Ok(_))),
+            "new SABM went out but release consumed its UA"
+        );
+    }
+
+    /// A NET/ROM call placed again on the port of a cancelled one (no DISC
+    /// sent yet) takes the UA, which opens its link: no DISC.
+    #[tokio::test]
+    async fn a_netrom_redial_owns_its_links_answer() {
+        let far = Address::parse("Q2XYZ-7").unwrap();
+        let (mut d, _cmds, peer) = direct(&far).await;
+        let here = d.node.call.clone();
+        d.node.add_neighbor(&far, "QXYZ");
+        let open = |reply| Cmd::Connect {
+            user: Address::parse("Q3DEF").unwrap(),
+            dest: far.clone(),
+            reply,
+        };
+        let (reply, wait) = oneshot::channel();
+        d.on_cmd(open(reply)).await;
+        assert!(heard(&peer).await.iter().any(is(Unnumbered::Sabm)));
+        drop(wait);
+        d.close_abandoned().await;
+        let (reply, _next) = oneshot::channel();
+        d.on_cmd(open(reply)).await;
+        assert!(heard(&peer).await.iter().any(is(Unnumbered::Sabm)));
+        d.on_frame(0, delayed_ua(&here, &far, true)).await;
+        let got = heard(&peer).await;
+        assert!(
+            !got.iter().any(is(Unnumbered::Disc)),
+            "old cancellation disconnected the new NET/ROM transport"
+        );
+        assert!(got.iter().any(|f| f.pid == Some(PID_NETROM)
+            && Packet::decode(&f.info).is_some_and(|p| p.opcode == Opcode::ConnectRequest)));
+    }
+
+    /// Stopped, the node lets its sockets go, readers waiting or not.
+    #[tokio::test]
+    async fn a_stopped_node_lets_its_sockets_go() {
+        use tokio::net::UdpSocket;
+        let (d, _cmds) = driver();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cfg: NetRom = toml::from_str("call = 'Q1ABC-7'\nalias = 'QABC'").unwrap();
+        let port: Axip = toml::from_str(&format!(
+            "name = 'test'\nkind = 'udp'\npeer = '{}'\nbind = '127.0.0.1:0'\nneighbor = 'Q2XYZ-7'",
+            peer.local_addr().unwrap()
+        ))
+        .unwrap();
+        let (stop, rx) = watch::channel(false);
+        let (handle, radio) =
+            start(&cfg, &[port], None, d.mailbox, d.fwd, d.registry, rx).await.unwrap();
+        let radio = tokio::spawn(radio);
+        // Learn the actual ephemeral bind address from the first NODES broadcast.
+        let mut bytes = [0u8; 2048];
+        let (_, bound) = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), radio).await.unwrap().unwrap();
+        assert!(handle.cmd.is_closed());
+        drop(handle);
+        for _ in 0..50 {
+            match UdpSocket::bind(bound).await {
+                Ok(_) => return,
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                    tokio::time::sleep(Duration::from_millis(20)).await
+                }
+                Err(e) => panic!("unexpected bind failure: {e}"),
+            }
+        }
+        panic!("driver stopped but idle receiver still owns the UDP port");
+    }
+
+    /// A NET/ROM call whose link is still disconnecting on its port (a late
+    /// answer's) waits: no SABM while the DISC is out, then its link opens
+    /// and the request goes once the release is done.
+    #[tokio::test]
+    async fn a_netrom_call_waits_for_a_release_on_its_port() {
+        let far = Address::parse("Q2XYZ-7").unwrap();
+        let (mut d, _cmds, peer) = direct(&far).await;
+        let here = d.node.call.clone();
+        d.node.add_neighbor(&far, "QXYZ");
+        let open = |reply| Cmd::Connect {
+            user: Address::parse("Q3DEF").unwrap(),
+            dest: far.clone(),
+            reply,
+        };
+        let (reply, wait) = oneshot::channel();
+        d.on_cmd(open(reply)).await;
+        assert!(heard(&peer).await.iter().any(is(Unnumbered::Sabm)));
+        drop(wait);
+        d.close_abandoned().await;
+        d.on_frame(0, delayed_ua(&here, &far, true)).await;
+        assert!(heard(&peer).await.iter().any(is(Unnumbered::Disc)), "the late answer let go");
+        let (reply, _next) = oneshot::channel();
+        d.on_cmd(open(reply)).await;
+        assert!(heard(&peer).await.is_empty(), "nothing while the DISC is out");
+        // The release done, the waiting link opens; its UA lets the request go.
+        d.on_frame(0, delayed_ua(&here, &far, true)).await;
+        assert!(heard(&peer).await.iter().any(is(Unnumbered::Sabm)));
+        d.on_frame(0, delayed_ua(&here, &far, true)).await;
+        let got = heard(&peer).await;
+        assert!(!got.iter().any(is(Unnumbered::Disc)), "{got:?}");
+        assert!(got.iter().any(|f| f.pid == Some(PID_NETROM)
+            && Packet::decode(&f.info).is_some_and(|p| p.opcode == Opcode::ConnectRequest)));
+    }
+
+    /// The far end starting a link where an open of ours was given up (no
+    /// DISC sent): its SABM is answered, and the cancelled open's guard is
+    /// gone, so nothing later takes the link's frames for a late answer.
+    #[tokio::test]
+    async fn an_incoming_sabm_settles_a_cancelled_open() {
+        let (bbs, far) = (Address::parse("Q1ABC").unwrap(), Address::parse("Q2XYZ").unwrap());
+        let (mut d, _cmds) = driver();
+        let peers = two_ports(&mut d).await;
+        let (reply, wait) = oneshot::channel();
+        d.open_link(bbs.clone(), "FIRST", far.clone(), reply, Instant::now()).await;
+        assert!(heard(&peers[0]).await.iter().any(is(Unnumbered::Sabm)));
+        drop(wait);
+        d.close_abandoned().await;
+        assert_eq!(d.cancelled_links.len(), 1);
+        d.on_frame(0, frame(&bbs, &far, sabm(), b"")).await;
+        assert!(heard(&peers[0]).await.iter().any(is(Unnumbered::Ua)));
+        assert!(d.cancelled_links.is_empty());
+        assert!(d.links.contains_key(&(bbs, far)));
+    }
+
+    /// At a stop, a link that's up is disconnected and its answer heard;
+    /// nothing new is opened meanwhile.
+    #[tokio::test]
+    async fn a_stop_disconnects_the_links() {
+        let (node, caller) = (Address::parse("Q1ABC-7").unwrap(), Address::parse("Q3DEF").unwrap());
+        let (mut d, _cmds, peer) = direct(&caller).await;
+        d.on_frame(0, frame(&node, &caller, sabm(), b"")).await;
+        assert!(heard(&peer).await.iter().any(is(Unnumbered::Ua)));
+        let (cmd_tx, mut cmds) = mpsc::channel(4);
+        let (frame_tx, mut frames) = mpsc::channel(4);
+        let (reply, refused) = oneshot::channel();
+        cmd_tx
+            .send(Cmd::Connect {
+                user: Address::parse("Q4GHI").unwrap(),
+                dest: Address::parse("Q2XYZ-7").unwrap(),
+                reply,
+            })
+            .await
+            .unwrap();
+        let ua = frame(&node, &caller, Control::U { kind: Unnumbered::Ua, pf: true }, b"");
+        frame_tx.send((0, ua)).await.unwrap();
+        let started = Instant::now();
+        d.wind_down(&mut cmds, &mut frames).await;
+        assert!(started.elapsed() < STOP_DRAIN, "waited out the bound");
+        assert!(heard(&peer).await.iter().any(is(Unnumbered::Disc)));
+        assert!(d.links.is_empty());
+        assert!(matches!(refused.await, Ok(Err(_))), "opened something while stopping");
     }
 
     fn delayed_ua(local: &Address, remote: &Address, final_bit: bool) -> Frame {

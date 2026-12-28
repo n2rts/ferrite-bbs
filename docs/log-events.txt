@@ -34,6 +34,7 @@ ax25.incoming_session
 ax25.late_answer_disconnected
 ax25.link_down
 ax25.link_up
+ax25.links_left_at_stop
 ax25.mail_for_sent
 ax25.not_netrom retired
 ax25.receiver_busy_changed
@@ -44,6 +45,7 @@ axip.dropped
 axip.duplicate_peer
 axip.port_failed_to_open
 axip.port_open
+axip.reader_stopped
 axip.receive_failed
 axip.send_failed
 config.warning

@@ -97,6 +97,15 @@ remains, the call ends. Established circuits keep their original next hop.
 An AX.25 link stays on its port through the final acknowledgement and
 disconnect. A learned NET/ROM neighbor can be heard on a different port
 after its routes age out. Configured neighbors keep their assigned ports.
+While a link between two calls is disconnecting on a port, no new one
+between them starts there (the far end's UA couldn't say which it
+answers): `C port call` says to try again in a moment, and a NET/ROM call
+waits for the release, then opens. Another port is unaffected.
+
+At a stop, the node aborts its circuits, disconnects each link once it
+has sent what it holds, and goes on reading and answering frames for
+that for up to three seconds; then it saves its routes and lets its
+sockets go. Connects asked for meanwhile are refused.
 
 The node's table of NET/ROM routes is saved every 20 minutes and at
 shutdown, in `netrom-routes.txt` in the data directory, and read back at the

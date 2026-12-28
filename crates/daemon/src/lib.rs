@@ -215,6 +215,11 @@ pub async fn run_until(
         )
         .await
     };
+    let node = node.map(|(n, radio)| {
+        // The radio's sockets, readers, and driver: waited for at a stop.
+        workers.spawn("radio", radio);
+        n
+    });
     if let Some(n) = &node {
         *mailbox.onward.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(n.clone()));
     }
