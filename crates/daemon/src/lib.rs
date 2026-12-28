@@ -247,6 +247,8 @@ pub async fn run_until(
         registry.set_aprs(status.clone(), config.aprs.server.clone().unwrap_or_default());
         // Messages to the APRS call: filed as personal mail to the station.
         let (inbox, mut received) = tokio::sync::mpsc::channel::<ferrite_aprs::Received>(32);
+        // And whether each was stored: only then is it acknowledged.
+        let (filed, filed_rx) = tokio::sync::mpsc::channel::<ferrite_aprs::Filed>(32);
         let cx = mailbox.clone();
         workers.spawn("aprs-is messages", async move {
             while let Some(m) = received.recv().await {
@@ -258,7 +260,8 @@ pub async fn run_until(
                     format!("aprs:{}", m.from.to_ascii_uppercase()),
                 );
                 let body = format!("{}\r\n", m.text);
-                let _ = cx
+                let (key, sender) = (m.key, m.from);
+                let posted = cx
                     .store
                     .call(move |s| {
                         rules.post(
@@ -280,6 +283,21 @@ pub async fn run_until(
                         )
                     })
                     .await;
+                let failed = match posted {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(e)) => Some(e.to_string()),
+                    Err(e) => Some(e.to_string()),
+                };
+                let stored = failed.is_none();
+                if let Some(error) = failed {
+                    tracing::warn!(
+                        event = "aprs_is.message_not_stored", from = %sender, error = %error,
+                        "aprs-is: message not stored; not acknowledged",
+                    );
+                }
+                if filed.send(ferrite_aprs::Filed { key, stored }).await.is_err() {
+                    return;
+                }
             }
         });
         workers.spawn(
@@ -291,6 +309,7 @@ pub async fn run_until(
                 status,
                 stop_rx.clone(),
                 inbox,
+                filed_rx,
             ),
         );
     }

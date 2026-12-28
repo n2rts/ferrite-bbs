@@ -19,6 +19,8 @@ aprs_is.connection_failed
 aprs_is.login_not_verified
 aprs_is.login_sent
 aprs_is.login_verified
+aprs_is.message_not_stored
+aprs_is.message_not_taken
 aprs_is.message_received
 aprs_is.packet_log_failed
 aprs_is.packet_log_rotate_failed

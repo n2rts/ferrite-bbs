@@ -202,26 +202,57 @@ pub struct Received {
     /// The sender's call, as it came.
     pub from: String,
     pub text: String,
+    /// Which message this is, to say back in [`Filed`].
+    pub key: String,
+}
+
+/// Whether a [`Received`] message was stored: only then is it acknowledged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Filed {
+    pub key: String,
+    pub stored: bool,
 }
 
 /// Messages and queries to this station's call (APRS Protocol Reference
-/// 1.0.1, chapters 14 and 15): a message with an id is acknowledged, each
-/// copy, and passed on once; `?APRST` and `?PING?` are answered with the
-/// query's header as it arrived, `?APRSP` and `?APRSS` with the beacon's
-/// position and status. Replies need a verified login, and a sender gets
-/// at most one a [`REPLY_EVERY`].
+/// 1.0.1, chapters 14 and 15).
+///
+/// A message is handed to the inbox once and acknowledged only when it has
+/// been stored ([`Filed`]): a sender repeats a numbered message until it
+/// hears an ack, so an ack must never stand for a message that was lost.
+/// A repeat while it's being stored is ignored; once stored, each repeat is
+/// acknowledged again (the last ack may have been lost). If the inbox can't
+/// take it (full, or gone), or storing fails, nothing is acknowledged and
+/// the next repeat tries again. Numbered messages are known by sender and
+/// id, others by sender and text. This memory doesn't survive a restart: a
+/// message whose ack was lost then may be stored twice, never lost.
+///
+/// `?APRST` and `?PING?` are answered with the query's header as it
+/// arrived, `?APRSP` and `?APRSS` with the beacon's position and status.
+/// Replies need a verified login, and a sender gets at most one query
+/// answer a [`REPLY_EVERY`].
 #[derive(Debug, Default)]
 struct Messaging {
     inbox: Option<mpsc::Sender<Received>>,
-    /// Messages passed on lately, by sender and id (or text, without one):
-    /// a sender repeats a message until it's acknowledged.
-    passed: std::collections::HashMap<String, tokio::time::Instant>,
+    /// What the inbox says it stored.
+    filed: Option<mpsc::Receiver<Filed>>,
+    /// Messages handed on, by key: being stored, or stored.
+    seen: std::collections::HashMap<String, Seen>,
     /// When each sender was last answered.
     replied: std::collections::HashMap<String, tokio::time::Instant>,
 }
 
-/// The longest a message is remembered as passed on.
+#[derive(Debug, Clone)]
+struct Seen {
+    stored: bool,
+    from: String,
+    id: Option<String>,
+    at: tokio::time::Instant,
+}
+
+/// The longest a stored message is remembered.
 const REMEMBER: Duration = Duration::from_secs(2 * 3600);
+/// The longest a message waits to be stored before a repeat may try again.
+const PENDING: Duration = Duration::from_secs(5 * 60);
 /// A sender's replies come no closer together than this.
 const REPLY_EVERY: Duration = Duration::from_secs(30);
 
@@ -282,7 +313,8 @@ pub async fn run(
     run_timed(cfg, call, passcode, status, stop, TIMING, None).await;
 }
 
-/// [`run`], passing messages to this station's call to `inbox`.
+/// [`run`], passing messages to this station's call to `inbox`, which
+/// says on `filed` whether each was stored (only then is it acknowledged).
 pub async fn run_with_inbox(
     cfg: Config,
     call: String,
@@ -290,8 +322,9 @@ pub async fn run_with_inbox(
     status: Status,
     stop: watch::Receiver<bool>,
     inbox: mpsc::Sender<Received>,
+    filed: mpsc::Receiver<Filed>,
 ) {
-    run_timed(cfg, call, passcode, status, stop, TIMING, Some(inbox)).await;
+    run_timed(cfg, call, passcode, status, stop, TIMING, Some((inbox, filed))).await;
 }
 
 async fn run_timed(
@@ -301,12 +334,13 @@ async fn run_timed(
     status: Status,
     mut stop: watch::Receiver<bool>,
     timing: Timing,
-    inbox: Option<mpsc::Sender<Received>>,
+    inbox: Option<(mpsc::Sender<Received>, mpsc::Receiver<Filed>)>,
 ) {
     let Some(server) = cfg.server.clone() else { return };
     let mut backoff = timing.first_backoff;
     let mut log = PacketLog::new(cfg.log.clone(), cfg.log_max_bytes);
-    let mut messaging = Messaging { inbox, ..Default::default() };
+    let (inbox, filed) = inbox.map_or((None, None), |(i, f)| (Some(i), Some(f)));
+    let mut messaging = Messaging { inbox, filed, ..Default::default() };
     loop {
         let started = tokio::time::Instant::now();
         let session = connect_and_serve(
@@ -442,6 +476,12 @@ async fn connect_and_serve(
                     }
                 }
             }
+            Some(f) = recv_filed(&mut messaging.filed) => {
+                for reply in messaging.stored(&f, call, verified && passcode >= 0) {
+                    w.write_all(format!("{reply}\r\n").as_bytes()).await?;
+                    said = tokio::time::Instant::now();
+                }
+            }
             () = tokio::time::sleep_until(next_beacon), if wants_beacons && verified => {
                 if let Some(info) = position_report(&cfg.beacon) {
                     w.write_all(format!("{}\r\n", packet(call, &info)).as_bytes()).await?;
@@ -517,21 +557,71 @@ impl Messaging {
             }
             return out;
         }
-        if let (Some(id), true) = (id, can_reply) {
-            out.push(message(call, from, &format!("ack{id}")));
-        }
-        self.passed.retain(|_, t| now.duration_since(*t) < REMEMBER);
-        let key = format!("{} {}", from.to_ascii_uppercase(), id.unwrap_or(text));
-        if self.passed.insert(key, now).is_none() {
-            tracing::info!(
-                event = "aprs_is.message_received", from = %from,
-                "aprs-is: message received",
-            );
-            if let Some(inbox) = &self.inbox {
-                let _ = inbox.try_send(Received { from: from.to_string(), text: text.to_string() });
+        self.seen
+            .retain(|_, s| now.duration_since(s.at) < if s.stored { REMEMBER } else { PENDING });
+        // Numbered and unnumbered messages apart: an id can't stand for a text.
+        let key = match id {
+            Some(id) => format!("{} id {id}", from.to_ascii_uppercase()),
+            None => format!("{} text {text}", from.to_ascii_uppercase()),
+        };
+        match self.seen.get(&key) {
+            // Stored: acknowledged again, as the last ack may have been lost.
+            Some(s) if s.stored => {
+                if let (Some(id), true) = (id, can_reply) {
+                    out.push(message(call, from, &format!("ack{id}")));
+                }
+            }
+            // Being stored: the ack comes when it is.
+            Some(_) => {}
+            None => {
+                let Some(inbox) = &self.inbox else { return out };
+                let handed =
+                    Received { from: from.to_string(), text: text.to_string(), key: key.clone() };
+                match inbox.try_send(handed) {
+                    Ok(()) => {
+                        tracing::info!(
+                            event = "aprs_is.message_received", from = %from,
+                            "aprs-is: message received",
+                        );
+                        let id = id.map(String::from);
+                        let seen = Seen { stored: false, from: from.to_string(), id, at: now };
+                        self.seen.insert(key, seen);
+                    }
+                    // Not taken: no ack, so the sender's next repeat tries again.
+                    Err(e) => tracing::warn!(
+                        event = "aprs_is.message_not_taken", from = %from,
+                        reason = if matches!(e, mpsc::error::TrySendError::Full(_)) { "inbox full" } else { "inbox gone" },
+                        "aprs-is: message not taken; not acknowledged",
+                    ),
+                }
             }
         }
         out
+    }
+
+    /// The inbox's word on a message: stored, it's acknowledged now (if it
+    /// has an id and the login is verified); not stored, it's forgotten, so
+    /// the sender's next repeat tries again.
+    fn stored(&mut self, f: &Filed, call: &str, can_reply: bool) -> Vec<String> {
+        if !f.stored {
+            self.seen.remove(&f.key);
+            return vec![];
+        }
+        let Some(s) = self.seen.get_mut(&f.key) else { return vec![] };
+        s.stored = true;
+        s.at = tokio::time::Instant::now();
+        match (&s.id, can_reply) {
+            (Some(id), true) => vec![message(call, &s.from, &format!("ack{id}"))],
+            _ => vec![],
+        }
+    }
+}
+
+/// The next word from the inbox, if there is one to hear from.
+async fn recv_filed(filed: &mut Option<mpsc::Receiver<Filed>>) -> Option<Filed> {
+    match filed {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -823,32 +913,123 @@ mod tests {
         assert_eq!(to_us("Q3DEF>APRS::Q1ABC-4:short"), None, "a malformed addressee");
     }
 
+    const US: &str = "Q1ABC-4";
+    const ACK42: &str = "Q1ABC-4>APZFER,TCPIP*::Q3DEF-9  :ack42";
+
+    /// What the daemon says back about a message handed to it.
+    fn filed(m: &mut Messaging, r: &Received, stored: bool) -> Vec<String> {
+        m.stored(&Filed { key: r.key.clone(), stored }, US, true)
+    }
+
     #[tokio::test]
-    async fn messages_are_acknowledged_and_passed_on_once() {
+    async fn messages_are_acknowledged_once_stored_and_passed_on_once() {
         let (tx, mut rx) = mpsc::channel(8);
         let mut m = Messaging { inbox: Some(tx), ..Default::default() };
         let beacon = Beacon::default();
         let line = "Q3DEF-9>APRS,TCPIP*::Q1ABC-4  :Sked at 8?{42";
-        let ack = "Q1ABC-4>APZFER,TCPIP*::Q3DEF-9  :ack42";
-        assert_eq!(m.heard(line, "Q1ABC-4", &beacon, true), [ack]);
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            Received { from: "Q3DEF-9".into(), text: "Sked at 8?".into() }
-        );
+        // Handed on, but no ack until it's stored.
+        assert!(m.heard(line, US, &beacon, true).is_empty());
+        let r = rx.try_recv().unwrap();
+        assert_eq!((r.from.as_str(), r.text.as_str()), ("Q3DEF-9", "Sked at 8?"));
+        // A repeat while it's being stored: nothing, and not handed on again.
+        assert!(m.heard(line, US, &beacon, true).is_empty());
+        assert!(rx.try_recv().is_err());
+        // Stored: acknowledged.
+        assert_eq!(filed(&mut m, &r, true), [ACK42]);
         // Sent again (our ack was lost): acknowledged again, not passed on twice.
-        assert_eq!(m.heard(line, "Q1ABC-4", &beacon, true), [ack]);
+        assert_eq!(m.heard(line, US, &beacon, true), [ACK42]);
         assert!(rx.try_recv().is_err());
         // Without an id: no ack, passed on once.
         let plain = "Q4GHI>APRS::Q1ABC-4  :Thanks";
-        assert!(m.heard(plain, "Q1ABC-4", &beacon, true).is_empty());
-        assert_eq!(rx.try_recv().unwrap().text, "Thanks");
+        assert!(m.heard(plain, US, &beacon, true).is_empty());
+        let r = rx.try_recv().unwrap();
+        assert_eq!(r.text, "Thanks");
+        assert!(filed(&mut m, &r, true).is_empty());
+        assert!(m.heard(plain, US, &beacon, true).is_empty());
+        assert!(rx.try_recv().is_err());
         // An unverified login sends nothing, but the message is kept.
         let other = "Q5JKL>APRS::Q1ABC-4  :Hi{7";
-        assert!(m.heard(other, "Q1ABC-4", &beacon, false).is_empty());
-        assert_eq!(rx.try_recv().unwrap().text, "Hi");
+        assert!(m.heard(other, US, &beacon, false).is_empty());
+        let r = rx.try_recv().unwrap();
+        assert_eq!(r.text, "Hi");
+        assert!(m.stored(&Filed { key: r.key, stored: true }, US, false).is_empty());
         // An acknowledgement of ours: nothing to do.
-        assert!(m.heard("Q5JKL>APRS::Q1ABC-4  :ack7", "Q1ABC-4", &beacon, true).is_empty());
+        assert!(m.heard("Q5JKL>APRS::Q1ABC-4  :ack7", US, &beacon, true).is_empty());
         assert!(rx.try_recv().is_err());
+    }
+
+    /// A full inbox can't take a message: no ack, and the retry is handed on.
+    #[tokio::test]
+    async fn a_full_inbox_does_not_consume_the_retry() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut m = Messaging { inbox: Some(tx), ..Default::default() };
+        let beacon = Beacon::default();
+        let first = "Q3DEF-9>APRS,TCPIP*::Q1ABC-4  :First{41";
+        let second = "Q3DEF-9>APRS,TCPIP*::Q1ABC-4  :Second{42";
+        assert!(m.heard(first, US, &beacon, true).is_empty());
+        assert!(m.heard(second, US, &beacon, true).is_empty(), "no ack while full");
+        assert_eq!(rx.try_recv().unwrap().text, "First");
+        assert!(m.heard(second, US, &beacon, true).is_empty());
+        let r = rx.try_recv().unwrap();
+        assert_eq!(r.text, "Second");
+        assert_eq!(filed(&mut m, &r, true), [ACK42]);
+    }
+
+    #[tokio::test]
+    async fn a_closed_inbox_does_not_acknowledge_new_mail() {
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let mut m = Messaging { inbox: Some(tx), ..Default::default() };
+        let line = "Q3DEF-9>APRS,TCPIP*::Q1ABC-4  :First{41";
+        let replies = m.heard(line, US, &Beacon::default(), true);
+        assert!(replies.is_empty(), "reply with a closed inbox {replies:?}");
+        assert!(m.seen.is_empty(), "nothing remembered, so a retry tries again");
+    }
+
+    /// Storing failed: no ack, and the sender's retry is stored.
+    #[tokio::test]
+    async fn a_failed_store_lets_the_retry_through() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut m = Messaging { inbox: Some(tx), ..Default::default() };
+        let beacon = Beacon::default();
+        let line = "Q3DEF-9>APRS,TCPIP*::Q1ABC-4  :Sked at 8?{42";
+        assert!(m.heard(line, US, &beacon, true).is_empty());
+        let r = rx.try_recv().unwrap();
+        assert!(filed(&mut m, &r, false).is_empty(), "not stored, not acknowledged");
+        assert!(m.heard(line, US, &beacon, true).is_empty());
+        let again = rx.try_recv().unwrap();
+        assert_eq!(again.text, "Sked at 8?");
+        assert_eq!(filed(&mut m, &again, true), [ACK42]);
+        // A late word about something forgotten changes nothing.
+        assert!(m.stored(&Filed { key: "Q5JKL id 1".into(), stored: true }, US, true).is_empty());
+    }
+
+    /// A message waiting too long to be stored may be handed on again.
+    #[tokio::test(start_paused = true)]
+    async fn a_message_never_answered_for_is_tried_again() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut m = Messaging { inbox: Some(tx), ..Default::default() };
+        let beacon = Beacon::default();
+        let line = "Q3DEF-9>APRS,TCPIP*::Q1ABC-4  :Sked at 8?{42";
+        assert!(m.heard(line, US, &beacon, true).is_empty());
+        rx.try_recv().unwrap();
+        tokio::time::advance(PENDING + Duration::from_secs(1)).await;
+        assert!(m.heard(line, US, &beacon, true).is_empty());
+        assert_eq!(rx.try_recv().unwrap().text, "Sked at 8?");
+    }
+
+    #[tokio::test]
+    async fn text_without_an_id_cannot_hide_an_unrelated_numbered_message() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut m = Messaging { inbox: Some(tx), ..Default::default() };
+        let beacon = Beacon::default();
+        let _ = m.heard("Q3DEF-9>APRS,TCPIP*::Q1ABC-4  :42", US, &beacon, true);
+        let r = rx.try_recv().unwrap();
+        assert_eq!(r.text, "42");
+        let _ = filed(&mut m, &r, true);
+        let replies = m.heard("Q3DEF-9>APRS,TCPIP*::Q1ABC-4  :Different{42", US, &beacon, true);
+        assert!(replies.is_empty(), "no ack before it's stored {replies:?}");
+        assert_eq!(rx.try_recv().ok().map(|r| r.text).as_deref(), Some("Different"));
     }
 
     #[tokio::test]
@@ -930,6 +1111,46 @@ mod tests {
         assert_eq!(gone.as_deref(), Some("nothing from the server for 0 s"));
         // And it comes back.
         tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+        stop_tx.send(true).unwrap();
+        client.await.unwrap();
+    }
+
+    /// Over the connection: a message goes to the inbox, and its ack goes
+    /// out only when the inbox says it was stored.
+    #[tokio::test]
+    async fn the_ack_goes_out_when_the_inbox_has_stored_it() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (inbox, mut received) = mpsc::channel(4);
+        let (filed_tx, filed_rx) = mpsc::channel(4);
+        let client = tokio::spawn(run_timed(
+            receive_only(addr),
+            "Q1ABC-4".into(),
+            12345,
+            Status::default(),
+            stop_rx,
+            TIMING,
+            Some((inbox, filed_rx)),
+        ));
+        let (s, _) = listener.accept().await.unwrap();
+        let (r, mut w) = s.into_split();
+        let mut r = BufReader::new(r);
+        let mut l = String::new();
+        r.read_line(&mut l).await.unwrap();
+        assert!(l.starts_with("user Q1ABC-4"), "{l}");
+        w.write_all(b"# logresp Q1ABC-4 verified, server TEST\r\n").await.unwrap();
+        w.write_all(b"Q3DEF-9>APRS,TCPIP*::Q1ABC-4  :Sked at 8?{42\r\n").await.unwrap();
+        let m =
+            tokio::time::timeout(Duration::from_secs(5), received.recv()).await.unwrap().unwrap();
+        assert_eq!(m.text, "Sked at 8?");
+        // Nothing back yet: not stored.
+        l.clear();
+        let early = tokio::time::timeout(Duration::from_millis(200), r.read_line(&mut l)).await;
+        assert!(early.is_err(), "sent before it was stored: {l:?}");
+        filed_tx.send(Filed { key: m.key, stored: true }).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), r.read_line(&mut l)).await.unwrap().unwrap();
+        assert_eq!(l, format!("{ACK42}\r\n"));
         stop_tx.send(true).unwrap();
         client.await.unwrap();
     }

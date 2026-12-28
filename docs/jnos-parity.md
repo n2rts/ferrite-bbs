@@ -12,8 +12,8 @@ Each capability has one status:
 
 | Status | Meaning |
 |---|---|
-| **Verified** | Equivalent, and checked against JNOS (a capture, or the interop harness) |
-| **Implemented** | Equivalent in ferrite's tests, not yet checked against JNOS or a real client |
+| **Verified** | Equivalent, and checked against JNOS (a capture, or the interop harness), or against another BBS the notes name (LinBPQ, LinFBB) where JNOS wasn't tried |
+| **Implemented** | Equivalent in ferrite's tests, not yet checked against JNOS, another BBS, or a real client |
 | **Partial** | Some of it, or with a difference a user or sysop would notice |
 | **Missing** | Not there |
 | **Not planned** | Not there, left out on purpose; the notes say why. A station that needs it can ask |
@@ -32,7 +32,7 @@ every mailbox command).
 |---|---|---|
 | `start ax25`, `start netrom` | Verified | NET/ROM circuits, NODES, polls, and B1 replayed from captures |
 | `start telnet` | Verified | The BBS over telnet; also plain TCP (`listen_raw`) and SSH |
-| `start smtp` (server and client) | Implemented | No capture of JNOS SMTP yet |
+| `start smtp` (server and client) | Verified | Both ways with JNOS 2.0r-rc in the interop harness (plain SMTP; JNOS with `smtp sendlzw on` doesn't try XLZW). No capture of the live station's SMTP |
 | `start pop3` | Implemented | |
 | `start finger` | Implemented | |
 | `start forward` | Verified | Scheduler; partners call in or are called |
@@ -103,14 +103,14 @@ sending mail.` `XG` is refused there (`XG invalid.`), so it isn't listed.
 | JNOS | Status | Notes |
 |---|---|---|
 | NET/ROM circuits to the node, the mailbox on them | Verified | |
-| Direct AX.25 to the station's call (`ax25 mycall`) | Implemented | The mailbox, greeted at once |
-| Direct AX.25 to the BBS call and alias (`ax25 bbscall`, `ax25 alias`) | Implemented | `[netrom] mailbox_calls` |
-| Direct AX.25 to the node's call | Implemented | The caller's first data decides: NET/ROM, or text for the mailbox |
+| Direct AX.25 to the station's call (`ax25 mycall`) | Verified | The mailbox, greeted at once. From the JNOS console and from LinBPQ (direct L2) in the harness |
+| Direct AX.25 to the BBS call and alias (`ax25 bbscall`, `ax25 alias`) | Verified | `[netrom] mailbox_calls`; both reached the mailbox in the harness (2026-12-26) |
+| Direct AX.25 to the node's call | Verified | The caller's first data decides: NET/ROM, or text for the mailbox (from the JNOS console in the harness). The node's alias is not an AX.25 destination ferrite answers: only its call is |
 | `ax25 ttycall` | Implemented | `[netrom] ttylink_call`: with no console here, a direct AX.25 connection to it leaves the sysop a message (personal mail to the station's call), account or not; JNOS gave callers the console only when attended |
 | NODES broadcasts, polls, quality, obsolescence | Verified | |
 | NET/ROM transit (relaying other nodes' circuits) | Implemented | `[netrom] transit` (on by default): a packet for another node goes to the next hop in the node table, TTL one less; dropped when the TTL runs out, with no route, or when the route leads back where it came from |
 | `netrom nodefilter` | Implemented | `[netrom] node_filter` (`none`, `accept`, `reject`) and `node_filter_neighbors`. A neighbor filtered out is still a destination itself |
-| `netrom g8bpq` | Implemented | `[netrom] g8bpq`: connect requests carry the round-trip time (two bytes, seconds, low first), and an extended request is answered with the TTL, as the station's JNOS sent them (capture, 2026-12-22) |
+| `netrom g8bpq` | Implemented | `[netrom] g8bpq`: connect requests carry the round-trip time (two bytes, seconds, low first), and an extended request is answered with the TTL, as the station's JNOS sent them (capture, 2026-12-22). Ferrite sending them isn't checked against a peer yet |
 | `mbox mailfor` ("mail for" beacons) | Implemented | `[netrom] mail_for_seconds`, `mail_for_ports` (`mbox mport`), `mail_for_exclude`: a UI frame to `MAIL`, `Mail for: ` and the mailboxes with unread mail, as stock JNOS 2.0r-rc sends it; none while nobody has mail |
 | Outgoing direct AX.25 forwarding | Implemented | `connect = "ax25 PORT CALL"` in a partner's `routes.toml` entry: from the station's call, on that `[[axip]]` port |
 | AX.25 link parameters (`maxframe`, `paclen`, `irtt`, `retries`) | Implemented | `[[axip]]` |
@@ -125,9 +125,9 @@ sending mail.` `XG` is refused there (`XG invalid.`), so it isn't listed.
 | `rewrite`, `alias`, `forward.bbs` | Verified | `translate-jnos`, replayed |
 | `!ng!` (newsgroup) alias targets | Retired | Ferrite's NNTP serves the areas as newsgroups (`[nntp]`); the router skips these targets. The station's JNOS posted to a news server it never ran |
 | Holds: loop, age, sysop | Implemented | |
-| White Pages exchange | Implemented | |
+| White Pages exchange | Verified | In the harness: updates out, with the full hierarchical home address, stored by JNOS, LinBPQ, and LinFBB; updates in, proposed to `WP` (`FA P ... WP`, the form the live stations use), read and not filed. Only those forms: the harness JNOS's own `wp update now` proposed its updates to the station's call, and they arrived as personal mail |
 | `mbox haddress`, `mbox register` | Implemented | |
-| `third-party` | Implemented | JNOS's default (on): any account allowed to send may send anywhere. Off, JNOS's `S` delivers to local accounts only |
+| `third-party` | Partial | On (JNOS's default) is how ferrite works: any account allowed to send may send anywhere. Off (JNOS's `S` delivering to local accounts only) isn't implemented, and `convert-jnos-config` notes the directive rather than converting it: a station that had it off loses that restriction |
 | `mbox newmail` | Implemented | At login, `New mail in:` and the areas with unread mail that came since the last login (held mail aside, only areas the user can read), as JNOS lists them; `AN` lists every area with unread mail |
 
 ## 5. Forwarding
@@ -136,8 +136,8 @@ sending mail.` `XG` is refused there (`XG invalid.`), so it isn't listed.
 |---|---|---|
 | FBB B1, both directions | Verified | Nine captured sessions replayed |
 | MBL/RLI ASCII | Verified | Against JNOS, LinBPQ, LinFBB in the harness |
-| Alternate connect lines | Implemented | |
-| A lost confirmation on a BBS partner | Implemented | Logged (`forwarding.unconfirmed`), stays queued, offered again; a partner that has it refuses it by BID, so nothing is lost or doubled. SMTP, with no BID, lists such deliveries for `forward unresolved` instead |
+| Alternate connect lines | Verified | With LinBPQ in the harness (2026-12-24/25); not tried with JNOS |
+| A lost confirmation on a BBS partner | Verified | Logged (`forwarding.unconfirmed`) and left queued, to be offered again. A partner that has it usually declines it by BID, but a decline (B1 `-`, MBL `NO`) can also be a refusal, so it's recorded `declined`, not sent (docs/operations.md, "The log"): for mail that matters, check with the partner. With JNOS killed mid-batch in the harness, everything stayed queued, went again, and arrived once each. SMTP, with no BID, lists such deliveries for `forward unresolved` instead |
 | Winlink (`mbox winlinkcalls`) | Not planned | JNOS 2.0 forwards with Winlink's CMS servers by B2F over telnet, with Winlink's own login. Ferrite has no B2F, and the station's JNOS never had a Winlink forward entry (its `winlinkcalls` was set, nothing used it) |
 
 ## 6. Internet mail, news, chat, APRS
@@ -150,16 +150,31 @@ sending mail.` `XG` is refused there (`XG invalid.`), so it isn't listed.
 | NNTP | Implemented | ferrite's own reader |
 | Convers hub link | Implemented | Unverified against a real hub |
 | APRS-IS login, beacons, packet log | Implemented | |
-| APRS messaging | Partial | Messages to the station's APRS call are acknowledged (each copy) and filed once as personal mail to the station; `?APRST`, `?PING?`, `?APRSP`, `?APRSS` are answered; `g/CALL` in the login filter lets them through. Not planned: the `EMAIL` gateway (mail from anyone on APRS, unauthenticated) and sending messages from the BBS |
+| APRS messaging | Partial | Messages to the station's APRS call are filed as personal mail to the station, and acknowledged only once stored: a repeat while storing is ignored, one after it is acknowledged again, and one after a failure (or a full inbox) tries again. Numbered and unnumbered messages are told apart. That memory lasts two hours and not across a restart, when a message whose ack was lost may be filed twice, never lost. `?APRST`, `?PING?`, `?APRSP`, `?APRSS` are answered; `g/CALL` in the login filter lets them through. Not planned: the `EMAIL` gateway (mail from anyone on APRS, unauthenticated) and sending messages from the BBS |
 
 ## 7. Migration and rollback
+
+What the import and rollback cover. Some of a general move isn't here, by
+the author's station's choice (its sysop was its only active user), and
+another station should decide for itself:
+
+- **POP3 passwords.** Ferrite's POP3 takes the BBS password; JNOS's
+  separate `popusers` passwords aren't imported.
+- **Read state.** JNOS's per-user read marks aren't imported: everything
+  starts unread.
+- **Pending deliveries.** Messages are imported, what JNOS still owed
+  isn't: drain its queues first. `outstanding-jnos` reports what's left,
+  read-only.
+- **Rollback evidence.** A delivery ferrite marked sent was confirmed by
+  the partner; a declined one may have been a duplicate or a refusal.
+  Reconcile by BID before reposting anything to JNOS.
 
 | What | Status | Notes |
 |---|---|---|
 | Messages, byte for byte | Verified | `import-jnos` checks every area file |
 | BID history | Implemented | |
 | Accounts (`ftpusers`, `users.dat`) | Implemented | |
-| BIDs of mail entered at JNOS | Host | JNOS makes them when it forwards and records them nowhere (its `Message-Id` is `<number@host>`), so they import without a BID. Copies that come back carry the station's R: line and are caught as loops; released held ones are set aside for the sysop |
+| BIDs of mail entered at JNOS | Partial | JNOS gives such mail a BID only when it forwards it, numbered from `mqueue/sequence.seq`, and records it nowhere (its `Message-Id` is `<number@host>`), so it imports without a BID. The import starts ferrite's own numbering after JNOS's counter, so new BIDs don't repeat JNOS's; it can't recover the BIDs JNOS already gave, and without `spool/mqueue` in the copy numbering starts at 1. Copies that come back carry the station's R: line and are caught as loops; released held ones are set aside for the sysop. The counter on rollback: [operations, section 6](operations.md#6-importing-from-jnos) |
 | Mail held in JNOS | Implemented | The import marks what JNOS held (not loops, not history); releasing its last held copy routes it once, leaving out the partners JNOS had forwarded it to and stations in its R: lines; no BID or no destination sets it aside for the sysop. A kill of the last held copy refuses it |
 
 ## 8. Running the station
