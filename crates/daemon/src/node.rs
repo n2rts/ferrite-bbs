@@ -119,22 +119,29 @@ fn onward_link(mut radio: RadioTerminal) -> ferrite_mailbox::OnwardLink {
     let (from_tx, from) = mpsc::channel::<Vec<u8>>(32);
     let (to, mut to_rx) = mpsc::channel::<Vec<u8>>(32);
     tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                data = radio.recv_any() => match data {
-                    Some(d) => if from_tx.send(d).await.is_err() { break },
-                    None => break,
-                },
-                out = to_rx.recv() => match out {
-                    // A far end that has stopped taking data holds the write
-                    // up; the mailbox letting go ends it.
-                    Some(d) => tokio::select! {
-                        sent = radio.write_bytes(&d) => if sent.is_err() { break },
-                        () = from_tx.closed() => break,
-                    },
-                    None => break,
-                },
+        // Each way on its own: a write waiting for the allowance (a far end
+        // that has stopped taking data) holds up neither what the far end
+        // sends nor the mailbox letting go, which ends both.
+        let (chan, epoch) = (radio.chan.clone(), radio.epoch);
+        let (cmd, credit) = (radio.cmd.clone(), radio.credit.clone());
+        let receiving = async {
+            while let Some(data) = radio.recv_any().await {
+                if from_tx.send(data).await.is_err() {
+                    break;
+                }
             }
+        };
+        let sending = async {
+            while let Some(data) = to_rx.recv().await {
+                if RadioTerminal::send_via(&cmd, &credit, &chan, epoch, &data).await.is_err() {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            () = receiving => {}
+            () = sending => {}
+            () = from_tx.closed() => {}
         }
         // Dropping the terminal closes the circuit (or link), behind what it
         // has sent (a write given up sends what it had room for).
@@ -224,17 +231,24 @@ impl RadioTerminal {
     /// room for it. A writer faster than the link waits here, not with its
     /// data queued in the node.
     async fn send(&self, data: Vec<u8>) -> io::Result<()> {
+        Self::send_via(&self.cmd, &self.credit, &self.chan, self.epoch, &data).await
+    }
+
+    /// [`send`](Self::send), from a terminal's parts: its command queue,
+    /// allowance, connection, and epoch.
+    async fn send_via(
+        cmd: &mpsc::Sender<Cmd>,
+        credit: &Semaphore,
+        chan: &Chan,
+        epoch: u64,
+        data: &[u8],
+    ) -> io::Result<()> {
         for piece in data.chunks(WRITE_CHUNK) {
-            let room =
-                self.credit.acquire_many(piece.len() as u32).await.map_err(|_| {
-                    io::Error::new(io::ErrorKind::BrokenPipe, "the connection ended")
-                })?;
-            self.cmd
-                .send(Cmd::Send {
-                    chan: self.chan.clone(),
-                    epoch: self.epoch,
-                    data: piece.to_vec(),
-                })
+            let room = credit
+                .acquire_many(piece.len() as u32)
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the connection ended"))?;
+            cmd.send(Cmd::Send { chan: chan.clone(), epoch, data: piece.to_vec() })
                 .await
                 .map_err(|_| io::Error::other("node stopped"))?;
             // The driver has it, and counts it until it's acknowledged.
@@ -3864,6 +3878,37 @@ mod tests {
             .expect("closed once let go")
             .unwrap();
         assert!(matches!(cmd, Cmd::Close { .. }), "the close, and nothing sent");
+    }
+
+    /// `C`'s write to a far end that has stopped taking data (M06) holds up
+    /// nothing coming the other way: the far end's prompt still reaches the
+    /// mailbox, and letting go still closes the terminal.
+    #[tokio::test]
+    async fn a_waiting_onward_write_lets_the_far_ends_output_through() {
+        let (mut d, mut cmds) = driver();
+        let key = (Address::parse("Q1ABC").unwrap(), Address::parse("Q2XYZ").unwrap());
+        let t = d.new_terminal(Chan::Link(key.clone()), "test".into());
+        t.credit.forget_permits(OUTPUT_ALLOWANCE);
+        let mut link = onward_link(t);
+        // Put one item in, then wait for the writer to take it.
+        let initial = link.to.capacity();
+        link.to.send(b"typed\r".to_vec()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while link.to.capacity() < initial {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        d.deliver_direct(&key, b"remote prompt".to_vec());
+        let received = tokio::time::timeout(Duration::from_secs(1), link.from.recv()).await;
+        drop(link);
+        let close = tokio::time::timeout(Duration::from_secs(1), cmds.recv()).await.unwrap();
+        assert!(matches!(close, Some(Cmd::Close { .. })));
+        assert_eq!(
+            received.expect("radio output blocked behind a write").unwrap(),
+            b"remote prompt"
+        );
     }
 
     /// Receivers dropped while data is still arriving for them, on other

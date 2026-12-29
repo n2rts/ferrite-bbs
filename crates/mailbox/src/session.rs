@@ -143,6 +143,18 @@ pub struct PortInfo {
     pub heard: Option<i64>,
 }
 
+/// Tells the user, if their connection will take it soon, that the session
+/// is ending because more was typed than `far` would take
+/// ([`RELAY_QUEUE_LIMIT`](crate::gateway::RELAY_QUEUE_LIMIT)). What was
+/// typed after is never read: the session ends.
+async fn overflow_notice<T: Terminal + ?Sized>(t: &mut T, far: &str) {
+    let limit = crate::gateway::RELAY_QUEUE_LIMIT / 1024;
+    let text = format!(
+        "\nMore than {limit} KiB typed ahead of {far}, which isn't taking it; disconnecting.\n"
+    );
+    let _ = tokio::time::timeout(crate::gateway::LAST_WORDS, t.write_text(&text)).await;
+}
+
 /// Waits for a connection out (`C`, a telnet gateway) while reading what
 /// the user types: a line `A` abandons it (`None`), as does hanging up. Any
 /// other line is dropped with a reminder, so it isn't run as a command, or
@@ -2512,6 +2524,15 @@ impl<'a> Session<'a> {
             outcome = if relayed.is_ok() { "ok" } else { "failed" },
             duration_ms = started.elapsed().as_millis() as u64, "mailbox: connection out ended",
         );
+        if let Err(e) = &relayed
+            && let Some(bytes) = crate::gateway::overflowed(e)
+        {
+            tracing::warn!(
+                event = "mailbox.relay_overflow", user = %self.user.login, target = %dest, bytes,
+                "mailbox: more typed than the far end would take; session ended",
+            );
+            overflow_notice(t, &dest).await;
+        }
         relayed?;
         t.write_text(&format!("\nBack at {}.\n", self.cx.own())).await
     }
@@ -2585,7 +2606,17 @@ impl<'a> Session<'a> {
                                 t.write_text("That gateway isn't available on this connection.\n")
                                     .await
                             }
-                            Err(e) => Err(e),
+                            Err(e) => {
+                                if let Some(bytes) = crate::gateway::overflowed(&e) {
+                                    tracing::warn!(
+                                        event = "mailbox.relay_overflow", user = %self.user.login,
+                                        gateway = %g.name, target = %addr, bytes,
+                                        "mailbox: more typed than the far end would take; session ended",
+                                    );
+                                    overflow_notice(t, &g.name).await;
+                                }
+                                Err(e)
+                            }
                         }
                     }
                     Ok(Err(e)) => {

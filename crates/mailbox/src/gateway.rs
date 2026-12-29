@@ -27,18 +27,62 @@ const WILL: u8 = 251;
 const SB: u8 = 250;
 const SE: u8 = 240;
 
-/// What's typed ahead of a far end that isn't taking it, in bytes: past
-/// this, the user's input waits too.
-const TYPED_AHEAD: usize = 16 * 1024;
+/// The most a relay (`C`, a gateway) holds for a far end that's taking it
+/// slower than it comes, in bytes: what the user has typed, and for a
+/// telnet far end the answers to its option requests. A paste under this
+/// drains at the link's pace; past it, the session ends ([`Overflow`]), so
+/// a hang-up is always seen and memory stays bounded.
+pub const RELAY_QUEUE_LIMIT: usize = 256 * 1024;
 
 /// How long what's left for the far end may take to go once the user has.
-const LAST_WORDS: Duration = Duration::from_secs(5);
+pub const LAST_WORDS: Duration = Duration::from_secs(5);
+
+/// A relay's queue for its far end would have gone past
+/// [`RELAY_QUEUE_LIMIT`]: the session ends, and what was queued, with
+/// whatever the user typed after it, is dropped (never read as commands).
+#[derive(Debug)]
+pub struct Overflow {
+    /// What was queued, in bytes.
+    pub queued: usize,
+}
+
+impl std::fmt::Display for Overflow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} bytes queued for a far end that isn't taking them", self.queued)
+    }
+}
+
+impl std::error::Error for Overflow {}
+
+/// Adds `more` to the queue `out` for the far end, or fails with
+/// [`Overflow`] if that would pass [`RELAY_QUEUE_LIMIT`].
+pub fn queue(out: &mut Vec<u8>, more: &[u8]) -> io::Result<()> {
+    if out.len() + more.len() > RELAY_QUEUE_LIMIT {
+        return Err(io::Error::other(Overflow { queued: out.len() }));
+    }
+    out.extend_from_slice(more);
+    Ok(())
+}
+
+/// The bytes queued, if `e` is an [`Overflow`].
+pub fn overflowed(e: &io::Error) -> Option<usize> {
+    e.get_ref()?.downcast_ref::<Overflow>().map(|o| o.queued)
+}
+
+/// Shows the far end's output, unless the user's connection can't take it
+/// for [`IDLE`]: then it's taken for gone (an error, so nothing more is
+/// written to it).
+pub async fn display<T: Terminal + ?Sized>(t: &mut T, data: &[u8]) -> io::Result<()> {
+    tokio::time::timeout(IDLE, t.write_raw(data))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the user isn't taking output"))?
+}
 
 /// Joins `t` to `remote` until either side closes, or [`IDLE`] passes.
 ///
-/// A far end that has stopped taking data holds up only what's for it: the
-/// user is still heard (a hang-up ends the bridge), and so is the far end,
-/// and the idle limit still runs.
+/// A far end that has stopped taking data holds up only what's for it, up
+/// to [`RELAY_QUEUE_LIMIT`]: the user is still heard (a hang-up ends the
+/// bridge), and so is the far end, and the idle limit still runs.
 pub async fn line_bridge<T, S>(t: &mut T, remote: S) -> io::Result<()>
 where
     T: Terminal + ?Sized,
@@ -59,9 +103,9 @@ where
                     Err(e) => return Err(e),
                 };
                 let (text, answers) = filter.feed(&buf[..n]);
-                out.extend_from_slice(&answers);
+                queue(&mut out, &answers)?;
                 if !text.is_empty() {
-                    t.write_raw(&text).await?;
+                    display(t, &text).await?;
                 }
             }
             // Cancel-safe: nothing is written unless it completes.
@@ -74,21 +118,24 @@ where
                 Err(e) => return Err(e),
             },
             // Cancel-safe, as Terminal requires: a partial line survives the
-            // far end's data arriving first.
-            line = t.read_line_bytes(), if out.len() < TYPED_AHEAD => {
+            // far end's data arriving first. Always read, so a hang-up is
+            // seen however much is queued.
+            line = t.read_line_bytes() => {
                 let Some(line) = line? else {
                     // The user has gone: what's left goes if it can soon.
                     let _ = tokio::time::timeout(LAST_WORDS, to.write_all(&out)).await;
                     return Ok(());
                 };
                 // A literal 0xFF in what the user typed is doubled for telnet.
+                let mut sent = Vec::with_capacity(line.len() + 2);
                 for b in line {
-                    out.push(b);
+                    sent.push(b);
                     if b == IAC {
-                        out.push(IAC);
+                        sent.push(IAC);
                     }
                 }
-                out.extend_from_slice(b"\r\n");
+                sent.extend_from_slice(b"\r\n");
+                queue(&mut out, &sent)?;
             }
             () = tokio::time::sleep(IDLE) => return Ok(()),
         }
@@ -183,6 +230,97 @@ mod tests {
         }
         fn peer(&self) -> String {
             "test".into()
+        }
+    }
+
+    /// A user whose connection takes nothing and says nothing.
+    struct BlockedCaller;
+
+    impl Terminal for BlockedCaller {
+        async fn read_line(&mut self) -> io::Result<Option<String>> {
+            std::future::pending().await
+        }
+        async fn write_text(&mut self, _: &str) -> io::Result<()> {
+            std::future::pending().await
+        }
+        async fn write_raw(&mut self, _: &[u8]) -> io::Result<()> {
+            std::future::pending().await
+        }
+        fn peer(&self) -> String {
+            "test".into()
+        }
+    }
+
+    /// `C` to a user whose connection has stopped taking output (M06): the
+    /// write is given up at the idle limit, and the relay ends.
+    #[tokio::test(start_paused = true)]
+    async fn c_ends_at_the_idle_limit_when_the_user_takes_no_output() {
+        let (send, from) = tokio::sync::mpsc::channel(1);
+        let (to, _rx) = tokio::sync::mpsc::channel(1);
+        let mut link = crate::onward::OnwardLink { from, to };
+        send.send(b"prompt".to_vec()).await.unwrap();
+        let _ = tokio::time::timeout(
+            IDLE + LAST_WORDS,
+            crate::onward::relay(&mut BlockedCaller, &mut link),
+        )
+        .await
+        .expect("C stopped polling idle while writing to caller");
+    }
+
+    /// The same for a gateway.
+    #[tokio::test(start_paused = true)]
+    async fn a_gateway_ends_at_the_idle_limit_when_the_user_takes_no_output() {
+        let (ours, mut far) = tokio::io::duplex(64);
+        far.write_all(b"prompt").await.unwrap();
+        let _ = tokio::time::timeout(IDLE + LAST_WORDS, line_bridge(&mut BlockedCaller, ours))
+            .await
+            .expect("gateway stopped polling idle while writing to caller");
+    }
+
+    /// `C` to a far end taking nothing, with lines queued for it (M06): the
+    /// user's hang-up is still seen at once.
+    #[tokio::test(start_paused = true)]
+    async fn c_sees_a_hang_up_behind_queued_lines() {
+        let (_send, from) = tokio::sync::mpsc::channel(1);
+        let (to, _rx) = tokio::sync::mpsc::channel(1);
+        to.send(b"waiting".to_vec()).await.unwrap();
+        let mut link = crate::onward::OnwardLink { from, to };
+        let mut t = Typist { lines: (0..32).map(|_| "one".to_string()).collect(), shown: vec![] };
+        let _ =
+            tokio::time::timeout(Duration::from_secs(10), crate::onward::relay(&mut t, &mut link))
+                .await
+                .expect("C did not notice EOF behind a full queue");
+    }
+
+    /// The same for a gateway, with 20 KB queued (after a short try at
+    /// sending it).
+    #[tokio::test(start_paused = true)]
+    async fn a_gateway_sees_a_hang_up_behind_queued_lines() {
+        let (ours, _far) = tokio::io::duplex(64);
+        let mut t = Typist { lines: (0..5).map(|_| "x".repeat(4000)).collect(), shown: vec![] };
+        let _ = tokio::time::timeout(Duration::from_secs(10), line_bridge(&mut t, ours))
+            .await
+            .expect("gateway did not notice EOF behind a full queue");
+    }
+
+    /// A telnet far end asking for options without reading the answers
+    /// (M06): the answers count against the relay limit, and past it the
+    /// bridge ends with an overflow rather than holding them all.
+    #[tokio::test(start_paused = true)]
+    async fn answers_to_option_requests_count_against_the_limit() {
+        let (ours, mut far) = tokio::io::duplex(64);
+        // Past the limit by more than the duplex holds, so the bridge has
+        // read past it before the last request can be written.
+        let input = [IAC, WILL, 1].repeat(RELAY_QUEUE_LIMIT / 3 + 100);
+        let mut caller = BlockedCaller;
+        let (far_in, mut far_out) = tokio::io::split(&mut far);
+        let _deaf = far_in;
+        tokio::select! {
+            done = line_bridge(&mut caller, ours) => {
+                let e = done.expect_err("an overflow");
+                assert!(overflowed(&e).is_some_and(|q| q <= RELAY_QUEUE_LIMIT), "{e}");
+            },
+            _ = far_out.write_all(&input) => panic!("every request taken, the answers held"),
         }
     }
 

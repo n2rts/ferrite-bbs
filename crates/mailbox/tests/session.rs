@@ -1174,6 +1174,39 @@ async fn hanging_up_on_a_stalled_circuit_ends_the_relay() {
     .expect("the circuit let go");
 }
 
+/// More pasted into `C` than a stalled far end will take, past the relay
+/// limit (M06): the user is told, the session ends with the overflow, and
+/// what was pasted after is never run as commands.
+#[tokio::test]
+async fn pasting_past_the_relay_limit_ends_the_session() {
+    use ferrite_mailbox::gateway::{RELAY_QUEUE_LIMIT, overflowed};
+    let (cx, _) = context(vec![]);
+    let node = Arc::new(FarNode::default());
+    *cx.onward.lock().unwrap() = Some(node.clone());
+    let line = "x".repeat(4000);
+    let mut lines = vec!["q3def", "secret-3", "C q3def-7"];
+    lines.extend(std::iter::repeat_n(line.as_str(), RELAY_QUEUE_LIMIT / 4000 + 2));
+    lines.extend(["L", "B"]);
+    let mut t = Script::new(&lines);
+    let ended = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        run(&mut t, &cx, Identity::Password),
+    )
+    .await
+    .expect("ended at once");
+    let e = ended.expect_err("ended by the overflow");
+    assert!(overflowed(&e).is_some_and(|q| q <= RELAY_QUEUE_LIMIT), "{e}");
+    let out = &t.output;
+    assert!(
+        out.contains(
+            "More than 256 KiB typed ahead of Q3DEF-7, which isn't taking it; disconnecting."
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("Msg#") && !out.contains("No messages") && !out.contains("73!"), "{out}");
+    assert_eq!(t.input.iter().filter(|l| *l == "L").count(), 1, "never read");
+}
+
 /// The caller hangs up while `C` is still waiting (M05): the connect is
 /// given up then, not when it would have answered, and the session ends.
 /// (The node, its waiter gone, disconnects an answer that comes later.)

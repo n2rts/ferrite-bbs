@@ -157,6 +157,7 @@ mailbox.one_time_code_setup_started
 mailbox.one_time_codes_removed
 mailbox.one_time_codes_set_up
 mailbox.password_changed
+mailbox.relay_overflow
 mailbox.released
 mailbox.revoked
 mailbox.roles_changed

@@ -84,7 +84,7 @@ every mailbox command).
 | `Q` (callbook query) | Partial | Says there's no callbook. Not planned: a callbook lookup, which needs an online callbook service |
 | `CONV [channel]` | Implemented | |
 | `D`, `DU`, `U`, `W`, `Z` (files) | Missing | Download, upload, list, delete files: they go with `start ftp`. On hold, the station's choice (2026-12-27) |
-| `E`, `ESCAPE` | Not planned | A gateway or `C` session ends when the far end closes, or after 30 idle minutes; an escape character typed over a packet link is easily sent by mistake |
+| `E`, `ESCAPE` | Not planned | A gateway or `C` session ends when the far end closes, or after 30 idle minutes (more than 256 KiB typed ahead of a far end that isn't taking it ends the whole session); an escape character typed over a packet link is easily sent by mistake |
 | `X` | Implemented | Expert prompt |
 | `XA` (the area in the prompt) | Partial | Ferrite's prompt always names the area, expert or not; no toggle is planned, since there's nothing to turn on |
 | `XN` (the node's alias and call in the prompt) | Not planned | Ferrite's prompt is its own (the area); the node's alias and call are in `I` and `N` |

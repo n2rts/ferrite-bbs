@@ -40,38 +40,40 @@ pub struct OnwardLink {
     pub to: mpsc::Sender<Vec<u8>>,
 }
 
-/// Lines typed ahead of a far end that isn't taking them: past this many,
-/// the user's input waits too.
-const TYPED_AHEAD: usize = 32;
-
 /// Joins `t` to `link` until either end closes, or nothing passes either
 /// way for [`IDLE`](crate::gateway::IDLE). Each line the user types goes
 /// with a CR, the packet line ending; what comes back has its line endings
 /// made the terminal's. Prompts without one (`bbs>`) show as they arrive.
 ///
 /// A far end that has stopped taking data holds up only what's typed for
-/// it: the user is still heard (a hang-up ends the relay), and so is the far
-/// end, and the idle limit still runs.
+/// it, up to [`RELAY_QUEUE_LIMIT`](crate::gateway::RELAY_QUEUE_LIMIT) bytes
+/// (then an [`Overflow`](crate::gateway::Overflow)): the user is still heard
+/// (a hang-up ends the relay), and so is the far end, and the idle limit
+/// still runs.
 pub async fn relay<T: Terminal + ?Sized>(t: &mut T, link: &mut OnwardLink) -> io::Result<()> {
     let mut lines = Lines::default();
     let mut typed: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut held = 0;
     loop {
         tokio::select! {
             data = link.from.recv() => {
                 let Some(data) = data else { return Ok(()) };
                 let out = lines.feed(&data);
                 if !out.is_empty() {
-                    t.write_raw(&out).await?;
+                    crate::gateway::display(t, &out).await?;
                 }
             }
             // Cancel-safe: a place in the queue, nothing sent until it's had.
             room = link.to.reserve(), if !typed.is_empty() => {
                 let Ok(room) = room else { return Ok(()) };
-                room.send(typed.pop_front().expect("not empty"));
+                let line = typed.pop_front().expect("not empty");
+                held -= line.len();
+                room.send(line);
             }
             // Cancel-safe, as Terminal requires: a partial line survives the
-            // far end's data arriving first.
-            line = t.read_line_bytes(), if typed.len() < TYPED_AHEAD => {
+            // far end's data arriving first. Always read, so a hang-up is
+            // seen however much is queued.
+            line = t.read_line_bytes() => {
                 let Some(mut line) = line? else {
                     // The user has gone: what they typed last goes if
                     // there's room for it, without waiting.
@@ -83,6 +85,10 @@ pub async fn relay<T: Terminal + ?Sized>(t: &mut T, link: &mut OnwardLink) -> io
                     return Ok(());
                 };
                 line.push(b'\r');
+                if held + line.len() > crate::gateway::RELAY_QUEUE_LIMIT {
+                    return Err(io::Error::other(crate::gateway::Overflow { queued: held }));
+                }
+                held += line.len();
                 typed.push_back(line);
             }
             () = tokio::time::sleep(crate::gateway::IDLE) => return Ok(()),

@@ -32,8 +32,10 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use ferrite_mailbox::Terminal;
-use ferrite_mailbox::gateway::IDLE;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufStream, ReadBuf};
+use ferrite_mailbox::gateway::{self, IDLE, LAST_WORDS};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufStream, ReadBuf,
+};
 
 const IAC: u8 = 255;
 const DONT: u8 = 254;
@@ -535,19 +537,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Terminal for TelnetTerminal<S> {
             self.echo_agreed = false;
             self.send(&back).await?;
         }
-        // Telnet to telnet: pass bytes through untouched, including anything
-        // already buffered; or until nothing has passed either way for the
-        // gateway's idle limit, as for line terminals (a far end that has
-        // stopped taking data, or gone silent, can't hold the session).
+        // Telnet to telnet: bytes pass through untouched, including anything
+        // already buffered, until either side closes, or nothing has passed
+        // either way for the gateway's idle limit. The far end closing
+        // leaves the user's side open: the mailbox prompts there next.
         let base = tokio::time::Instant::now();
         let last = AtomicU64::new(0);
         let mut remote = Watched { inner: &mut remote, base, last: &last };
-        let copied = tokio::select! {
-            copied = tokio::io::copy_bidirectional(&mut self.stream, &mut remote) => copied,
-            () = idle(base, &last) => return Ok(()),
+        let (mut user_in, mut user_out) = tokio::io::split(&mut self.stream);
+        let (mut far_in, mut far_out) = tokio::io::split(&mut remote);
+        let ended = tokio::select! {
+            // A copy flushes as it goes, and at the far end's close.
+            copied = tokio::io::copy(&mut far_in, &mut user_out) => copied.map(|_| ()),
+            sent = pass_on(&mut user_in, &mut far_out) => sent,
+            () = idle(base, &last) => Ok(()),
         };
-        match copied {
-            Ok(_) => Ok(()),
+        match ended {
             Err(e)
                 if matches!(
                     e.kind(),
@@ -556,7 +561,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Terminal for TelnetTerminal<S> {
             {
                 Ok(())
             }
-            Err(e) => Err(e),
+            other => other,
         }
     }
 
@@ -617,6 +622,40 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Watched<'_, S> {
     }
 }
 
+/// The user's bytes to a gateway's far end until the user closes. They're
+/// queued, up to the relay limit, while the far end isn't taking them, and
+/// the user is still read meanwhile, so a hang-up is seen; past the limit,
+/// an [`Overflow`](ferrite_mailbox::gateway::Overflow).
+async fn pass_on<R, W>(user: &mut R, far: &mut W) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 2048];
+    loop {
+        tokio::select! {
+            // Cancel-safe: nothing is read unless it completes.
+            n = user.read(&mut buf) => match n? {
+                0 => {
+                    // What's left goes if it can soon.
+                    let _ = tokio::time::timeout(LAST_WORDS, far.write_all(&out)).await;
+                    let _ = tokio::time::timeout(LAST_WORDS, far.flush()).await;
+                    return Ok(());
+                }
+                n => gateway::queue(&mut out, &buf[..n])?,
+            },
+            // Cancel-safe: nothing is written unless it completes.
+            n = far.write(&out), if !out.is_empty() => match n? {
+                0 => return Ok(()),
+                n => {
+                    out.drain(..n);
+                }
+            },
+        }
+    }
+}
+
 /// Returns once nothing has passed (`last`, after `base`) for the
 /// gateway idle limit.
 async fn idle(base: tokio::time::Instant, last: &AtomicU64) {
@@ -633,6 +672,73 @@ async fn idle(base: tokio::time::Instant, last: &AtomicU64) {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, duplex};
+
+    /// A telnet gateway's far end says goodbye and closes (M06): the bridge
+    /// ends then, with the goodbye shown, and the user's side still open for
+    /// the mailbox's next words.
+    #[tokio::test(start_paused = true)]
+    async fn the_far_end_closing_hands_the_user_back_to_the_mailbox() {
+        let ls = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote = tokio::net::TcpStream::connect(ls.local_addr().unwrap()).await.unwrap();
+        let (mut far, _) = ls.accept().await.unwrap();
+        let (mut client, server) = duplex(4096);
+        let mut t = TelnetTerminal::new(server, "test");
+        far.write_all(b"73\r\n").await.unwrap();
+        drop(far);
+        // Allow the current implementation to reach the idle timeout too,
+        // so failure to preserve the BBS write half is observable.
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(IDLE * 2, t.bridge(remote)).await.unwrap().unwrap();
+        let reply = t.write_text("Back at Q1ABC.\n").await;
+        assert!(
+            reply.is_ok() && started.elapsed() < Duration::from_secs(10),
+            "return took {:?}, mailbox write {reply:?}",
+            started.elapsed()
+        );
+        let expected = b"73\r\nBack at Q1ABC.\r\n";
+        let mut got = vec![0; expected.len()];
+        tokio::time::timeout(Duration::from_secs(1), client.read_exact(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, expected);
+    }
+
+    /// More typed through a telnet gateway than its far end will take, past
+    /// the relay limit (M06): an overflow, which ends the session.
+    #[tokio::test(start_paused = true)]
+    async fn typing_past_the_relay_limit_overflows() {
+        let (mut typing, mut user) = duplex(64 * 1024);
+        let (mut far, _deaf) = duplex(64);
+        let limit = gateway::RELAY_QUEUE_LIMIT;
+        let paste = tokio::spawn(async move {
+            let _ = typing.write_all(&vec![b'x'; limit + 128 * 1024]).await;
+            typing
+        });
+        let e = tokio::time::timeout(Duration::from_secs(10), pass_on(&mut user, &mut far))
+            .await
+            .expect("ended at once")
+            .expect_err("an overflow");
+        assert!(gateway::overflowed(&e).is_some_and(|q| q <= limit), "{e}");
+        drop(user);
+        let _ = paste.await;
+    }
+
+    /// The user hangs up on a silent far end (M06): the bridge ends then,
+    /// not at the idle limit.
+    #[tokio::test(start_paused = true)]
+    async fn a_hang_up_ends_a_bridge_to_a_silent_far_end() {
+        let ls = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote = tokio::net::TcpStream::connect(ls.local_addr().unwrap()).await.unwrap();
+        let (_far, _) = ls.accept().await.unwrap();
+        let (client, server) = duplex(4096);
+        let mut t = TelnetTerminal::new(server, "test");
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(10), t.bridge(remote))
+            .await
+            .expect("a caller hang-up must not wait for the idle timer")
+            .unwrap();
+    }
 
     /// A telnet gateway whose far end goes quiet (M06): the bridge ends once
     /// nothing has passed either way for the idle limit, counted from the
