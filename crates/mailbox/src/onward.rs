@@ -41,7 +41,8 @@ pub struct OnwardLink {
 }
 
 /// Joins `t` to `link` until either end closes, or nothing passes either
-/// way for [`IDLE`](crate::gateway::IDLE). Each line the user types goes
+/// way for [`IDLE`](crate::gateway::IDLE); the user closing is
+/// [`UserGone`](crate::gateway::UserGone). Each line the user types goes
 /// with a CR, the packet line ending; what comes back has its line endings
 /// made the terminal's. Prompts without one (`bbs>`) show as they arrive.
 ///
@@ -82,7 +83,7 @@ pub async fn relay<T: Terminal + ?Sized>(t: &mut T, link: &mut OnwardLink) -> io
                             break;
                         }
                     }
-                    return Ok(());
+                    return Err(crate::gateway::user_gone());
                 };
                 line.push(b'\r');
                 if held + line.len() > crate::gateway::RELAY_QUEUE_LIMIT {

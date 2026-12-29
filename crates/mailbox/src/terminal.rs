@@ -64,6 +64,8 @@ pub trait Terminal: Send {
     /// Joins this connection to a TCP stream until either side closes, for
     /// gateway commands: a line at a time ([`crate::gateway::line_bridge`]),
     /// which works on any terminal. Telnet passes bytes through instead.
+    /// The user closing ends it as
+    /// [`UserGone`](crate::gateway::UserGone).
     fn bridge(
         &mut self,
         remote: tokio::net::TcpStream,

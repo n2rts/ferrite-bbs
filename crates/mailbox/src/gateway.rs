@@ -64,6 +64,29 @@ pub fn queue(out: &mut Vec<u8>, more: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// The user hung up during a relay (`C`, a gateway): the session ends as
+/// a disconnect, with nothing more written to them.
+#[derive(Debug)]
+pub struct UserGone;
+
+impl std::fmt::Display for UserGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the user hung up")
+    }
+}
+
+impl std::error::Error for UserGone {}
+
+/// A relay's end because the user hung up ([`UserGone`]).
+pub fn user_gone() -> io::Error {
+    io::Error::other(UserGone)
+}
+
+/// Whether `e` is a relay's [`UserGone`].
+pub fn left(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|i| i.is::<UserGone>())
+}
+
 /// The bytes queued, if `e` is an [`Overflow`].
 pub fn overflowed(e: &io::Error) -> Option<usize> {
     e.get_ref()?.downcast_ref::<Overflow>().map(|o| o.queued)
@@ -78,7 +101,8 @@ pub async fn display<T: Terminal + ?Sized>(t: &mut T, data: &[u8]) -> io::Result
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the user isn't taking output"))?
 }
 
-/// Joins `t` to `remote` until either side closes, or [`IDLE`] passes.
+/// Joins `t` to `remote` until either side closes, or [`IDLE`] passes;
+/// the user closing is [`UserGone`].
 ///
 /// A far end that has stopped taking data holds up only what's for it, up
 /// to [`RELAY_QUEUE_LIMIT`]: the user is still heard (a hang-up ends the
@@ -124,7 +148,7 @@ where
                 let Some(line) = line? else {
                     // The user has gone: what's left goes if it can soon.
                     let _ = tokio::time::timeout(LAST_WORDS, to.write_all(&out)).await;
-                    return Ok(());
+                    return Err(user_gone());
                 };
                 // A literal 0xFF in what the user typed is doubled for telnet.
                 let mut sent = Vec::with_capacity(line.len() + 2);
@@ -142,8 +166,14 @@ where
     }
 }
 
-fn gone(e: &io::Error) -> bool {
-    matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe)
+/// Whether `e` says the other end of a connection has gone.
+pub(crate) fn gone(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionAborted
+    )
 }
 
 /// Takes telnet commands out of a byte stream, answering each option
@@ -286,10 +316,11 @@ mod tests {
         to.send(b"waiting".to_vec()).await.unwrap();
         let mut link = crate::onward::OnwardLink { from, to };
         let mut t = Typist { lines: (0..32).map(|_| "one".to_string()).collect(), shown: vec![] };
-        let _ =
+        let ended =
             tokio::time::timeout(Duration::from_secs(10), crate::onward::relay(&mut t, &mut link))
                 .await
                 .expect("C did not notice EOF behind a full queue");
+        assert!(ended.is_err_and(|e| left(&e)));
     }
 
     /// The same for a gateway, with 20 KB queued (after a short try at
@@ -298,9 +329,10 @@ mod tests {
     async fn a_gateway_sees_a_hang_up_behind_queued_lines() {
         let (ours, _far) = tokio::io::duplex(64);
         let mut t = Typist { lines: (0..5).map(|_| "x".repeat(4000)).collect(), shown: vec![] };
-        let _ = tokio::time::timeout(Duration::from_secs(10), line_bridge(&mut t, ours))
+        let ended = tokio::time::timeout(Duration::from_secs(10), line_bridge(&mut t, ours))
             .await
             .expect("gateway did not notice EOF behind a full queue");
+        assert!(ended.is_err_and(|e| left(&e)));
     }
 
     /// A telnet far end asking for options without reading the answers
@@ -337,10 +369,11 @@ mod tests {
             shown: Vec::new(),
         };
         let started = tokio::time::Instant::now();
-        tokio::time::timeout(Duration::from_secs(60), line_bridge(&mut t, ours))
+        let e = tokio::time::timeout(Duration::from_secs(60), line_bridge(&mut t, ours))
             .await
             .expect("the bridge ends with the user")
-            .unwrap();
+            .unwrap_err();
+        assert!(left(&e), "{e}");
         assert!(
             started.elapsed() <= LAST_WORDS + Duration::from_secs(1),
             "{:?}",

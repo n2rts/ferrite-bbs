@@ -622,7 +622,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Watched<'_, S> {
     }
 }
 
-/// The user's bytes to a gateway's far end until the user closes. They're
+/// The user's bytes to a gateway's far end until the user closes
+/// ([`UserGone`](ferrite_mailbox::gateway::UserGone)). They're
 /// queued, up to the relay limit, while the far end isn't taking them, and
 /// the user is still read meanwhile, so a hang-up is seen; past the limit,
 /// an [`Overflow`](ferrite_mailbox::gateway::Overflow).
@@ -641,7 +642,7 @@ where
                     // What's left goes if it can soon.
                     let _ = tokio::time::timeout(LAST_WORDS, far.write_all(&out)).await;
                     let _ = tokio::time::timeout(LAST_WORDS, far.flush()).await;
-                    return Ok(());
+                    return Err(gateway::user_gone());
                 }
                 n => gateway::queue(&mut out, &buf[..n])?,
             },
@@ -734,10 +735,11 @@ mod tests {
         let (client, server) = duplex(4096);
         let mut t = TelnetTerminal::new(server, "test");
         drop(client);
-        tokio::time::timeout(Duration::from_secs(10), t.bridge(remote))
+        let e = tokio::time::timeout(Duration::from_secs(10), t.bridge(remote))
             .await
             .expect("a caller hang-up must not wait for the idle timer")
-            .unwrap();
+            .unwrap_err();
+        assert!(gateway::left(&e), "{e}");
     }
 
     /// A telnet gateway whose far end goes quiet (M06): the bridge ends once

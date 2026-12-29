@@ -16,6 +16,10 @@ struct Script {
     input: VecDeque<String>,
     output: String,
     store: Option<StoreHandle>,
+    /// Once the input has run out, writes fail as on a connection the
+    /// user has hung up.
+    hangs_up: bool,
+    hung_up: bool,
 }
 
 impl Script {
@@ -24,6 +28,8 @@ impl Script {
             input: lines.iter().map(|s| s.to_string()).collect(),
             output: String::new(),
             store: None,
+            hangs_up: false,
+            hung_up: false,
         }
     }
 }
@@ -61,11 +67,18 @@ impl Terminal for Script {
                         .unwrap()
                         .unwrap();
                 }
-                _ => return Ok(self.input.pop_front()),
+                _ => {
+                    let line = self.input.pop_front();
+                    self.hung_up |= line.is_none() && self.hangs_up;
+                    return Ok(line);
+                }
             }
         }
     }
     async fn write_text(&mut self, text: &str) -> io::Result<()> {
+        if self.hung_up {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         self.output.push_str(text);
         Ok(())
     }
@@ -1205,6 +1218,19 @@ async fn pasting_past_the_relay_limit_ends_the_session() {
     );
     assert!(!out.contains("Msg#") && !out.contains("No messages") && !out.contains("73!"), "{out}");
     assert_eq!(t.input.iter().filter(|l| *l == "L").count(), 1, "never read");
+}
+
+/// The user hangs up during `C` (M06, live): the session ends as a
+/// disconnect, not a failure, though "Back at" finds the connection gone.
+#[tokio::test]
+async fn hanging_up_during_c_is_a_disconnect() {
+    let (cx, _) = context(vec![]);
+    *cx.onward.lock().unwrap() = Some(Arc::new(FarNode::default()));
+    let mut t = Script::new(&["q3def", "secret-3", "C q2xyz-7", "hello"]);
+    t.hangs_up = true;
+    let ended = run(&mut t, &cx, Identity::Password).await.expect("no failure");
+    assert!(matches!(ended, Ended::Disconnected), "{ended:?}");
+    assert!(t.output.contains("Connected to Q2XYZ-7."), "{}", t.output);
 }
 
 /// The caller hangs up while `C` is still waiting (M05): the connect is

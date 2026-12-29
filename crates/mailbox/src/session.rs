@@ -143,6 +143,17 @@ pub struct PortInfo {
     pub heard: Option<i64>,
 }
 
+/// Back at the BBS after `C` or a gateway. A user who hung up as the far
+/// end closed finds the connection gone here: that's no failure, and the
+/// next read ends the session as a disconnect. (A hang-up the relay saw
+/// ends it already, as [`UserGone`](crate::gateway::UserGone).)
+async fn back_at<T: Terminal + ?Sized>(t: &mut T, own: &str) -> io::Result<()> {
+    match t.write_text(&format!("\nBack at {own}.\n")).await {
+        Err(e) if crate::gateway::gone(&e) => Ok(()),
+        other => other,
+    }
+}
+
 /// Tells the user, if their connection will take it soon, that the session
 /// is ending because more was typed than `far` would take
 /// ([`RELAY_QUEUE_LIMIT`](crate::gateway::RELAY_QUEUE_LIMIT)). What was
@@ -836,8 +847,10 @@ impl<'a> Session<'a> {
         if let Some(g) =
             self.cx.config.get().gateway.iter().find(|g| g.name.eq_ignore_ascii_case(&cmd)).cloned()
         {
-            self.gateway(t, &g).await?;
-            return Ok(Flow::Continue);
+            return match self.gateway(t, &g).await {
+                Err(e) if crate::gateway::left(&e) => Ok(Flow::End(Ended::Disconnected)),
+                done => done.map(|()| Flow::Continue),
+            };
         }
         let sysop = self.user.is_sysop();
         // A bare number reads that message, as JNOS does.
@@ -888,7 +901,10 @@ impl<'a> Session<'a> {
             "KU" => self.unkill(t, rest).await?,
             // As JNOS: N is the node list; a name is registered with NAME.
             "N" | "NODES" => self.nodes(t, rest).await?,
-            "C" | "CONNECT" => self.connect(t, rest).await?,
+            "C" | "CONNECT" => match self.connect(t, rest).await {
+                Err(e) if crate::gateway::left(&e) => return Ok(Flow::End(Ended::Disconnected)),
+                done => done?,
+            },
             "NR" | "NROUTE" => self.neighbors(t).await?,
             "P" | "PORTS" => self.ports(t).await?,
             "J" | "JHEARD" => self.jheard(t).await?,
@@ -2521,7 +2537,11 @@ impl<'a> Session<'a> {
         drop(link);
         tracing::info!(
             event = "mailbox.connect_ended", user = %self.user.login, target = %dest,
-            outcome = if relayed.is_ok() { "ok" } else { "failed" },
+            outcome = match &relayed {
+                Ok(()) => "ok",
+                Err(e) if crate::gateway::left(e) => "ok",
+                Err(_) => "failed",
+            },
             duration_ms = started.elapsed().as_millis() as u64, "mailbox: connection out ended",
         );
         if let Err(e) = &relayed
@@ -2534,7 +2554,7 @@ impl<'a> Session<'a> {
             overflow_notice(t, &dest).await;
         }
         relayed?;
-        t.write_text(&format!("\nBack at {}.\n", self.cx.own())).await
+        back_at(t, &self.cx.own()).await
     }
 
     // ---- gateways ----
@@ -2599,9 +2619,7 @@ impl<'a> Session<'a> {
                         t.write_text("Connected. Disconnect from the far end to come back.\n")
                             .await?;
                         match t.bridge(stream).await {
-                            Ok(()) => {
-                                t.write_text(&format!("\nBack at {}.\n", self.cx.own())).await
-                            }
+                            Ok(()) => back_at(t, &self.cx.own()).await,
                             Err(e) if e.kind() == io::ErrorKind::Unsupported => {
                                 t.write_text("That gateway isn't available on this connection.\n")
                                     .await
