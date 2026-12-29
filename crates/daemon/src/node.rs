@@ -3138,6 +3138,60 @@ mod tests {
         assert!(got.iter().any(is(Unnumbered::Disc)), "disconnected: {got:?}");
     }
 
+    /// Both ends open at once (A06): the far end's SABM crosses ours. The
+    /// link comes up once, for the open that was waiting: one terminal, no
+    /// mailbox session for the crossing SABM, no SABM resent, and the late
+    /// UA to ours changes nothing. What the far end sends next reaches that
+    /// terminal, and what it writes goes out on the link.
+    #[tokio::test]
+    async fn a_simultaneous_open_has_one_terminal() {
+        let (bbs, far) = (Address::parse("Q1ABC").unwrap(), Address::parse("Q2XYZ").unwrap());
+        let (mut d, mut cmds, peer) = direct(&far).await;
+        d.port_names.push("TO-Q2".into());
+        let (reply, mut wait) = oneshot::channel();
+        let open =
+            Cmd::ConnectAx25 { local: bbs.clone(), port: "to-q2".into(), dest: far.clone(), reply };
+        d.on_cmd(open).await;
+        assert_eq!(heard(&peer).await.iter().filter(|f| is(Unnumbered::Sabm)(f)).count(), 1);
+
+        d.on_frame(0, frame(&bbs, &far, sabm(), b"")).await;
+        let mut t = wait.try_recv().expect("the open has its link").expect("connected");
+        let got = heard(&peer).await;
+        assert!(got.iter().any(is(Unnumbered::Ua)), "the crossing SABM answered: {got:?}");
+        let ua = Control::U { kind: Unnumbered::Ua, pf: true };
+        d.on_frame(0, frame(&bbs, &far, ua, b"")).await;
+        let key = (bbs.clone(), far.clone());
+        assert_eq!(d.direct.len(), 1);
+        let epoch = d.direct[&key].1;
+        assert_eq!(d.links[&key].state(), State::Connected);
+
+        let i = Control::I { ns: 0, nr: 0, poll: false };
+        d.on_frame(0, frame(&bbs, &far, i, b"[JNOS-2.0r-rc-B1FHIM$]\r")).await;
+        assert_eq!(t.read_line().await.unwrap().as_deref(), Some("[JNOS-2.0r-rc-B1FHIM$]"));
+        t.write_text("B\n").await.unwrap();
+        pump(&mut d, &mut cmds).await;
+        let got = heard(&peer).await;
+        assert_eq!(text(&got).0, "B\r", "only the terminal's text, no greeting: {got:?}");
+        assert!(!got.iter().any(is(Unnumbered::Sabm)), "{got:?}");
+        assert_eq!((d.direct.len(), d.direct[&key].1), (1, epoch), "the same terminal");
+
+        // What's left to time is the link's own (T3, or T1 for the "B"),
+        // never our SABM: nothing resets the link.
+        let rr = Control::S { kind: ferrite_ax25::Supervisory::Rr, nr: 1, pf: false };
+        d.on_frame(0, frame(&bbs, &far, rr, b"")).await;
+        let due = d.links[&key].next_deadline().expect("T3");
+        let evs = d.links.get_mut(&key).unwrap().tick(due);
+        let sent: Vec<_> = evs
+            .iter()
+            .filter_map(|e| if let Event::Transmit(f) = e { Some(f.control) } else { None })
+            .collect();
+        assert_eq!(
+            sent,
+            [Control::S { kind: ferrite_ax25::Supervisory::Rr, nr: 1, pf: true }],
+            "an idle poll, not a SABM"
+        );
+    }
+
     /// Connections out that can't be made: no such port, and a neighbor on
     /// a port that isn't its own.
     #[tokio::test]
@@ -3444,6 +3498,85 @@ mod tests {
         d.on_frame(1, frame(&node, &caller, sabm(), b"")).await;
         let got = heard(&peers[1]).await;
         assert!(got.iter().any(is(Unnumbered::Ua)), "reconnect after repeated DISC: {got:?}");
+    }
+
+    /// A direct session at its goodbye, our DISC out, the far end's
+    /// crossing it, and that answered (A18), for `releasing_after_crossed_discs`.
+    async fn crossed_discs(
+        bbs: &Address,
+        caller: &Address,
+    ) -> (Driver, mpsc::Receiver<Cmd>, tokio::net::UdpSocket) {
+        let (mut d, mut cmds, peer) = direct(caller).await;
+        let mut nr = 0;
+        d.on_frame(0, frame(bbs, caller, sabm(), b"")).await;
+        converse(&mut d, &mut cmds, &peer, (bbs, caller), &mut nr).await;
+        d.on_frame(0, frame(bbs, caller, Control::I { ns: 0, nr, poll: false }, b"B\r")).await;
+        pump(&mut d, &mut cmds).await;
+        nr = (nr + text(&heard(&peer).await).1) % 8;
+        let rr = Control::S { kind: ferrite_ax25::Supervisory::Rr, nr, pf: false };
+        d.on_frame(0, frame(bbs, caller, rr, b"")).await;
+        pump(&mut d, &mut cmds).await;
+        assert_eq!(heard(&peer).await.iter().filter(|f| is(Unnumbered::Disc)(f)).count(), 1);
+        let key = (bbs.clone(), caller.clone());
+        assert_eq!(d.links[&key].state(), State::AwaitingRelease);
+        let disc = Control::U { kind: Unnumbered::Disc, pf: true };
+        for _ in 0..2 {
+            d.on_frame(0, frame(bbs, caller, disc, b"")).await;
+        }
+        let got = heard(&peer).await;
+        assert_eq!(got.iter().filter(|f| is(Unnumbered::Ua)(f)).count(), 2, "each DISC: {got:?}");
+        assert_eq!(d.links[&key].state(), State::AwaitingRelease, "still waiting for ours");
+        (d, cmds, peer)
+    }
+
+    /// Whether anything is left of the link between `key`'s two ends.
+    fn link_gone(d: &Driver, key: &LinkKey) -> bool {
+        !d.links.contains_key(key)
+            && !d.link_port.contains_key(key)
+            && !d.direct.contains_key(key)
+            && !d.closing.contains(key)
+            && !d.draining.contains_key(key)
+    }
+
+    /// Our DISC and the far end's cross (A18): each of the far end's is
+    /// answered UA, and the link waits for the answer to ours. When that
+    /// comes, the link, its port, and its session are gone, once: a repeated
+    /// UA brings nothing back, a repeated DISC is told DM, and a new SABM is
+    /// a new link. If it never comes, the link is let go after its retries,
+    /// the same way.
+    #[tokio::test]
+    async fn releasing_after_crossed_discs() {
+        let (bbs, caller) = (Address::parse("Q1ABC").unwrap(), Address::parse("Q3DEF").unwrap());
+        let key = (bbs.clone(), caller.clone());
+        let ua = Control::U { kind: Unnumbered::Ua, pf: true };
+        let disc = Control::U { kind: Unnumbered::Disc, pf: true };
+
+        let (mut d, _cmds, peer) = crossed_discs(&bbs, &caller).await;
+        d.on_frame(0, frame(&bbs, &caller, ua, b"")).await;
+        assert!(link_gone(&d, &key));
+        d.on_frame(0, frame(&bbs, &caller, ua, b"")).await;
+        assert!(link_gone(&d, &key));
+        assert!(heard(&peer).await.is_empty(), "a repeated UA isn't answered");
+        d.on_frame(0, frame(&bbs, &caller, disc, b"")).await;
+        assert!(link_gone(&d, &key));
+        let got = heard(&peer).await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(is(Unnumbered::Dm)(&got[0]), "{got:?}");
+        d.on_frame(0, frame(&bbs, &caller, sabm(), b"")).await;
+        assert!(heard(&peer).await.iter().any(is(Unnumbered::Ua)), "a new link");
+        assert_eq!(d.links[&key].state(), State::Connected);
+
+        let (mut d, _cmds, peer) = crossed_discs(&bbs, &caller).await;
+        let mut discs = 0;
+        while let Some(due) = d.links.get(&key).and_then(Link::next_deadline) {
+            let evs = d.links.get_mut(&key).unwrap().tick(due);
+            d.on_link_events(&key, evs).await;
+            discs += heard(&peer).await.iter().filter(|f| is(Unnumbered::Disc)(f)).count();
+        }
+        assert!(discs >= 1, "ours is resent until its retries run out");
+        assert!(link_gone(&d, &key), "and then the link is let go");
+        d.on_frame(0, frame(&bbs, &caller, ua, b"")).await;
+        assert!(link_gone(&d, &key) && heard(&peer).await.is_empty(), "a late UA");
     }
 
     #[tokio::test]
