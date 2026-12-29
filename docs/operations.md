@@ -275,16 +275,18 @@ carries, here AMPRNet's `44.0.0.0/9` and `44.128.0.0/10`. Any tunnel
   table alone on a host that also serves the internet: an unreachable
   route there would drop replies to internet clients that happen to have
   addresses in those networks.
-- **An AXUDP neighbor over the internet.** Set its `peer` to its
-  `host:port` as the other sysop gives it (a LinBPQ `MAP` line names
-  both), and `bind` to the address and port your MAP line gives them
-  (10093 if you don't choose). A name on dynamic DNS is fine: ferrite
+- **An AXUDP neighbor over the internet, and peers named by DNS.** Set its
+  `peer` to its `host:port` as the other sysop gives it (a LinBPQ `MAP`
+  line names both), and `bind` to the address and port your MAP line gives
+  them (10093 if you don't choose). A name on dynamic DNS is fine: ferrite
   asks the system's resolver again every 5 minutes, and at once when the
-  link fails, and follows the address when it moves
-  (`axip.peer_resolved`; `axip.peer_unresolved` while it doesn't resolve,
-  keeping the last address). The firewall has to let the neighbor's UDP
-  in from any address, since its address changes; ferrite drops frames
-  from anyone not configured.
+  link fails, and follows the address when it moves (`axip.peer_resolved`;
+  `axip.peer_unresolved` while it doesn't resolve, keeping the last
+  address). The firewall has to let the neighbor's UDP in from any
+  address, since its address changes; ferrite drops frames from anyone not
+  configured. A raw AXIP `peer` can be a host name too, with no port (raw
+  IP has none), looked up the same way; its firewall rule then lets IP
+  protocol 93 in from any address.
 - **A LinBPQ neighbor.** Its sysop's `MAP` line says which kind:
   `MAP CALL address B` is raw AXIP (`kind = "ip"`, `peer` the address),
   and `MAP CALL address UDP port B` is AXUDP. The `B` means it sends

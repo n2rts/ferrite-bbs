@@ -257,7 +257,8 @@ guest_login = true
 # address or one UDP port. kind = "ip" is AXIP (IP protocol 93; needs
 # CAP_NET_RAW, which the systemd unit grants). kind = "udp" is AXUDP, e.g.
 # through axip-bridge on a machine that has raw IP.
-# For udp, `peer` is "address:port" or "name:port". A name (dynamic DNS,
+# For ip, `peer` is an IPv4 address or a host name, with no port (raw IP
+# has none); for udp, "address:port" or "name:port". A name (dynamic DNS,
 # say) is looked up again every 5 minutes and when the link to it fails, so
 # a peer whose address moves is followed; until it first resolves, the port
 # is open and waiting, and its neighbor is down. `bind` defaults to

@@ -964,7 +964,9 @@ fn default_nr_window() -> u8 {
 pub struct Axip {
     pub name: String,
     pub kind: AxipKind,
-    /// The peer: an IP address for `ip`, `host:port` for `udp`.
+    /// The peer. For `ip`: an IPv4 address, or a host name (no port: raw
+    /// IP has none). For `udp`: `address:port` or `host:port`. A name is
+    /// looked up by DNS, and again every 5 minutes and when the link fails.
     pub peer: String,
     /// For `udp`: the local address to bind.
     #[serde(default)]
@@ -1240,6 +1242,11 @@ pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
     // by their sender: two ports to the same peer there couldn't be told apart.
     let mut peers: Vec<(String, &str)> = Vec::new();
     for port in &config.axip {
+        if port.kind == AxipKind::Ip
+            && let Err(why) = raw_peer(&port.peer)
+        {
+            return Err(invalid(&format!("[[axip]] {}: peer {:?} {why}", port.name, port.peer)));
+        }
         let local = match port.kind {
             AxipKind::Ip => format!("ip {:?}", port.source),
             AxipKind::Udp => format!("udp {:?}", port.bind),
@@ -1370,6 +1377,39 @@ impl fmt::Display for LogLevel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+/// Why `peer` won't do for raw AXIP, if it won't: it must be an IPv4
+/// address or a host name.
+fn raw_peer(peer: &str) -> Result<(), &'static str> {
+    let peer = peer.trim();
+    match peer.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(_)) => Ok(()),
+        Ok(std::net::IpAddr::V6(_)) => {
+            Err("is IPv6: raw AXIP here is IPv4 only (AXUDP, kind = \"udp\", takes IPv6)")
+        }
+        Err(_) if peer.contains(':') => Err(
+            "has a port: raw AXIP has none (an address or a host name; host:port is for kind = \"udp\")",
+        ),
+        Err(_) if host_name(peer) => Ok(()),
+        Err(_) => Err("isn't an IPv4 address or a host name"),
+    }
+}
+
+/// Whether `s` is a DNS host name: dot-separated labels of letters, digits
+/// and hyphens, none empty or starting or ending with a hyphen, with an
+/// optional final dot.
+fn host_name(s: &str) -> bool {
+    let s = s.strip_suffix('.').unwrap_or(s);
+    !s.is_empty()
+        && s.len() <= 253
+        && s.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 #[cfg(test)]
@@ -1543,6 +1583,41 @@ mod tests {
         assert!(load(&write(dir.path(), "ferrite.toml", &ports("192.0.2.2"))).is_ok());
         let err = parse_err(&ports("192.0.2.1"));
         assert!(err.to_string().contains("A both have peer 192.0.2.1"), "{err}");
+    }
+
+    /// A raw AXIP peer is an IPv4 address or a host name to look up; a port
+    /// (that's udp's `host:port`) or IPv6 (raw IP here is IPv4) is refused
+    /// rather than left to fail at every lookup or send.
+    #[test]
+    fn a_raw_peer_is_an_address_or_a_host_name() {
+        let port = |peer: &str| {
+            format!(
+                "[station]\ncallsign = \"Q1ABC\"\n[[axip]]\nname = \"A\"\nkind = \"ip\"\n\
+                 peer = \"{peer}\"\nsource = \"192.0.2.9\"\nneighbor = \"Q2XYZ-7\"\n"
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for good in [
+            "192.0.2.1",
+            "q2xyz.example.org",
+            "Q2XYZ.Example.ORG.",
+            "localhost",
+            " q2-xyz.example.org ",
+        ] {
+            assert!(load(&write(dir.path(), "ferrite.toml", &port(good))).is_ok(), "{good}");
+        }
+        for (bad, why) in [
+            ("q2xyz.example.org:10093", "has a port"),
+            ("192.0.2.1:93", "has a port"),
+            ("2001:db8::1", "is IPv6"),
+            ("q2xyz..example.org", "isn't an IPv4 address or a host name"),
+            ("-q2xyz.example.org", "isn't an IPv4 address or a host name"),
+            ("q2 xyz", "isn't an IPv4 address or a host name"),
+            ("", "isn't an IPv4 address or a host name"),
+        ] {
+            let err = parse_err(&port(bad)).to_string();
+            assert!(err.contains(&format!("[[axip]] A: peer {bad:?} {why}")), "{bad}: {err}");
+        }
     }
 
     #[test]

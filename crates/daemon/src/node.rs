@@ -611,17 +611,20 @@ impl Port {
     }
 }
 
-/// A UDP peer given by name (`host:port`): looked up again every
-/// [`LOOKUP_EVERY`], at once when the link to it fails, and every
-/// [`LOOKUP_RETRY`] while the name doesn't resolve, so a peer on dynamic
-/// DNS is followed when its address moves. Each lookup is the system's
-/// (`getaddrinfo`, as everything else here), and until one succeeds the
-/// last address found stays in use.
+/// A peer given by name (`host` for raw IP, `host:port` for UDP): looked
+/// up again every [`LOOKUP_EVERY`], at once when the link to it fails, and
+/// every [`LOOKUP_RETRY`] while the name doesn't resolve, so a peer on
+/// dynamic DNS is followed when its address moves. Each lookup is the
+/// system's (`getaddrinfo`, as everything else here), and until one
+/// succeeds the last address found stays in use.
 #[derive(Debug, Clone)]
 struct Lookup {
     name: String,
     /// The socket's family: an address of the other can't be sent to.
     v4: bool,
+    /// Raw IP: the name has no port, and the address found is keyed by its
+    /// IP alone ([`resolve`]).
+    raw: bool,
     due: Instant,
     running: bool,
     /// The last lookup failed (said once, when it starts failing).
@@ -642,6 +645,22 @@ type Resolver = Arc<
         + Send
         + Sync,
 >;
+
+/// `name` looked up by `resolver`. Raw IP has no ports: its name is a
+/// host alone, asked for as `host:0`, and the address found has port 0,
+/// as raw peers are keyed ([`Shared::peer_key`]).
+fn resolve(
+    resolver: &Resolver,
+    name: &str,
+    v4: bool,
+    raw: bool,
+) -> std::pin::Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>> {
+    if !raw {
+        return resolver(name.to_string(), v4);
+    }
+    let found = resolver(format!("{name}:0"), v4);
+    Box::pin(async move { found.await.map(|a| SocketAddr::new(a.ip(), 0)) })
+}
 
 /// The system's lookups ([`look_up`]).
 fn system_resolver() -> Resolver {
@@ -1003,14 +1022,15 @@ async fn start_with(
         // up until it does.
         let (mut peer, mut lookup) = match peer {
             Peer::Fixed(a) => (Some(a), None),
-            Peer::Named { name, v4 } => {
+            Peer::Named { name, v4, raw } => {
                 let now = Instant::now();
-                match (driver.resolver)(name.clone(), v4).await {
+                match resolve(&driver.resolver, &name, v4, raw).await {
                     Ok(a) => (
                         Some(a),
                         Some(Lookup {
                             name,
                             v4,
+                            raw,
                             due: now + LOOKUP_EVERY,
                             running: false,
                             failing: false,
@@ -1026,6 +1046,7 @@ async fn start_with(
                             Some(Lookup {
                                 name,
                                 v4,
+                                raw,
                                 due: now + LOOKUP_RETRY,
                                 running: false,
                                 failing: true,
@@ -1295,24 +1316,33 @@ impl std::fmt::Display for Shared {
 #[derive(Debug)]
 enum Peer {
     Fixed(SocketAddr),
-    Named { name: String, v4: bool },
+    /// `raw`: raw IP, whose name is a host alone (no port).
+    Named {
+        name: String,
+        v4: bool,
+        raw: bool,
+    },
 }
 
 /// A port's socket and peer.
 fn where_from(p: &Axip) -> io::Result<(Shared, Peer)> {
     match p.kind {
         AxipKind::Ip => {
-            let ip: std::net::IpAddr = p
-                .peer
-                .parse()
-                .map_err(|_| io::Error::other(format!("bad peer address {}", p.peer)))?;
-            Ok((Shared::Raw(p.source), Peer::Fixed(SocketAddr::new(ip, 0))))
+            // An address, or a host name to look up (raw IP is IPv4 here:
+            // the config refuses anything else, with a port or IPv6).
+            let peer = match p.peer.trim().parse::<std::net::IpAddr>() {
+                Ok(ip) => Peer::Fixed(SocketAddr::new(ip, 0)),
+                Err(_) => Peer::Named { name: p.peer.trim().to_string(), v4: true, raw: true },
+            };
+            Ok((Shared::Raw(p.source), peer))
         }
         AxipKind::Udp => {
             let bind = p.bind.unwrap_or_else(|| "0.0.0.0:10093".parse().expect("literal"));
             let peer = match p.peer.trim().parse::<SocketAddr>() {
                 Ok(a) => Peer::Fixed(a),
-                Err(_) => Peer::Named { name: p.peer.trim().to_string(), v4: bind.is_ipv4() },
+                Err(_) => {
+                    Peer::Named { name: p.peer.trim().to_string(), v4: bind.is_ipv4(), raw: false }
+                }
             };
             Ok((Shared::Udp(bind), peer))
         }
@@ -1523,7 +1553,7 @@ impl Driver {
                 continue;
             }
             l.running = true;
-            let found = (self.resolver)(l.name.clone(), l.v4);
+            let found = resolve(&self.resolver, &l.name, l.v4, l.raw);
             let tx = self.resolved.clone();
             tokio::spawn(async move {
                 let _ = tx.send((idx, found.await));
@@ -3431,6 +3461,7 @@ mod tests {
             lookup: Some(Lookup {
                 name: "q2xyz.example.org:10093".into(),
                 v4: true,
+                raw: false,
                 due: Instant::now() + LOOKUP_EVERY,
                 running: true,
                 failing: false,
@@ -3798,6 +3829,223 @@ mod tests {
             assert_eq!(named.address.as_deref(), Some("unresolved"), "{named:?}");
             assert!(named.down, "named first {named_first}: {named:?}");
             let sent = heard(&peer).await;
+            assert!(sent.iter().any(|f| f.dest.call() == "NODES"), "the fixed port sends");
+            stop.send(true).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), radio).await.unwrap().unwrap();
+        }
+    }
+
+    /// An `[[axip]]` port from its TOML.
+    fn axip(toml_text: &str) -> Axip {
+        toml::from_str(toml_text).unwrap()
+    }
+
+    /// A raw peer is an address, or a host name (no port) to look up; a
+    /// UDP one's name is `host:port`.
+    #[test]
+    fn a_raw_peer_is_an_address_or_a_name_to_look_up() {
+        let raw = |peer: &str| {
+            axip(&format!(
+                "name = 'A'\nkind = 'ip'\npeer = '{peer}'\nsource = '192.0.2.9'\nneighbor = 'Q2XYZ-7'"
+            ))
+        };
+        let (shared, peer) = where_from(&raw("192.0.2.1")).unwrap();
+        assert_eq!(shared, Shared::Raw(Some("192.0.2.9".parse().unwrap())));
+        assert!(matches!(peer, Peer::Fixed(a) if a == "192.0.2.1:0".parse().unwrap()), "{peer:?}");
+        let (_, peer) = where_from(&raw(" q2xyz.example.org ")).unwrap();
+        assert!(
+            matches!(&peer, Peer::Named { name, v4: true, raw: true } if name == "q2xyz.example.org"),
+            "{peer:?}"
+        );
+        let udp = axip(
+            "name = 'A'\nkind = 'udp'\npeer = 'q2xyz.example.org:10093'\nbind = '127.0.0.1:0'\n\
+             neighbor = 'Q2XYZ-7'",
+        );
+        let (_, peer) = where_from(&udp).unwrap();
+        assert!(matches!(peer, Peer::Named { raw: false, .. }), "{peer:?}");
+    }
+
+    /// A raw peer's name is asked for as `host:0` (the system's lookup
+    /// wants a port), and what's found is keyed by its IP alone, as raw
+    /// frames are; a UDP name is asked for as given, port and all.
+    #[tokio::test]
+    async fn a_raw_name_is_looked_up_without_a_port_and_keyed_by_its_ip() {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let a = asked.clone();
+        let resolver: Resolver = Arc::new(move |name, v4| {
+            a.lock().unwrap().push((name, v4));
+            Box::pin(async { Ok("192.0.2.7:93".parse().unwrap()) })
+        });
+        let found = resolve(&resolver, "q2xyz.example.org", true, true).await.unwrap();
+        assert_eq!(found, "192.0.2.7:0".parse().unwrap());
+        let found = resolve(&resolver, "q2xyz.example.org:10093", false, false).await.unwrap();
+        assert_eq!(found, "192.0.2.7:93".parse().unwrap());
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [
+                ("q2xyz.example.org:0".to_string(), true),
+                ("q2xyz.example.org:10093".to_string(), false)
+            ]
+        );
+
+        // The driver's own lookups, when one is due, ask the same way.
+        let far = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (mut d, _cmds, _) = named_port(far.local_addr().unwrap()).await;
+        let l = d.ports[0].lookup.as_mut().unwrap();
+        (l.name, l.raw, l.running, l.due) =
+            ("q3def.example.org".into(), true, false, Instant::now());
+        asked.lock().unwrap().clear();
+        d.resolver = resolver;
+        let (tx, mut resolved) = mpsc::unbounded_channel();
+        d.resolved = tx;
+        d.look_up_due();
+        let (port, found) =
+            tokio::time::timeout(Duration::from_secs(2), resolved.recv()).await.unwrap().unwrap();
+        assert_eq!((port, found.unwrap()), (0, "192.0.2.7:0".parse().unwrap()));
+        assert_eq!(*asked.lock().unwrap(), [("q3def.example.org:0".to_string(), true)]);
+    }
+
+    /// The frames `far` (a raw socket) has been sent since last asked.
+    async fn heard_raw(far: &Transport) -> Vec<Frame> {
+        let mut out = Vec::new();
+        while let Ok(Ok(r)) = tokio::time::timeout(Duration::from_millis(300), far.recv()).await {
+            if let Received::Frame { frame, .. } = r {
+                out.push(frame);
+            }
+        }
+        out
+    }
+
+    /// Starts a node with raw ports from `source` (`(name, peer,
+    /// neighbor)`), names looked up by `resolver`. Returns the stop, the
+    /// registry once the driver has published its links, and the radio.
+    async fn start_raw(
+        source: &str,
+        ports: &[(&str, &str, &str)],
+        resolver: Resolver,
+    ) -> (watch::Sender<bool>, Arc<crate::registry::Registry>, tokio::task::JoinHandle<()>) {
+        let (d, _cmds) = driver();
+        let cfg: NetRom = toml::from_str("call = 'Q1ABC-7'\nalias = 'QABC'").unwrap();
+        let ports: Vec<Axip> = ports
+            .iter()
+            .map(|(name, peer, neighbor)| {
+                axip(&format!(
+                    "name = '{name}'\nkind = 'ip'\npeer = '{peer}'\nsource = '{source}'\n\
+                     neighbor = '{neighbor}'"
+                ))
+            })
+            .collect();
+        let (stop, rx) = watch::channel(false);
+        let registry = d.registry.clone();
+        let (_handle, radio) =
+            start_with(resolver, &cfg, &ports, None, d.mailbox, d.fwd, d.registry, rx)
+                .await
+                .expect("a node");
+        let radio = tokio::spawn(radio);
+        for _ in 0..100 {
+            if !registry.status().links.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        (stop, registry, radio)
+    }
+
+    /// Raw AXIP to a peer named by DNS, over loopback: the name is looked
+    /// up (as `host:0`), NODES goes to the address found, and status shows
+    /// it. When a lookup finds it moved, frames go to the new address, and
+    /// the old one's are dropped. Needs CAP_NET_RAW: on Linux, run with
+    /// `--ignored raw_peer` inside `unshare -rn`, after `ip link set lo up`.
+    /// (Its addresses are its own, so the other raw tests' frames don't
+    /// reach it.)
+    #[tokio::test]
+    #[ignore = "needs CAP_NET_RAW: run on Linux in unshare -rn"]
+    async fn raw_peer_named_by_dns_is_looked_up_and_followed() {
+        let ip = |s: &str| -> std::net::IpAddr { s.parse().unwrap() };
+        let (here, old, new) = (ip("127.0.1.1"), ip("127.0.1.2"), ip("127.0.1.3"));
+        let far_old = Transport::raw_ip(vec![here], Some(old)).expect("CAP_NET_RAW");
+        let far_new = Transport::raw_ip(vec![here], Some(new)).unwrap();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let a = asked.clone();
+        let resolver: Resolver = Arc::new(move |name, v4| {
+            a.lock().unwrap().push((name, v4));
+            Box::pin(async move { Ok(SocketAddr::new(old, 93)) })
+        });
+        let (stop, registry, radio) =
+            start_raw("127.0.1.1", &[("TO-Q3DEF", "q3def.example.org", "Q3DEF-7")], resolver).await;
+        assert_eq!(asked.lock().unwrap()[0], ("q3def.example.org:0".to_string(), true));
+        let sent = heard_raw(&far_old).await;
+        assert!(sent.iter().any(|f| f.dest.call() == "NODES"), "{sent:?}");
+        let links = registry.status().links;
+        assert_eq!(links[0].address.as_deref(), Some("127.0.1.2"), "{links:?}");
+        assert!(!links[0].down, "{links:?}");
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), radio).await.unwrap().unwrap();
+
+        // It moves: the driver's lookup answer, as the background lookup gives it.
+        let (mut d, _cmds) = driver();
+        let neighbor = Address::parse("Q3DEF-7").unwrap();
+        let old_at = SocketAddr::new(old, 0);
+        let transport = Arc::new(Transport::raw_ip(vec![old], Some(here)).unwrap());
+        let by_peer: Arc<std::sync::RwLock<HashMap<SocketAddr, usize>>> = Default::default();
+        by_peer.write().unwrap().insert(old_at, 0);
+        d.ports.push(Port {
+            transport,
+            peer: Some(old_at),
+            by_peer,
+            lookup: Some(Lookup {
+                name: "q3def.example.org".into(),
+                v4: true,
+                raw: true,
+                due: Instant::now() + LOOKUP_EVERY,
+                running: true,
+                failing: false,
+            }),
+        });
+        d.port_names.push("TO-Q3DEF".into());
+        d.port_of.insert(neighbor.clone(), 0);
+        d.on_resolved(0, Ok(SocketAddr::new(new, 0)));
+        let frame = nodes_from(&d.node.call.clone());
+        d.transmit_on(0, &neighbor, &frame).await;
+        assert_eq!(heard_raw(&far_new).await, vec![frame.clone()], "to the new address");
+        assert!(heard_raw(&far_old).await.is_empty(), "nothing to the old");
+        far_old.send(&frame).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(2), d.ports[0].transport.recv()).await;
+        assert!(
+            matches!(got, Ok(Ok(Received::Dropped { why: "not a configured peer", .. }))),
+            "the old address's frames aren't the port's: {got:?}"
+        );
+    }
+
+    /// A raw peer's name that resolves at startup to a fixed raw port's
+    /// peer on the same socket: the fixed one keeps it, either order; the
+    /// named one waits, down. Needs CAP_NET_RAW (see above).
+    #[tokio::test]
+    #[ignore = "needs CAP_NET_RAW: run on Linux in unshare -rn"]
+    async fn raw_peer_name_resolving_to_a_fixed_ports_peer_waits_for_it() {
+        let ip = |s: &str| -> std::net::IpAddr { s.parse().unwrap() };
+        let (here, at) = (ip("127.0.2.1"), ip("127.0.2.2"));
+        let far = Transport::raw_ip(vec![here], Some(at)).expect("CAP_NET_RAW");
+        for named_first in [false, true] {
+            let resolver: Resolver =
+                Arc::new(move |_, _| Box::pin(async move { Ok(SocketAddr::new(at, 0)) }));
+            let mut ports = [
+                ("TO-Q2XYZ", "127.0.2.2", "Q2XYZ-7"),
+                ("TO-Q3DEF", "q3def.example.org", "Q3DEF-7"),
+            ];
+            if named_first {
+                ports.reverse();
+            }
+            let (stop, registry, radio) = start_raw("127.0.2.1", &ports, resolver).await;
+            let links = registry.status().links;
+            assert_eq!(links.len(), 2, "named first {named_first}: {links:?}");
+            let fixed = links.iter().find(|l| l.neighbor == "Q2XYZ-7").unwrap();
+            assert_eq!(fixed.address.as_deref(), Some("127.0.2.2"), "named first {named_first}");
+            assert!(!fixed.down, "named first {named_first}: {fixed:?}");
+            let named = links.iter().find(|l| l.neighbor == "Q3DEF-7").unwrap();
+            assert_eq!(named.address.as_deref(), Some("unresolved"), "{named:?}");
+            assert!(named.down, "named first {named_first}: {named:?}");
+            let sent = heard_raw(&far).await;
             assert!(sent.iter().any(|f| f.dest.call() == "NODES"), "the fixed port sends");
             stop.send(true).unwrap();
             tokio::time::timeout(Duration::from_secs(5), radio).await.unwrap().unwrap();
