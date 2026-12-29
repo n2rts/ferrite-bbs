@@ -262,7 +262,9 @@ guest_login = true
 # say) is looked up again every 5 minutes and when the link to it fails, so
 # a peer whose address moves is followed; until it first resolves, the port
 # is open and waiting, and its neighbor is down. `bind` defaults to
-# 0.0.0.0:10093.
+# 0.0.0.0:10093; a udp peer's address is of the same family as `bind` (an
+# IPv6 peer needs an IPv6 bind, such as "[::]:10093"), and a name is looked
+# up for that family.
 # A neighbor whose link fails, or that's silent as long as routes last
 # (`obsolescence` broadcasts), is taken for down until it's heard again:
 # routes through other neighbors come first, and NODES doesn't advertise

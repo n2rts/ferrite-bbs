@@ -1027,6 +1027,14 @@ pub enum AxipKind {
     Udp,
 }
 
+impl Axip {
+    /// For `udp`: the local address its socket is bound to, `bind` or
+    /// 0.0.0.0:10093.
+    pub fn udp_bind(&self) -> std::net::SocketAddr {
+        self.bind.unwrap_or(std::net::SocketAddr::from(([0, 0, 0, 0], 10093)))
+    }
+}
+
 impl AxipKind {
     /// As the config spells it.
     pub fn as_str(self) -> &'static str {
@@ -1244,7 +1252,7 @@ pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
     for port in &config.axip {
         let checked = match port.kind {
             AxipKind::Ip => raw_peer(&port.peer),
-            AxipKind::Udp => udp_peer(&port.peer),
+            AxipKind::Udp => udp_peer(&port.peer, port.udp_bind()),
         };
         if let Err(why) = checked {
             return Err(invalid(&format!("[[axip]] {}: peer {:?} {why}", port.name, port.peer)));
@@ -1407,18 +1415,28 @@ fn raw_peer(peer: &str) -> Result<(), &'static str> {
     }
 }
 
-/// Why `peer` won't do for AXUDP, if it won't: it must be `address:port`
-/// or `host:port`.
-fn udp_peer(peer: &str) -> Result<(), &'static str> {
+/// Why `peer` won't do for AXUDP on a socket bound to `bind`, if it won't:
+/// it must be `address:port` (an address of the socket's family) or
+/// `host:port` (whose lookup asks for that family).
+fn udp_peer(peer: &str, bind: std::net::SocketAddr) -> Result<(), &'static str> {
+    const NO_PORT: &str =
+        "has no usable port (1 to 65535): AXUDP's peer is address:port or host:port";
     let peer = peer.trim();
-    if peer.parse::<std::net::SocketAddr>().is_ok() {
-        return Ok(());
+    if let Ok(a) = peer.parse::<std::net::SocketAddr>() {
+        return match (a.port(), a.is_ipv4(), bind.is_ipv4()) {
+            (0, ..) => Err(NO_PORT),
+            (_, false, true) => Err("is IPv6, and the port's socket is IPv4 (bind, by default \
+                 0.0.0.0:10093): bind it to an IPv6 address, such as \"[::]:10093\""),
+            (_, true, false) => Err("is IPv4, and the port's socket is IPv6 (bind): bind it \
+                 to an IPv4 address, such as \"0.0.0.0:10093\""),
+            _ => Ok(()),
+        };
     }
     let Some((host, port)) = peer.rsplit_once(':') else {
         return Err("has no port: AXUDP's peer is address:port or host:port");
     };
     if !port.parse::<u16>().is_ok_and(|p| p > 0) {
-        return Err("has no usable port (1 to 65535): AXUDP's peer is address:port or host:port");
+        return Err(NO_PORT);
     }
     if numeric(host) {
         Err(NOT_AN_ADDRESS)
@@ -1687,32 +1705,51 @@ mod tests {
     /// the same rules as a raw peer's name.
     #[test]
     fn a_udp_peer_is_an_address_or_a_host_name_with_a_port() {
-        let port = |peer: &str| {
+        // A peer, and the bind if not the default (0.0.0.0:10093).
+        let port = |peer: &str, bind: Option<&str>| {
+            let bind = bind.map(|b| format!("bind = \"{b}\"\n")).unwrap_or_default();
             format!(
                 "[station]\ncallsign = \"Q1ABC\"\n[[axip]]\nname = \"A\"\nkind = \"udp\"\n\
-                 peer = \"{peer}\"\nneighbor = \"Q2XYZ-7\"\n"
+                 peer = \"{peer}\"\n{bind}neighbor = \"Q2XYZ-7\"\n"
             )
         };
         let dir = tempfile::tempdir().unwrap();
-        for good in [
-            "192.0.2.1:10093",
-            "[2001:db8::1]:10093",
-            "q2xyz.example.org:10093",
-            "123.example.org:93",
+        for (good, bind) in [
+            ("192.0.2.1:10093", None),
+            ("192.0.2.1:65535", Some("127.0.0.1:0")),
+            ("[2001:db8::1]:10093", Some("[::]:10093")),
+            ("[2001:db8::1]:1", Some("[::1]:0")),
+            ("q2xyz.example.org:10093", None),
+            ("q2xyz.example.org:10093", Some("[::]:10093")),
+            ("123.example.org:93", None),
         ] {
-            assert!(load(&write(dir.path(), "ferrite.toml", &port(good))).is_ok(), "{good}");
+            let loaded = load(&write(dir.path(), "ferrite.toml", &port(good, bind)));
+            assert!(loaded.is_ok(), "{good} {bind:?}: {loaded:?}");
         }
-        for (bad, why) in [
-            ("q2xyz.example.org", "has no port"),
-            ("192.0.2.1", "has no port"),
-            ("q2xyz.example.org:0", "has no usable port"),
-            ("q2xyz.example.org:http", "has no usable port"),
-            ("192.0.2.010:10093", "isn't a valid IPv4 address"),
-            ("0xc000020a:10093", "isn't a valid IPv4 address"),
-            ("q2 xyz:10093", "isn't address:port or host:port"),
+        for (bad, bind, why) in [
+            ("q2xyz.example.org", None, "has no port"),
+            ("192.0.2.1", None, "has no port"),
+            ("q2xyz.example.org:0", None, "has no usable port"),
+            ("192.0.2.1:0", None, "has no usable port"),
+            ("[2001:db8::1]:0", Some("[::]:10093"), "has no usable port"),
+            ("q2xyz.example.org:http", None, "has no usable port"),
+            ("192.0.2.010:10093", None, "isn't a valid IPv4 address"),
+            ("0xc000020a:10093", None, "isn't a valid IPv4 address"),
+            ("q2 xyz:10093", None, "isn't address:port or host:port"),
+            // A literal of the other family than the socket's can't be sent to.
+            ("[2001:db8::1]:10093", None, "is IPv6, and the port's socket is IPv4"),
+            (
+                "[2001:db8::1]:10093",
+                Some("127.0.0.1:10093"),
+                "is IPv6, and the port's socket is IPv4",
+            ),
+            ("192.0.2.1:10093", Some("[::]:10093"), "is IPv4, and the port's socket is IPv6"),
         ] {
-            let err = parse_err(&port(bad)).to_string();
-            assert!(err.contains(&format!("[[axip]] A: peer {bad:?} {why}")), "{bad}: {err}");
+            let err = parse_err(&port(bad, bind)).to_string();
+            assert!(
+                err.contains(&format!("[[axip]] A: peer {bad:?} {why}")),
+                "{bad} {bind:?}: {err}"
+            );
         }
     }
 

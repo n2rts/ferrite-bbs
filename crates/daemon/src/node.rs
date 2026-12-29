@@ -1337,7 +1337,7 @@ fn where_from(p: &Axip) -> io::Result<(Shared, Peer)> {
             Ok((Shared::Raw(p.source), peer))
         }
         AxipKind::Udp => {
-            let bind = p.bind.unwrap_or_else(|| "0.0.0.0:10093".parse().expect("literal"));
+            let bind = p.udp_bind();
             let peer = match p.peer.trim().parse::<SocketAddr>() {
                 Ok(a) => Peer::Fixed(a),
                 Err(_) => {
