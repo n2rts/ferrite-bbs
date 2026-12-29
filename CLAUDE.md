@@ -178,6 +178,4 @@ a network namespace with no route out). **Unverified on the air.**
 
 ## To-do
 
-- Slack notifications for new NTS traffic and personal mail. Each user chooses which
-  mailboxes and areas notify them. Webhook URL in the secrets file.
 - NTS traffic desk: outstanding traffic by ZIP and age, and marking it handled.
