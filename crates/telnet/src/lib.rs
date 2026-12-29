@@ -26,9 +26,14 @@
 //!   can't run B1 to each other there; with JNOS, telnet stays text.
 
 use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use ferrite_mailbox::Terminal;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufStream};
+use ferrite_mailbox::gateway::IDLE;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufStream, ReadBuf};
 
 const IAC: u8 = 255;
 const DONT: u8 = 254;
@@ -531,8 +536,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Terminal for TelnetTerminal<S> {
             self.send(&back).await?;
         }
         // Telnet to telnet: pass bytes through untouched, including anything
-        // already buffered.
-        match tokio::io::copy_bidirectional(&mut self.stream, &mut remote).await {
+        // already buffered; or until nothing has passed either way for the
+        // gateway's idle limit, as for line terminals (a far end that has
+        // stopped taking data, or gone silent, can't hold the session).
+        let base = tokio::time::Instant::now();
+        let last = AtomicU64::new(0);
+        let mut remote = Watched { inner: &mut remote, base, last: &last };
+        let copied = tokio::select! {
+            copied = tokio::io::copy_bidirectional(&mut self.stream, &mut remote) => copied,
+            () = idle(base, &last) => return Ok(()),
+        };
+        match copied {
             Ok(_) => Ok(()),
             Err(e)
                 if matches!(
@@ -551,10 +565,106 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Terminal for TelnetTerminal<S> {
     }
 }
 
+/// A gateway's far end, noting when anything last passed to or from it
+/// (milliseconds after `base`).
+struct Watched<'a, S> {
+    inner: S,
+    base: tokio::time::Instant,
+    last: &'a AtomicU64,
+}
+
+impl<S> Watched<'_, S> {
+    fn touch(&self) {
+        let ms = u64::try_from(self.base.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last.store(ms, Ordering::Relaxed);
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Watched<'_, S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(polled, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.touch();
+        }
+        polled
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Watched<'_, S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let polled = Pin::new(&mut self.inner).poll_write(cx, data);
+        if matches!(polled, Poll::Ready(Ok(n)) if n > 0) {
+            self.touch();
+        }
+        polled
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Returns once nothing has passed (`last`, after `base`) for the
+/// gateway idle limit.
+async fn idle(base: tokio::time::Instant, last: &AtomicU64) {
+    loop {
+        let at = base + Duration::from_millis(last.load(Ordering::Relaxed)) + IDLE;
+        if tokio::time::Instant::now() >= at {
+            return;
+        }
+        tokio::time::sleep_until(at).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, duplex};
+
+    /// A telnet gateway whose far end goes quiet (M06): the bridge ends once
+    /// nothing has passed either way for the idle limit, counted from the
+    /// last thing that did, rather than holding the session for ever.
+    #[tokio::test(start_paused = true)]
+    async fn a_quiet_gateway_ends_at_the_idle_limit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut far, _) = listener.accept().await.unwrap();
+        let (client, server) = duplex(4096);
+        let mut t = TelnetTerminal::new(server, "test");
+        let started = tokio::time::Instant::now();
+        let late = IDLE - Duration::from_secs(60);
+        let far_end = tokio::spawn(async move {
+            tokio::time::sleep(late).await;
+            far.write_all(b"x").await.unwrap();
+            far
+        });
+        tokio::time::timeout(IDLE * 3, t.bridge(remote))
+            .await
+            .expect("ended at the idle limit")
+            .unwrap();
+        let took = started.elapsed();
+        assert!(took >= late + IDLE, "counted from the last byte: {took:?}");
+        assert!(took < late + IDLE + Duration::from_secs(5), "{took:?}");
+        let _far = far_end.await.unwrap();
+        drop(t);
+        let (mut cr, _cw) = tokio::io::split(client);
+        let mut got = Vec::new();
+        cr.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"x");
+    }
 
     async fn lines_from(input: &[u8]) -> (Vec<String>, Vec<u8>) {
         let (client, server) = duplex(4096);

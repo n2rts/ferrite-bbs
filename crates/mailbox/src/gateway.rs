@@ -10,7 +10,7 @@
 use std::io;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::Terminal;
 
@@ -27,14 +27,28 @@ const WILL: u8 = 251;
 const SB: u8 = 250;
 const SE: u8 = 240;
 
+/// What's typed ahead of a far end that isn't taking it, in bytes: past
+/// this, the user's input waits too.
+const TYPED_AHEAD: usize = 16 * 1024;
+
+/// How long what's left for the far end may take to go once the user has.
+const LAST_WORDS: Duration = Duration::from_secs(5);
+
 /// Joins `t` to `remote` until either side closes, or [`IDLE`] passes.
-pub async fn line_bridge<T: Terminal + ?Sized>(
-    t: &mut T,
-    remote: tokio::net::TcpStream,
-) -> io::Result<()> {
-    let (mut from, mut to) = remote.into_split();
+///
+/// A far end that has stopped taking data holds up only what's for it: the
+/// user is still heard (a hang-up ends the bridge), and so is the far end,
+/// and the idle limit still runs.
+pub async fn line_bridge<T, S>(t: &mut T, remote: S) -> io::Result<()>
+where
+    T: Terminal + ?Sized,
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut from, mut to) = tokio::io::split(remote);
     let mut filter = TelnetFilter::default();
     let mut buf = vec![0u8; 2048];
+    // For the far end: answers to its option requests, and the user's lines.
+    let mut out: Vec<u8> = Vec::new();
     loop {
         tokio::select! {
             n = from.read(&mut buf) => {
@@ -45,24 +59,36 @@ pub async fn line_bridge<T: Terminal + ?Sized>(
                     Err(e) => return Err(e),
                 };
                 let (text, answers) = filter.feed(&buf[..n]);
-                if !answers.is_empty() {
-                    to.write_all(&answers).await?;
-                }
+                out.extend_from_slice(&answers);
                 if !text.is_empty() {
                     t.write_raw(&text).await?;
                 }
             }
+            // Cancel-safe: nothing is written unless it completes.
+            n = to.write(&out), if !out.is_empty() => match n {
+                Ok(0) => return Ok(()),
+                Ok(n) => {
+                    out.drain(..n);
+                }
+                Err(e) if gone(&e) => return Ok(()),
+                Err(e) => return Err(e),
+            },
             // Cancel-safe, as Terminal requires: a partial line survives the
             // far end's data arriving first.
-            line = t.read_line_bytes() => {
-                let Some(mut line) = line? else { return Ok(()) };
+            line = t.read_line_bytes(), if out.len() < TYPED_AHEAD => {
+                let Some(line) = line? else {
+                    // The user has gone: what's left goes if it can soon.
+                    let _ = tokio::time::timeout(LAST_WORDS, to.write_all(&out)).await;
+                    return Ok(());
+                };
                 // A literal 0xFF in what the user typed is doubled for telnet.
-                line = line.iter().flat_map(|&b| if b == IAC { vec![IAC, IAC] } else { vec![b] }).collect();
-                line.extend_from_slice(b"\r\n");
-                match to.write_all(&line).await {
-                    Err(e) if gone(&e) => return Ok(()),
-                    other => other?,
+                for b in line {
+                    out.push(b);
+                    if b == IAC {
+                        out.push(IAC);
+                    }
                 }
+                out.extend_from_slice(b"\r\n");
             }
             () = tokio::time::sleep(IDLE) => return Ok(()),
         }
@@ -136,6 +162,57 @@ impl TelnetFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lines to type, then a hang-up; what came back is kept.
+    struct Typist {
+        lines: std::collections::VecDeque<String>,
+        shown: Vec<u8>,
+    }
+
+    impl Terminal for Typist {
+        async fn read_line(&mut self) -> io::Result<Option<String>> {
+            Ok(self.lines.pop_front())
+        }
+        async fn write_text(&mut self, text: &str) -> io::Result<()> {
+            self.shown.extend_from_slice(text.as_bytes());
+            Ok(())
+        }
+        async fn write_raw(&mut self, bytes: &[u8]) -> io::Result<()> {
+            self.shown.extend_from_slice(bytes);
+            Ok(())
+        }
+        fn peer(&self) -> String {
+            "test".into()
+        }
+    }
+
+    /// A far end that has stopped taking data (M06): what the user typed
+    /// can't all go, but their hang-up still ends the bridge, after a short
+    /// try at the rest; and what the far end sent meanwhile was shown.
+    #[tokio::test(start_paused = true)]
+    async fn a_hang_up_ends_a_bridge_the_far_end_has_stopped_reading() {
+        let (ours, theirs) = tokio::io::duplex(64);
+        let (mut far_reads, mut far_writes) = tokio::io::split(theirs);
+        far_writes.write_all(b"Welcome\r\n").await.unwrap();
+        let mut t = Typist {
+            lines: (0..8).map(|n| format!("line {n} {}", "x".repeat(40))).collect(),
+            shown: Vec::new(),
+        };
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(60), line_bridge(&mut t, ours))
+            .await
+            .expect("the bridge ends with the user")
+            .unwrap();
+        assert!(
+            started.elapsed() <= LAST_WORDS + Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(t.shown, b"Welcome\r\n");
+        let mut got = vec![0u8; 64];
+        let n = far_reads.read(&mut got).await.unwrap();
+        assert!(got[..n].starts_with(b"line 0 "), "what fit went: {:?}", &got[..n]);
+    }
 
     #[test]
     fn telnet_commands_are_taken_out_and_refused() {

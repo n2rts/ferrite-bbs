@@ -1017,11 +1017,25 @@ async fn the_motd_follows_the_greeting() {
 }
 
 /// A node at the far end of `C`: greets, answers each line, and on BYE says
-/// 73 and disconnects. Q5JKL-7 can't be reached; Q4GHI-7 never answers.
+/// 73 and disconnects. Q5JKL-7 can't be reached; Q4GHI-7 never answers;
+/// Q3DEF-7 greets, then takes nothing more (as a stalled circuit).
 #[derive(Debug, Default)]
 struct FarNode {
     asked: std::sync::Mutex<Vec<(String, String)>>,
     heard: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    /// Set once a connect to Q4GHI-7 is given up (its future dropped).
+    given_up: Arc<std::sync::atomic::AtomicBool>,
+    /// Set once the session has let go of the Q3DEF-7 circuit.
+    released: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Sets its flag when dropped.
+struct OnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for OnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl ferrite_mailbox::Onward for FarNode {
@@ -1038,7 +1052,25 @@ impl ferrite_mailbox::Onward for FarNode {
     fn connect(&self, user: &str, dest: &str) -> ferrite_mailbox::onward::Connecting<'_> {
         self.asked.lock().unwrap().push((user.into(), dest.into()));
         if dest == "Q4GHI-7" {
-            return Box::pin(std::future::pending());
+            let guard = OnDrop(self.given_up.clone());
+            return Box::pin(async move {
+                let _guard = guard;
+                std::future::pending().await
+            });
+        }
+        if dest == "Q3DEF-7" {
+            let released = OnDrop(self.released.clone());
+            return Box::pin(async move {
+                let (from_tx, from) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+                let (to, to_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+                tokio::spawn(async move {
+                    let _held = to_rx;
+                    from_tx.send(b"Welcome to QDEF\rq3def> ".to_vec()).await.unwrap();
+                    from_tx.closed().await;
+                    drop(released);
+                });
+                Ok(ferrite_mailbox::OnwardLink { from, to })
+            });
         }
         let reachable = dest != "Q5JKL-7";
         let heard = self.heard.clone();
@@ -1116,6 +1148,46 @@ async fn a_connect_that_hangs_is_aborted_with_a() {
     assert!(out.contains("Aborted."), "{out}");
     assert!(!out.contains("No messages") && !out.contains("Msg#"), "L wasn't run: {out}");
     assert!(out.contains("73! Thank you"), "the session goes on: {out}");
+    assert!(node.heard.lock().unwrap().is_empty());
+    assert!(node.given_up.load(std::sync::atomic::Ordering::SeqCst), "the connect given up");
+}
+
+/// A circuit whose far end has stopped taking data (M06): what the user
+/// types waits for it, but the relay still sees the user hang up, and lets
+/// the circuit go.
+#[tokio::test]
+async fn hanging_up_on_a_stalled_circuit_ends_the_relay() {
+    let (cx, _) = context(vec![]);
+    let node = Arc::new(FarNode::default());
+    *cx.onward.lock().unwrap() = Some(node.clone());
+    let lines = ["q3def", "secret-3", "C q3def-7", "one", "two", "three"];
+    let (_, out) = tokio::time::timeout(std::time::Duration::from_secs(5), session(&cx, &lines))
+        .await
+        .expect("the relay ends with the caller");
+    assert!(out.contains("Connected to Q3DEF-7."), "{out}");
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while !node.released.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the circuit let go");
+}
+
+/// The caller hangs up while `C` is still waiting (M05): the connect is
+/// given up then, not when it would have answered, and the session ends.
+/// (The node, its waiter gone, disconnects an answer that comes later.)
+#[tokio::test]
+async fn hanging_up_during_a_connect_gives_it_up() {
+    let (cx, _) = context(vec![]);
+    let node = Arc::new(FarNode::default());
+    *cx.onward.lock().unwrap() = Some(node.clone());
+    let lines = ["q3def", "secret-3", "C q4ghi-7"];
+    let (_, out) = tokio::time::timeout(std::time::Duration::from_secs(5), session(&cx, &lines))
+        .await
+        .expect("the session ends with the caller");
+    assert!(out.contains("Trying Q4GHI-7... (A aborts)"), "{out}");
+    assert!(node.given_up.load(std::sync::atomic::Ordering::SeqCst), "the connect given up");
     assert!(node.heard.lock().unwrap().is_empty());
 }
 

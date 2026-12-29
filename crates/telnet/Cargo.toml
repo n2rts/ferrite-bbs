@@ -11,8 +11,8 @@ workspace = true
 
 [dependencies]
 ferrite-mailbox.workspace = true
-tokio = { version = "1.55.0", features = ["io-util", "net", "time"] }
+tokio = { version = "1.55.0", features = ["io-util", "net", "time", "macros"] }
 tracing = "0.1.45"
 
 [dev-dependencies]
-tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "test-util"] }

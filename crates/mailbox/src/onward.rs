@@ -6,6 +6,7 @@
 //! the [`Context`](crate::Context) an [`Onward`], and the circuit arrives as
 //! bytes each way.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -39,12 +40,21 @@ pub struct OnwardLink {
     pub to: mpsc::Sender<Vec<u8>>,
 }
 
+/// Lines typed ahead of a far end that isn't taking them: past this many,
+/// the user's input waits too.
+const TYPED_AHEAD: usize = 32;
+
 /// Joins `t` to `link` until either end closes, or nothing passes either
 /// way for [`IDLE`](crate::gateway::IDLE). Each line the user types goes
 /// with a CR, the packet line ending; what comes back has its line endings
 /// made the terminal's. Prompts without one (`bbs>`) show as they arrive.
+///
+/// A far end that has stopped taking data holds up only what's typed for
+/// it: the user is still heard (a hang-up ends the relay), and so is the far
+/// end, and the idle limit still runs.
 pub async fn relay<T: Terminal + ?Sized>(t: &mut T, link: &mut OnwardLink) -> io::Result<()> {
     let mut lines = Lines::default();
+    let mut typed: VecDeque<Vec<u8>> = VecDeque::new();
     loop {
         tokio::select! {
             data = link.from.recv() => {
@@ -54,14 +64,26 @@ pub async fn relay<T: Terminal + ?Sized>(t: &mut T, link: &mut OnwardLink) -> io
                     t.write_raw(&out).await?;
                 }
             }
+            // Cancel-safe: a place in the queue, nothing sent until it's had.
+            room = link.to.reserve(), if !typed.is_empty() => {
+                let Ok(room) = room else { return Ok(()) };
+                room.send(typed.pop_front().expect("not empty"));
+            }
             // Cancel-safe, as Terminal requires: a partial line survives the
             // far end's data arriving first.
-            line = t.read_line_bytes() => {
-                let Some(mut line) = line? else { return Ok(()) };
-                line.push(b'\r');
-                if link.to.send(line).await.is_err() {
+            line = t.read_line_bytes(), if typed.len() < TYPED_AHEAD => {
+                let Some(mut line) = line? else {
+                    // The user has gone: what they typed last goes if
+                    // there's room for it, without waiting.
+                    while let Some(line) = typed.pop_front() {
+                        if link.to.try_send(line).is_err() {
+                            break;
+                        }
+                    }
                     return Ok(());
-                }
+                };
+                line.push(b'\r');
+                typed.push_back(line);
             }
             () = tokio::time::sleep(crate::gateway::IDLE) => return Ok(()),
         }

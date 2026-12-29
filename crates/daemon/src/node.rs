@@ -126,13 +126,18 @@ fn onward_link(mut radio: RadioTerminal) -> ferrite_mailbox::OnwardLink {
                     None => break,
                 },
                 out = to_rx.recv() => match out {
-                    Some(d) => if radio.write_bytes(&d).await.is_err() { break },
+                    // A far end that has stopped taking data holds the write
+                    // up; the mailbox letting go ends it.
+                    Some(d) => tokio::select! {
+                        sent = radio.write_bytes(&d) => if sent.is_err() { break },
+                        () = from_tx.closed() => break,
+                    },
                     None => break,
                 },
             }
         }
         // Dropping the terminal closes the circuit (or link), behind what it
-        // has sent.
+        // has sent (a write given up sends what it had room for).
     });
     ferrite_mailbox::OnwardLink { from, to }
 }
@@ -3682,6 +3687,28 @@ mod tests {
                 Control::S { kind: ferrite_ax25::Supervisory::Rr, .. }
             ))
         );
+    }
+
+    /// `C`'s side of a connection whose far end has stopped taking data
+    /// (M06): a write is waiting for the allowance when the mailbox lets
+    /// go. The waiting write is given up and the terminal closed then, not
+    /// when the connection fails.
+    #[tokio::test]
+    async fn an_onward_link_let_go_mid_write_closes_its_terminal() {
+        let (mut d, mut cmds) = driver();
+        let key = (Address::parse("Q1ABC").unwrap(), Address::parse("Q2XYZ").unwrap());
+        let t = d.new_terminal(Chan::Link(key), "test".into());
+        t.credit.forget_permits(OUTPUT_ALLOWANCE);
+        let link = onward_link(t);
+        link.to.send(b"stuck\r".to_vec()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(cmds.try_recv().is_err(), "the write is waiting");
+        drop(link);
+        let cmd = tokio::time::timeout(Duration::from_secs(1), cmds.recv())
+            .await
+            .expect("closed once let go")
+            .unwrap();
+        assert!(matches!(cmd, Cmd::Close { .. }), "the close, and nothing sent");
     }
 
     /// Receivers dropped while data is still arriving for them, on other
