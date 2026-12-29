@@ -3689,6 +3689,161 @@ mod tests {
         );
     }
 
+    /// `[limits] per_service = 1` for this driver, and that one place for
+    /// `service` taken: the next caller there is over the limit.
+    fn full_house(d: &mut Driver, service: &str) -> ferrite_core::admission::Ticket {
+        let config: ferrite_config::Config =
+            toml::from_str("[station]\ncallsign = 'Q1ABC'\n[limits]\nper_service = 1").unwrap();
+        d.registry = Arc::new(crate::registry::Registry::new("test".into(), &config));
+        d.registry.admission(service).try_admit().expect("the one place")
+    }
+
+    /// A direct AX.25 caller over the limit (M07): told so once, and the link
+    /// let go once that's acknowledged; the refusal keeps no place, so when
+    /// the place that was taken is given back, the next caller gets in.
+    #[tokio::test]
+    async fn an_ax25_caller_over_the_limit_is_refused_once() {
+        let (bbs, caller) = (Address::parse("Q1ABC").unwrap(), Address::parse("Q3DEF").unwrap());
+        let ends = (&bbs, &caller);
+        let key = (bbs.clone(), caller.clone());
+        let (mut d, mut cmds, peer) = direct(&caller).await;
+        let taken = full_house(&mut d, "ax25");
+        let places = d.registry.admission("ax25");
+
+        let mut nr = 0;
+        d.on_frame(0, frame(&bbs, &caller, sabm(), b"")).await;
+        let mut got = converse(&mut d, &mut cmds, &peer, ends, &mut nr).await;
+        let (said, _) = text(&got);
+        assert_eq!(said.matches("Too many sessions at once").count(), 1, "{said:?}");
+        assert!(!said.contains("Hello"), "{said:?}");
+        pump(&mut d, &mut cmds).await;
+        got.extend(heard(&peer).await);
+        assert_eq!(got.iter().filter(|f| is(Unnumbered::Disc)(f)).count(), 1, "{got:?}");
+        let ua = Control::U { kind: Unnumbered::Ua, pf: true };
+        d.on_frame(0, frame(&bbs, &caller, ua, b"")).await;
+        assert!(link_gone(&d, &key));
+        let s = places.stats();
+        assert_eq!((s.active, s.refused), (1, 1), "only the place that was taken");
+
+        drop(taken);
+        assert_eq!(places.stats().active, 0);
+        let mut nr = 0;
+        d.on_frame(0, frame(&bbs, &caller, sabm(), b"")).await;
+        let (said, _) = text(&converse(&mut d, &mut cmds, &peer, ends, &mut nr).await);
+        assert!(said.contains("Hello Q3DEF."), "the next caller gets in: {said:?}");
+        let s = places.stats();
+        assert_eq!((s.active, s.refused), (1, 1));
+    }
+
+    /// The neighbor's end of a link carrying NET/ROM, for tests: its AX.25
+    /// sequence numbers, every frame of ours acknowledged.
+    struct Neighbor {
+        node: Address,
+        call: Address,
+        ns: u8,
+        nr: u8,
+    }
+
+    impl Neighbor {
+        async fn send(&mut self, d: &mut Driver, p: &ferrite_netrom::Packet) {
+            let i = Control::I { ns: self.ns, nr: self.nr, poll: false };
+            let mut f = frame(&self.node, &self.call, i, &p.encode());
+            f.pid = Some(PID_NETROM);
+            d.on_frame(0, f).await;
+            self.ns = (self.ns + 1) % 8;
+        }
+
+        /// The NET/ROM packets the node has sent since last asked.
+        async fn heard(&mut self, peer: &tokio::net::UdpSocket) -> Vec<ferrite_netrom::Packet> {
+            let got = heard(peer).await;
+            let is = got.iter().filter(|f| matches!(f.control, Control::I { .. })).count();
+            self.nr = (self.nr + is as u8) % 8;
+            got.iter().filter_map(|f| ferrite_netrom::Packet::decode(&f.info)).collect()
+        }
+
+        fn packet(&self, opcode: ferrite_netrom::Opcode) -> ferrite_netrom::Packet {
+            ferrite_netrom::Packet {
+                origin: self.call.clone(),
+                dest: self.node.clone(),
+                ttl: 10,
+                index: 0,
+                id: 0,
+                tx: 0,
+                rx: 0,
+                opcode,
+                flags: 0,
+                payload: vec![],
+            }
+        }
+    }
+
+    /// The text in `packets`' information.
+    fn said(packets: &[ferrite_netrom::Packet]) -> String {
+        let bytes: Vec<u8> = packets
+            .iter()
+            .filter(|p| p.opcode == ferrite_netrom::Opcode::Info)
+            .flat_map(|p| p.payload.clone())
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// A NET/ROM caller over the limit (M07): told so on the circuit once,
+    /// the circuit disconnected once that's acknowledged, and no place kept;
+    /// the link to the neighbor stays up, and once the place that was taken
+    /// is given back, the next circuit gets the mailbox.
+    #[tokio::test]
+    async fn a_netrom_caller_over_the_limit_is_refused_once() {
+        use ferrite_netrom::Opcode;
+        let call = Address::parse("Q2XYZ-7").unwrap();
+        let user = Address::parse("Q3DEF").unwrap();
+        let (mut d, mut cmds, peer) = direct(&call).await;
+        let taken = full_house(&mut d, "netrom");
+        let places = d.registry.admission("netrom");
+        let node = d.node.call.clone();
+        d.node.add_neighbor(&call, "QXYZ");
+        d.on_frame(0, frame(&node, &call, sabm(), b"")).await;
+        heard(&peer).await;
+        let mut n = Neighbor { node: node.clone(), call: call.clone(), ns: 0, nr: 0 };
+        let request = |n: &Neighbor, id| ferrite_netrom::Packet {
+            index: 1,
+            id,
+            payload: ferrite_netrom::wire::connect_request_payload(4, &user, &call),
+            ..n.packet(Opcode::ConnectRequest)
+        };
+
+        n.send(&mut d, &request(&n, 1)).await;
+        pump(&mut d, &mut cmds).await;
+        let got = n.heard(&peer).await;
+        let ack = got.iter().find(|p| p.opcode == Opcode::ConnectAck).expect("accepted").clone();
+        assert_eq!(said(&got).matches("Too many sessions at once").count(), 1, "{got:?}");
+        assert!(!said(&got).contains("Hello"), "{got:?}");
+        let infos = got.iter().filter(|p| p.opcode == Opcode::Info).count() as u8;
+
+        // Acknowledged: the circuit is disconnected, once.
+        let ours =
+            |n: &Neighbor, op| ferrite_netrom::Packet { index: ack.tx, id: ack.rx, ..n.packet(op) };
+        let info_ack = ferrite_netrom::Packet { rx: infos, ..ours(&n, Opcode::InfoAck) };
+        n.send(&mut d, &info_ack).await;
+        tokio::time::sleep(ABANDON_GRACE + Duration::from_millis(100)).await;
+        pump(&mut d, &mut cmds).await;
+        let got = n.heard(&peer).await;
+        let discs = got.iter().filter(|p| p.opcode == Opcode::DisconnectRequest).count();
+        assert_eq!(discs, 1, "{got:?}");
+        let disc_ack = ours(&n, Opcode::DisconnectAck);
+        n.send(&mut d, &disc_ack).await;
+        assert!(d.circuits.is_empty(), "the circuit is gone");
+        assert_eq!(d.links[&(node.clone(), call.clone())].state(), State::Connected);
+        let s = places.stats();
+        assert_eq!((s.active, s.refused), (1, 1), "only the place that was taken");
+
+        drop(taken);
+        n.send(&mut d, &request(&n, 2)).await;
+        pump(&mut d, &mut cmds).await;
+        let got = n.heard(&peer).await;
+        assert!(said(&got).contains("Hello Q3DEF."), "the next caller gets in: {got:?}");
+        assert_eq!((places.stats().active, places.stats().refused), (1, 1));
+    }
+
     /// `C`'s side of a connection whose far end has stopped taking data
     /// (M06): a write is waiting for the allowance when the mailbox lets
     /// go. The waiting write is given up and the terminal closed then, not
