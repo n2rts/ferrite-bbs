@@ -184,6 +184,7 @@ netrom.neighbor_down
 netrom.neighbor_up
 netrom.no_ports
 netrom.nodes_broadcast_sent
+netrom.nodes_from_another_port
 netrom.nodes_poll
 netrom.nodes_received
 netrom.routes_left_out

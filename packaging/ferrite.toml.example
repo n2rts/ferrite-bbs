@@ -260,11 +260,13 @@ guest_login = true
 # For udp, `peer` is "address:port" or "name:port". A name (dynamic DNS,
 # say) is looked up again every 5 minutes and when the link to it fails, so
 # a peer whose address moves is followed; until it first resolves, the port
-# is open and waiting. `bind` defaults to 0.0.0.0:10093.
+# is open and waiting, and its neighbor is down. `bind` defaults to
+# 0.0.0.0:10093.
 # A neighbor whose link fails, or that's silent as long as routes last
 # (`obsolescence` broadcasts), is taken for down until it's heard again:
 # routes through other neighbors come first, and NODES doesn't advertise
-# its routes. `status` shows DOWN beside it, and the address in use.
+# its routes. `status` shows DOWN beside it, and the address in use. A
+# neighbor's call counts only on its own port.
 # [[axip]]
 # name = "TO-Q4GHI"
 # kind = "udp"

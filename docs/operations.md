@@ -291,7 +291,9 @@ carries, here AMPRNet's `44.0.0.0/9` and `44.128.0.0/10`. Any tunnel
   again (`netrom.neighbor_up`). Meanwhile routes through other neighbors
   come first, NODES stops advertising its routes, and circuits through it
   end when its link fails. `status` shows `DOWN` and the address in use
-  beside each link.
+  beside each link. A neighbor counts only on its own port: its call heard
+  on another port doesn't keep it up, add routes through it, or take a
+  link for its traffic (`netrom.nodes_from_another_port`).
 
 ## 5. A test server
 
