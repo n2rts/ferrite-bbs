@@ -89,22 +89,25 @@ impl Transport {
         Ok(())
     }
 
-    /// Sends a frame to every peer.
+    /// Sends a frame to every peer: each is tried, whichever fail, and the
+    /// first failure is returned.
     pub async fn send(&self, frame: &Frame) -> io::Result<()> {
         let bytes = frame.encode_with_fcs();
-        match self {
+        let (socket, to): (_, Vec<SocketAddr>) = match self {
             Self::RawIp { socket, peers } => {
-                for p in peers {
-                    socket.send_to(&bytes, SocketAddr::new(*p, 0)).await?;
-                }
+                (socket, peers.iter().map(|p| SocketAddr::new(*p, 0)).collect())
             }
-            Self::Udp { socket, peers } => {
-                for p in peers {
-                    socket.send_to(&bytes, p).await?;
-                }
+            Self::Udp { socket, peers } => (socket, peers.clone()),
+        };
+        let mut first = Ok(());
+        for p in to {
+            if let Err(e) = socket.send_to(&bytes, p).await
+                && first.is_ok()
+            {
+                first = Err(e);
             }
         }
-        Ok(())
+        first
     }
 
     /// Waits for the next datagram.
@@ -243,6 +246,35 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
+    }
+
+    /// A peer that can't be sent to doesn't keep the frame from the others:
+    /// each is tried, and the failure is still reported.
+    #[tokio::test]
+    async fn a_failing_peer_does_not_stop_the_rest() {
+        let good = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bad: SocketAddr = "[::1]:9".parse().unwrap();
+        let t =
+            Transport::udp("127.0.0.1:0".parse().unwrap(), vec![bad, good.local_addr().unwrap()])
+                .await
+                .unwrap();
+        let f = Frame {
+            dest: Address::parse("NODES").unwrap(),
+            source: Address::parse("Q1ABC-7").unwrap(),
+            digis: vec![],
+            command: true,
+            control: Control::U { kind: Unnumbered::Ui, pf: false },
+            pid: Some(PID_NONE),
+            info: b"to all".to_vec(),
+        };
+        assert!(t.send(&f).await.is_err(), "the failure reported");
+        let mut buf = [0u8; 512];
+        let (n, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), good.recv_from(&mut buf))
+                .await
+                .expect("the other peer still sent to")
+                .unwrap();
+        assert_eq!(Frame::decode_with_fcs(&buf[..n]).unwrap(), f);
     }
 
     #[tokio::test]

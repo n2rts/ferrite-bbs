@@ -5468,6 +5468,60 @@ mod tests {
         peers.try_into().unwrap()
     }
 
+    /// Two ports on one socket, one of whose peers can't be sent to (R05):
+    /// each failed send is counted for `status` (`axip.send_failed`), and the
+    /// other peer's NODES and link go on as before, on its own port.
+    #[tokio::test]
+    async fn a_failing_peer_on_a_shared_socket_leaves_the_other_alone() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let _logs = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(crate::events::Layer),
+        );
+        let failed = || {
+            crate::events::snapshot()
+                .into_iter()
+                .find(|(e, _)| e == "axip.send_failed")
+                .map_or(0, |(_, c)| c.count)
+        };
+        let (mut d, _cmds) = driver();
+        let healthy = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let good = healthy.local_addr().unwrap();
+        // An IPv6 peer for an IPv4 socket: every send to it fails at once.
+        let bad: std::net::SocketAddr = "[::1]:9".parse().unwrap();
+        let shared = Arc::new(
+            Transport::udp("127.0.0.1:0".parse().unwrap(), vec![good, bad]).await.unwrap(),
+        );
+        d.ports.push((shared.clone(), good));
+        d.ports.push((shared, bad));
+        d.port_names.extend(["GOOD".into(), "BAD".into()]);
+        let (q2, q3) = (Address::parse("Q2XYZ-7").unwrap(), Address::parse("Q3DEF-7").unwrap());
+        // The failing one first, so a send that stopped at it would starve
+        // the other.
+        for (n, port) in [(&q3, 1), (&q2, 0)] {
+            d.node.add_neighbor(n, "QN");
+            d.neighbors.push((n.clone(), "QN".into()));
+            d.port_of.insert(n.clone(), port);
+        }
+
+        let before = failed();
+        d.send_nodes().await;
+        let got = heard(&healthy).await;
+        assert!(got.iter().any(|f| f.dest.call() == "NODES"), "{got:?}");
+        assert!(failed() > before, "the failure counted");
+
+        let node = d.node.call.clone();
+        let before = failed();
+        d.on_frame(1, frame(&node, &q3, sabm(), b"")).await;
+        assert!(failed() > before, "its UA couldn't go");
+        d.on_frame(0, frame(&node, &q2, sabm(), b"")).await;
+        let got = heard(&healthy).await;
+        assert!(got.iter().any(|f| is(Unnumbered::Ua)(f) && f.dest == q2), "{got:?}");
+        assert_eq!(d.link_port[&(node.clone(), q2.clone())], 0);
+        assert_eq!(d.link_port[&(node.clone(), q3.clone())], 1);
+        d.send_nodes().await;
+        assert!(heard(&healthy).await.iter().any(|f| f.dest.call() == "NODES"), "still");
+    }
+
     /// A caller gone from one port and back on another is answered on the
     /// new one: the link was the old port's only while it lasted.
     #[tokio::test]
