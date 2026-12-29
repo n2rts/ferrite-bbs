@@ -112,7 +112,8 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
 Everything below is done and tested; checked against stock JNOS 2.0r-rc
 (the station's own binary), LinBPQ 6.0.26.1, and LinFBB 7.0.15 in an
 isolated test network (private harness, outside the repo; each station in
-a network namespace with no route out). **Unverified on the air.**
+a network namespace with no route out). In service at the author's
+station since the cutover (December 2026).
 
 - **Foundation:** `core` types and the address classifier, strict `config`,
   the daemon (`run`, `check-config`, `status`, `ready`, `reload`), the admin
@@ -171,10 +172,11 @@ a network namespace with no route out). **Unverified on the air.**
   directory holds nine compressed messages from the first capture (since
   replaced) and eight from the 2026-12-22 one (12 hours, six link sessions),
   which the capture tests run on.
-- **What's left needs the user:** an SMTP capture from the live JNOS; the
-  cutover (one step, straight to the native stack, decided 2026-12-22; its
-  runbook is the author's, outside the repo); and the convers link's first
-  run against Hub_NA.
+- **Done:** the cutover, in one step straight to the native stack (decided
+  2026-12-22; the runbook is the author's, outside the repo). JNOS is
+  retired, so the SMTP capture it was wanted for is moot.
+- **Left to check live:** the convers link against Hub_NA, for what
+  `crates/convers/SOURCES.md` marks unverified.
 
 ## To-do
 
@@ -187,4 +189,3 @@ a network namespace with no route out). **Unverified on the air.**
   `/convers list` (channels, users, topics) and `/convers who <channel>`,
   answered to the asker only. Slack markup to plain ASCII text, split at
   `MAX_TEXT`; Slack's rate limits; reconnects; a fake Slack server in tests.
-- NTS traffic desk: outstanding traffic by ZIP and age, and marking it handled.
