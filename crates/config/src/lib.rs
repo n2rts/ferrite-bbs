@@ -1246,9 +1246,10 @@ pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
         }
     }
     let mut neighbors: Vec<(ferrite_ax25::Address, &str)> = Vec::new();
-    // Ports on one local address share a socket, and its frames go to a port
-    // by their sender: two ports to the same peer there couldn't be told apart.
-    let mut peers: Vec<(String, &str)> = Vec::new();
+    // A socket hands each frame to a port by its sender: two ports to one
+    // peer whose sockets both get its frames couldn't be told apart. Their
+    // sockets and peers are compared as the node uses them (`AxipEnd`).
+    let mut peers: Vec<(AxipEnd, &str)> = Vec::new();
     for port in &config.axip {
         let checked = match port.kind {
             AxipKind::Ip => raw_peer(&port.peer),
@@ -1265,18 +1266,19 @@ pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
                 port.name
             )));
         }
-        let local = match port.kind {
-            AxipKind::Ip => format!("ip {:?}", port.source),
-            AxipKind::Udp => format!("udp {:?}", port.bind),
-        };
-        let key = format!("{local} {}", port.peer.trim().to_ascii_lowercase());
-        if let Some((_, other)) = peers.iter().find(|(k, _)| *k == key) {
+        let end = AxipEnd::of(port);
+        if let Some((earlier, other)) = peers.iter().find(|(e, _)| e.clashes(&end)) {
+            let why = if earlier.socket == end.socket {
+                ""
+            } else {
+                " (a raw port with no source, or 0.0.0.0, gets every raw port's frames)"
+            };
             return Err(invalid(&format!(
-                "[[axip]] {} and {other} both have peer {}; one port per peer",
+                "[[axip]] {} and {other} both have peer {}; one port per peer{why}",
                 port.name, port.peer
             )));
         }
-        peers.push((key, &port.name));
+        peers.push((end, &port.name));
     }
     for port in &config.axip {
         let Some(n) = ferrite_ax25::Address::parse(&port.neighbor) else {
@@ -1394,6 +1396,71 @@ fn permissions_warning(_path: &Path) -> Option<String> {
 impl fmt::Display for LogLevel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// An `[[axip]]` port's socket and peer, as the node uses them: a udp
+/// port's socket is its bind or the default one, a raw port's is its
+/// source or none (0.0.0.0 is none: either gets every protocol 93 packet);
+/// an address is compared parsed, and a name without case or a final dot.
+/// Only for a peer already checked (`raw_peer`, `udp_peer`).
+#[derive(Debug, PartialEq, Eq)]
+struct AxipEnd {
+    socket: AxipSocket,
+    peer: AxipPeer,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AxipSocket {
+    Raw(Option<std::net::IpAddr>),
+    Udp(std::net::SocketAddr),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AxipPeer {
+    Address(std::net::SocketAddr),
+    /// A host name and port (0 for raw).
+    Name(String, u16),
+}
+
+impl AxipEnd {
+    fn of(port: &Axip) -> Self {
+        let peer = port.peer.trim();
+        let name = |host: &str, number: u16| {
+            let host = host.strip_suffix('.').unwrap_or(host);
+            AxipPeer::Name(host.to_ascii_lowercase(), number)
+        };
+        match port.kind {
+            AxipKind::Ip => Self {
+                socket: AxipSocket::Raw(port.source.filter(|s| !s.is_unspecified())),
+                peer: match peer.parse::<std::net::IpAddr>() {
+                    Ok(ip) => AxipPeer::Address(std::net::SocketAddr::new(ip, 0)),
+                    Err(_) => name(peer, 0),
+                },
+            },
+            AxipKind::Udp => Self {
+                socket: AxipSocket::Udp(port.udp_bind()),
+                peer: match peer.parse::<std::net::SocketAddr>() {
+                    Ok(a) => AxipPeer::Address(a),
+                    Err(_) => match peer.rsplit_once(':') {
+                        Some((host, number)) => name(host, number.parse().unwrap_or(0)),
+                        None => name(peer, 0),
+                    },
+                },
+            },
+        }
+    }
+
+    /// Whether one peer's frames would reach both: the same peer, on one
+    /// socket or on raw ones where either has no source (the node's
+    /// `Shared::overlaps`).
+    fn clashes(&self, other: &Self) -> bool {
+        self.peer == other.peer
+            && match (&self.socket, &other.socket) {
+                (AxipSocket::Raw(a), AxipSocket::Raw(b)) => a.is_none() || b.is_none() || a == b,
+                (AxipSocket::Udp(a), AxipSocket::Udp(b)) => a == b,
+                _ => false,
+            }
     }
 }
 
@@ -1653,6 +1720,67 @@ mod tests {
         assert!(load(&write(dir.path(), "ferrite.toml", &ports("192.0.2.2"))).is_ok());
         let err = parse_err(&ports("192.0.2.1"));
         assert!(err.to_string().contains("A both have peer 192.0.2.1"), "{err}");
+    }
+
+    /// Two ports' sockets and peers are compared as the node uses them: an
+    /// omitted bind is the default socket, a raw port with no source (or
+    /// 0.0.0.0) gets every raw port's frames, and a peer is the same however
+    /// it's spelled. The same peer on sockets that don't overlap, or
+    /// another peer on one, is fine.
+    #[test]
+    fn one_port_per_peer_however_the_socket_and_peer_are_spelled() {
+        // Two ports: each (kind, peer, and its socket's line or "").
+        let ports = |a: (&str, &str, &str), b: (&str, &str, &str)| {
+            let port = |name: &str, neighbor: &str, (kind, peer, socket): (&str, &str, &str)| {
+                format!(
+                    "[[axip]]\nname = \"{name}\"\nkind = \"{kind}\"\npeer = \"{peer}\"\n\
+                     {socket}\nneighbor = \"{neighbor}\"\n"
+                )
+            };
+            format!(
+                "[station]\ncallsign = \"Q1ABC\"\n{}{}",
+                port("A", "Q2XYZ-7", a),
+                port("B", "Q3DEF-7", b)
+            )
+        };
+        let udp = |peer, bind| ("udp", peer, bind);
+        let ip = |peer, source| ("ip", peer, source);
+        let default = "bind = \"0.0.0.0:10093\"";
+        let v6 = "bind = \"[::]:10093\"";
+        let (src, src2) = ("source = \"192.0.2.9\"", "source = \"192.0.2.8\"");
+        let any = "source = \"0.0.0.0\"";
+        let dir = tempfile::tempdir().unwrap();
+        for (a, b) in [
+            (udp("192.0.2.1:10093", ""), udp("192.0.2.1:10093", "bind = \"0.0.0.0:10094\"")),
+            (udp("192.0.2.1:10093", ""), udp("192.0.2.2:10093", default)),
+            (udp("192.0.2.1:10093", ""), udp("192.0.2.1:10094", default)),
+            (udp("q2xyz.example.org:10093", ""), udp("q2xyz.example.org:10094", "")),
+            (ip("192.0.2.1", src), ip("192.0.2.1", src2)),
+            (ip("192.0.2.1", ""), ip("192.0.2.2", src)),
+            (ip("192.0.2.1", any), ip("192.0.2.2", "")),
+            (ip("192.0.2.1", ""), udp("192.0.2.1:10093", "")),
+        ] {
+            let loaded = load(&write(dir.path(), "ferrite.toml", &ports(a, b)));
+            assert!(loaded.is_ok(), "{a:?} {b:?}: {loaded:?}");
+        }
+        let overlap = "(a raw port with no source, or 0.0.0.0, gets every raw port's frames)";
+        for (a, b, why) in [
+            (udp("192.0.2.1:10093", ""), udp("192.0.2.1:10093", default), ""),
+            (udp("192.0.2.1:10093", default), udp("192.0.2.1:10093", ""), ""),
+            (udp("Q2XYZ.example.org:10093", ""), udp("q2xyz.example.org.:10093", default), ""),
+            (udp("q2xyz.example.org:10093", ""), udp("q2xyz.example.org:010093", ""), ""),
+            (udp("[2001:db8::1]:10093", v6), udp("[2001:0db8:0:0:0:0:0:1]:10093", v6), ""),
+            (ip("Q2XYZ.example.org", src), ip("q2xyz.example.org.", src), ""),
+            (ip("192.0.2.1", ""), ip("192.0.2.1", any), ""),
+            (ip("192.0.2.1", ""), ip("192.0.2.1", src), overlap),
+            (ip("192.0.2.1", src), ip("192.0.2.1", any), overlap),
+            (ip("q2xyz.example.org", src), ip("q2xyz.example.org", ""), overlap),
+        ] {
+            let err = parse_err(&ports(a, b)).to_string();
+            let want = format!("[[axip]] B and A both have peer {}; one port per peer", b.1);
+            assert!(err.contains(&want), "{a:?} {b:?}: {err}");
+            assert_eq!(err.contains(overlap), !why.is_empty(), "{a:?} {b:?}: {err}");
+        }
     }
 
     /// A raw AXIP peer is an IPv4 address or a host name to look up; a port

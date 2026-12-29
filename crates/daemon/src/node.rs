@@ -595,6 +595,8 @@ struct Driver {
 #[derive(Debug, Clone)]
 struct Port {
     transport: Arc<Transport>,
+    /// Its socket's local end.
+    shared: Shared,
     /// Where its frames go and are taken from: `None` while a name hasn't
     /// resolved.
     peer: Option<SocketAddr>,
@@ -603,11 +605,24 @@ struct Port {
     lookup: Option<Lookup>,
 }
 
+#[cfg(test)]
+impl Shared {
+    /// A transport's, from the address it's on.
+    fn of(t: &Transport) -> Self {
+        let local = t.local_addr().expect("a local address");
+        match t {
+            Transport::RawIp { .. } => Self::Raw(Some(local.ip())),
+            Transport::Udp { .. } => Self::Udp(local),
+        }
+    }
+}
+
 impl Port {
     /// A port with a fixed peer, given by address.
     #[cfg(test)]
     fn fixed(transport: Arc<Transport>, peer: SocketAddr) -> Self {
-        Self { transport, peer: Some(peer), by_peer: Default::default(), lookup: None }
+        let shared = Shared::of(&transport);
+        Self { transport, shared, peer: Some(peer), by_peer: Default::default(), lookup: None }
     }
 }
 
@@ -1056,14 +1071,15 @@ async fn start_with(
                 }
             }
         };
-        // Two ports to one peer on one socket: its frames couldn't be told
-        // apart. A fixed peer keeps it, wherever it is in the config, as it
+        // Two ports to one peer on one socket (or raw ones that overlap):
+        // its frames couldn't be told apart. A fixed peer keeps it, wherever
+        // it is in the config, as it
         // can't move; a named one waits for its name to resolve elsewhere,
         // as a DNS mix-up may pass. Of two fixed, the second is left out;
         // of two named, the first keeps it.
         if let Some(q) = peer
             && let Some(at) =
-                wanted.iter().position(|(_, _, s, o, _)| *s == shared && *o == Some(q))
+                wanted.iter().position(|(_, _, s, o, _)| s.overlaps(&shared) && *o == Some(q))
         {
             let earlier = &mut wanted[at];
             let fixed_here = lookup.is_none() && earlier.4.is_some();
@@ -1122,6 +1138,7 @@ async fn start_with(
         }
         driver.ports.push(Port {
             transport: transport.clone(),
+            shared,
             peer,
             by_peer: by_peer.clone(),
             lookup,
@@ -1286,6 +1303,19 @@ enum Shared {
 }
 
 impl Shared {
+    /// Whether a peer's frames reach both: one socket, or raw ones where
+    /// either has no source (or 0.0.0.0), as that gets every protocol 93
+    /// packet, a bound one's too. (The config refuses the same peer on
+    /// these; a lookup may still find one.)
+    fn overlaps(&self, other: &Self) -> bool {
+        let any = |s: &Option<std::net::IpAddr>| s.is_none_or(|ip| ip.is_unspecified());
+        match (self, other) {
+            (Self::Raw(a), Self::Raw(b)) => a == b || any(a) || any(b),
+            (Self::Udp(a), Self::Udp(b)) => a == b,
+            _ => false,
+        }
+    }
+
     async fn open(&self, peers: Vec<SocketAddr>) -> io::Result<Transport> {
         match self {
             Self::Raw(source) => Transport::raw_ip(peers.iter().map(|p| p.ip()).collect(), *source),
@@ -1574,7 +1604,7 @@ impl Driver {
             Ok(a) if port.peer == Some(a) => (now + LOOKUP_EVERY, false),
             Ok(a) => {
                 let other = self.ports.iter().enumerate().find(|(j, o)| {
-                    *j != idx && Arc::ptr_eq(&o.transport, &port.transport) && o.peer == Some(a)
+                    *j != idx && o.shared.overlaps(&port.shared) && o.peer == Some(a)
                 });
                 if let Some((j, _)) = other {
                     tracing::error!(
@@ -3455,6 +3485,7 @@ mod tests {
         let by_peer: Arc<std::sync::RwLock<HashMap<SocketAddr, usize>>> = Default::default();
         by_peer.write().unwrap().insert(at, 0);
         d.ports.push(Port {
+            shared: Shared::of(&transport),
             transport,
             peer: Some(at),
             by_peer,
@@ -3865,6 +3896,27 @@ mod tests {
         assert!(matches!(peer, Peer::Named { raw: false, .. }), "{peer:?}");
     }
 
+    /// One peer's frames reach two sockets if they're one, or raw ones
+    /// where either has no source (or 0.0.0.0): that gets every raw packet.
+    #[test]
+    fn sockets_overlap_where_a_peers_frames_reach_both() {
+        let raw = |s: Option<&str>| Shared::Raw(s.map(|s| s.parse().unwrap()));
+        let udp = |s: &str| Shared::Udp(s.parse().unwrap());
+        for (a, b, overlap) in [
+            (raw(Some("192.0.2.9")), raw(Some("192.0.2.9")), true),
+            (raw(Some("192.0.2.9")), raw(Some("192.0.2.8")), false),
+            (raw(None), raw(Some("192.0.2.9")), true),
+            (raw(Some("0.0.0.0")), raw(Some("192.0.2.9")), true),
+            (raw(None), raw(None), true),
+            (udp("0.0.0.0:10093"), udp("0.0.0.0:10093"), true),
+            (udp("0.0.0.0:10093"), udp("0.0.0.0:10094"), false),
+            (raw(None), udp("0.0.0.0:10093"), false),
+        ] {
+            assert_eq!(a.overlaps(&b), overlap, "{a} {b}");
+            assert_eq!(b.overlaps(&a), overlap, "{b} {a}");
+        }
+    }
+
     /// A raw peer's name is asked for as `host:0` (the system's lookup
     /// wants a port), and what's found is keyed by its IP alone, as raw
     /// frames are; a UDP name is asked for as given, port and all.
@@ -3924,8 +3976,6 @@ mod tests {
         ports: &[(&str, &str, &str)],
         resolver: Resolver,
     ) -> (watch::Sender<bool>, Arc<crate::registry::Registry>, tokio::task::JoinHandle<()>) {
-        let (d, _cmds) = driver();
-        let cfg: NetRom = toml::from_str("call = 'Q1ABC-7'\nalias = 'QABC'").unwrap();
         let ports: Vec<Axip> = ports
             .iter()
             .map(|(name, peer, neighbor)| {
@@ -3935,10 +3985,20 @@ mod tests {
                 ))
             })
             .collect();
+        start_ports(&ports, resolver).await
+    }
+
+    /// Starts a node with these ports, as [`start_raw`] does.
+    async fn start_ports(
+        ports: &[Axip],
+        resolver: Resolver,
+    ) -> (watch::Sender<bool>, Arc<crate::registry::Registry>, tokio::task::JoinHandle<()>) {
+        let (d, _cmds) = driver();
+        let cfg: NetRom = toml::from_str("call = 'Q1ABC-7'\nalias = 'QABC'").unwrap();
         let (stop, rx) = watch::channel(false);
         let registry = d.registry.clone();
         let (_handle, radio) =
-            start_with(resolver, &cfg, &ports, None, d.mailbox, d.fwd, d.registry, rx)
+            start_with(resolver, &cfg, ports, None, d.mailbox, d.fwd, d.registry, rx)
                 .await
                 .expect("a node");
         let radio = tokio::spawn(radio);
@@ -3990,6 +4050,7 @@ mod tests {
         let by_peer: Arc<std::sync::RwLock<HashMap<SocketAddr, usize>>> = Default::default();
         by_peer.write().unwrap().insert(old_at, 0);
         d.ports.push(Port {
+            shared: Shared::of(&transport),
             transport,
             peer: Some(old_at),
             by_peer,
@@ -4050,6 +4111,101 @@ mod tests {
             stop.send(true).unwrap();
             tokio::time::timeout(Duration::from_secs(5), radio).await.unwrap().unwrap();
         }
+    }
+
+    /// Raw ports whose sockets overlap (one has no source, so it gets the
+    /// other's frames too) can't share a peer, as on one socket: a name
+    /// found to be a fixed port's peer waits, at startup in either order
+    /// and when a later lookup finds it, and the peer's frames stay the
+    /// fixed port's. Needs CAP_NET_RAW (see above).
+    #[tokio::test]
+    #[ignore = "needs CAP_NET_RAW: run on Linux in unshare -rn"]
+    async fn raw_ports_whose_sockets_overlap_cant_share_a_peer() {
+        let ip = |s: &str| -> std::net::IpAddr { s.parse().unwrap() };
+        let (here, at) = (ip("127.0.3.1"), ip("127.0.3.2"));
+        let far = Transport::raw_ip(vec![here], Some(at)).expect("CAP_NET_RAW");
+        let resolver: Resolver =
+            Arc::new(move |_, _| Box::pin(async move { Ok(SocketAddr::new(at, 0)) }));
+        let fixed = axip(
+            "name = 'TO-Q2XYZ'\nkind = 'ip'\npeer = '127.0.3.2'\nsource = '127.0.3.1'\n\
+             neighbor = 'Q2XYZ-7'",
+        );
+        let named = axip(
+            "name = 'TO-Q3DEF'\nkind = 'ip'\npeer = 'q3def.example.org'\nneighbor = 'Q3DEF-7'",
+        );
+        for named_first in [false, true] {
+            let mut ports = vec![fixed.clone(), named.clone()];
+            if named_first {
+                ports.reverse();
+            }
+            let (stop, registry, radio) = start_ports(&ports, resolver.clone()).await;
+            let links = registry.status().links;
+            assert_eq!(links.len(), 2, "named first {named_first}: {links:?}");
+            let link = links.iter().find(|l| l.neighbor == "Q2XYZ-7").unwrap();
+            assert_eq!(link.address.as_deref(), Some("127.0.3.2"), "named first {named_first}");
+            assert!(!link.down, "named first {named_first}: {link:?}");
+            let link = links.iter().find(|l| l.neighbor == "Q3DEF-7").unwrap();
+            assert_eq!(link.address.as_deref(), Some("unresolved"), "{link:?}");
+            assert!(link.down, "named first {named_first}: {link:?}");
+            // NODES reaches the peer from the fixed port's source only.
+            let mut senders = Vec::new();
+            while let Ok(Ok(r)) = tokio::time::timeout(Duration::from_millis(300), far.recv()).await
+            {
+                if let Received::Frame { frame, from } = r
+                    && frame.dest.call() == "NODES"
+                {
+                    senders.push(from.ip());
+                }
+            }
+            assert!(!senders.is_empty(), "named first {named_first}");
+            assert!(senders.iter().all(|f| *f == here), "{senders:?}");
+            stop.send(true).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), radio).await.unwrap().unwrap();
+        }
+
+        // A later lookup finds it: the same, and the peer's frames reach
+        // the sourceless socket but aren't its port's.
+        let (mut d, _cmds) = driver();
+        let peer = SocketAddr::new(at, 0);
+        let bound = Arc::new(Transport::raw_ip(vec![at], Some(here)).unwrap());
+        d.ports.push(Port::fixed(bound, peer));
+        let unbound = Arc::new(Transport::raw_ip(vec![], None).unwrap());
+        d.ports.push(Port {
+            shared: Shared::of(&unbound),
+            transport: unbound,
+            peer: None,
+            by_peer: Default::default(),
+            lookup: Some(Lookup {
+                name: "q3def.example.org".into(),
+                v4: true,
+                raw: true,
+                due: Instant::now() + LOOKUP_RETRY,
+                running: true,
+                failing: true,
+            }),
+        });
+        d.port_names.extend(["TO-Q2XYZ".into(), "TO-Q3DEF".into()]);
+        d.on_resolved(1, Ok(peer));
+        assert_eq!(d.ports[1].peer, None, "the name's port waits");
+        let frame = nodes_from(&d.node.call.clone());
+        far.send(&frame).await.unwrap();
+        // The sourceless socket gets every raw packet here: the peer's only.
+        let mut seen = None;
+        while let Ok(Ok(r)) =
+            tokio::time::timeout(Duration::from_secs(2), d.ports[1].transport.recv()).await
+        {
+            let (Received::Frame { from, .. } | Received::Dropped { from, .. }) = &r;
+            if from.ip() == at {
+                seen = Some(r);
+                break;
+            }
+        }
+        assert!(
+            matches!(seen, Some(Received::Dropped { why: "not a configured peer", .. })),
+            "{seen:?}"
+        );
+        let got = tokio::time::timeout(Duration::from_secs(2), d.ports[0].transport.recv()).await;
+        assert!(matches!(got, Ok(Ok(Received::Frame { .. }))), "the fixed port's: {got:?}");
     }
 
     /// The driver, running and otherwise idle, wakes for a lookup when

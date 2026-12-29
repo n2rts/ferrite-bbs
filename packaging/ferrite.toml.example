@@ -254,7 +254,9 @@ guest_login = true
 
 # One port per neighbor; ports on the same local address (`source` for ip,
 # `bind` for udp) share one socket, so dozens of neighbors can use one
-# address or one UDP port. kind = "ip" is AXIP (IP protocol 93; needs
+# address or one UDP port, each with its own peer. (A raw port with no
+# `source` gets every raw port's frames, so no other raw port may have its
+# peer.) kind = "ip" is AXIP (IP protocol 93; needs
 # CAP_NET_RAW, which the systemd unit grants). kind = "udp" is AXUDP, e.g.
 # through axip-bridge on a machine that has raw IP.
 # For ip, `peer` is an IPv4 address or a host name, with no port (raw IP
