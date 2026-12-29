@@ -613,12 +613,13 @@ pub fn describe_connect(
 ) -> Vec<Result<String, String>> {
     p.connects()
         .map(|c| {
-            let sending = match lines_for(p, c) {
-                [] => String::new(),
-                lines => {
-                    let lines: Vec<String> = lines.iter().map(|l| format!("{l:?}")).collect();
-                    format!(", sending {}", lines.join(", "))
-                }
+            // Counted, not shown: they may hold what shouldn't be in a log,
+            // and check-config's output goes to the journal at each start.
+            let field = if is_radio(c) { "after_connect" } else { "after_login" };
+            let sending = match lines_for(p, c).len() {
+                0 => String::new(),
+                1 => format!(", sending its {field} line first"),
+                n => format!(", sending its {n} {field} lines first"),
             };
             describe_one(p, c, login, node, ports, source).map(|how| how + &sending)
         })
@@ -918,11 +919,17 @@ mod tests {
             ..p
         };
         let ways = super::describe_connect(&p, true, true, &ports, None);
-        assert_eq!(ways[0].as_deref(), Ok("AX.25 to Q2XYZ-7 on TO-Q2, sending \"BBS\""));
+        assert_eq!(
+            ways[0].as_deref(),
+            Ok("AX.25 to Q2XYZ-7 on TO-Q2, sending its after_connect line first")
+        );
         assert_eq!(ways[1].as_deref(), Ok("plain TCP (B1 possible) to 192.0.2.1:8772"));
-        p.after_login = vec!["BBS".into(), "X".into()];
+        p.after_login = vec!["BBS".into(), "private-value".into()];
         let ways = super::describe_connect(&p, true, true, &ports, None);
-        assert!(ways[1].as_ref().unwrap().ends_with("8772, sending \"BBS\", \"X\""), "{ways:?}");
+        assert!(
+            ways[1].as_ref().unwrap().ends_with("8772, sending its 2 after_login lines first"),
+            "counted, not shown: {ways:?}"
+        );
         assert!(super::unsent_lines(&p).is_empty());
         p.connect.truncate(1);
         let unsent = super::unsent_lines(&p);

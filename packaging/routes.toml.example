@@ -99,7 +99,9 @@ queues = ["q2xyz"]
 # command. after_connect lines go out once the connection is up, in place of
 # the empty line a direct AX.25 connection otherwise opens with (for JNOS).
 # A connection to the BBS's own call needs none. (after_login is for telnet
-# and tcp only; check-config warns of either one that no connect line sends.)
+# and tcp only; check-config warns of either one that no connect line sends.
+# It counts these lines but doesn't show them; keep passwords out of them
+# anyway, as this file isn't the secrets file.)
 # [[partner]]
 # call = "Q5JKL"
 # connect = "ax25 TO-Q5JKL Q5JKL-9"

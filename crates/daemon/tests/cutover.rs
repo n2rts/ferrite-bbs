@@ -113,9 +113,16 @@ fn check_config_says_how_each_partner_is_reached() {
     // A BBS behind its node: what's sent once connected is listed, and
     // lines that no connect line sends are a warning.
     let node = "secrets_file = 'secrets.toml'\n[netrom]\ncall = 'Q1ABC-7'\nalias = 'QNODE'\n";
-    let (out, err) = write(node, &format!("{netrom}after_connect = ['BBS']\n"));
-    assert!(out.contains("partner   Q2XYZ: NET/ROM to Q2XYZ-7, sending \"BBS\""), "{out}");
+    let (out, err) = write(node, &format!("{netrom}after_connect = ['BBS', 'private-value']\n"));
+    assert!(
+        out.contains(
+            "partner   Q2XYZ: NET/ROM to Q2XYZ-7, sending its 2 after_connect lines first"
+        ),
+        "{out}"
+    );
     assert!(!err.contains("warning"), "{err}");
+    // Counted, not shown: this output goes to the journal at each start.
+    assert!(!format!("{out}{err}").contains("private-value"), "{out}{err}");
     let (_, err) = write(node, &format!("{netrom}after_login = ['BBS']\n"));
     assert!(err.contains("warning: partner Q2XYZ: after_login is sent only by"), "{err}");
 

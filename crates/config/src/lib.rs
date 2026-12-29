@@ -1242,10 +1242,20 @@ pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
     // by their sender: two ports to the same peer there couldn't be told apart.
     let mut peers: Vec<(String, &str)> = Vec::new();
     for port in &config.axip {
-        if port.kind == AxipKind::Ip
-            && let Err(why) = raw_peer(&port.peer)
-        {
+        let checked = match port.kind {
+            AxipKind::Ip => raw_peer(&port.peer),
+            AxipKind::Udp => udp_peer(&port.peer),
+        };
+        if let Err(why) = checked {
             return Err(invalid(&format!("[[axip]] {}: peer {:?} {why}", port.name, port.peer)));
+        }
+        if port.kind == AxipKind::Ip
+            && let Some(s) = port.source.filter(std::net::IpAddr::is_ipv6)
+        {
+            return Err(invalid(&format!(
+                "[[axip]] {}: source {s} is IPv6: raw AXIP here is IPv4 only",
+                port.name
+            )));
         }
         let local = match port.kind {
             AxipKind::Ip => format!("ip {:?}", port.source),
@@ -1391,8 +1401,50 @@ fn raw_peer(peer: &str) -> Result<(), &'static str> {
         Err(_) if peer.contains(':') => Err(
             "has a port: raw AXIP has none (an address or a host name; host:port is for kind = \"udp\")",
         ),
+        Err(_) if numeric(peer) => Err(NOT_AN_ADDRESS),
         Err(_) if host_name(peer) => Ok(()),
         Err(_) => Err("isn't an IPv4 address or a host name"),
+    }
+}
+
+/// Why `peer` won't do for AXUDP, if it won't: it must be `address:port`
+/// or `host:port`.
+fn udp_peer(peer: &str) -> Result<(), &'static str> {
+    let peer = peer.trim();
+    if peer.parse::<std::net::SocketAddr>().is_ok() {
+        return Ok(());
+    }
+    let Some((host, port)) = peer.rsplit_once(':') else {
+        return Err("has no port: AXUDP's peer is address:port or host:port");
+    };
+    if !port.parse::<u16>().is_ok_and(|p| p > 0) {
+        return Err("has no usable port (1 to 65535): AXUDP's peer is address:port or host:port");
+    }
+    if numeric(host) {
+        Err(NOT_AN_ADDRESS)
+    } else if host_name(host) {
+        Ok(())
+    } else {
+        Err("isn't address:port or host:port")
+    }
+}
+
+/// A name that looks like an address and isn't a valid one: the system's
+/// lookup may still read it as one, in an older form, and find another
+/// station (`192.0.2.010` is 192.0.2.8 to Linux's).
+const NOT_AN_ADDRESS: &str = "isn't a valid IPv4 address (four numbers, 0 to 255, no leading \
+     zeros), and a host name can't end in a number";
+
+/// Whether `s` ends in a number, as a host name can't (no top-level domain
+/// is one): decimal, or hexadecimal after `0x`. These are the forms the
+/// system's lookup may take for an address (`192.0.513`, `0xc000020a`).
+fn numeric(s: &str) -> bool {
+    let s = s.strip_suffix('.').unwrap_or(s);
+    let last = s.rsplit('.').next().unwrap_or(s);
+    let hex = last.strip_prefix("0x").or_else(|| last.strip_prefix("0X"));
+    match hex {
+        Some(digits) => digits.bytes().all(|b| b.is_ascii_hexdigit()),
+        None => !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()),
     }
 }
 
@@ -1603,6 +1655,9 @@ mod tests {
             "Q2XYZ.Example.ORG.",
             "localhost",
             " q2-xyz.example.org ",
+            "123.example.org",
+            "q2xyz-7",
+            "0x10.example.org",
         ] {
             assert!(load(&write(dir.path(), "ferrite.toml", &port(good))).is_ok(), "{good}");
         }
@@ -1610,6 +1665,14 @@ mod tests {
             ("q2xyz.example.org:10093", "has a port"),
             ("192.0.2.1:93", "has a port"),
             ("2001:db8::1", "is IPv6"),
+            // What Linux's lookup reads as another address (192.0.2.8,
+            // 192.0.2.1, 192.0.2.10), and a mistyped one.
+            ("192.0.2.010", "isn't a valid IPv4 address"),
+            ("192.0.513", "isn't a valid IPv4 address"),
+            ("0xc000020a", "isn't a valid IPv4 address"),
+            ("192.0.2.999", "isn't a valid IPv4 address"),
+            ("12345", "isn't a valid IPv4 address"),
+            ("q2xyz.0x10.", "isn't a valid IPv4 address"),
             ("q2xyz..example.org", "isn't an IPv4 address or a host name"),
             ("-q2xyz.example.org", "isn't an IPv4 address or a host name"),
             ("q2 xyz", "isn't an IPv4 address or a host name"),
@@ -1618,6 +1681,54 @@ mod tests {
             let err = parse_err(&port(bad)).to_string();
             assert!(err.contains(&format!("[[axip]] A: peer {bad:?} {why}")), "{bad}: {err}");
         }
+    }
+
+    /// An AXUDP peer is `address:port` or `host:port`, the host held to
+    /// the same rules as a raw peer's name.
+    #[test]
+    fn a_udp_peer_is_an_address_or_a_host_name_with_a_port() {
+        let port = |peer: &str| {
+            format!(
+                "[station]\ncallsign = \"Q1ABC\"\n[[axip]]\nname = \"A\"\nkind = \"udp\"\n\
+                 peer = \"{peer}\"\nneighbor = \"Q2XYZ-7\"\n"
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for good in [
+            "192.0.2.1:10093",
+            "[2001:db8::1]:10093",
+            "q2xyz.example.org:10093",
+            "123.example.org:93",
+        ] {
+            assert!(load(&write(dir.path(), "ferrite.toml", &port(good))).is_ok(), "{good}");
+        }
+        for (bad, why) in [
+            ("q2xyz.example.org", "has no port"),
+            ("192.0.2.1", "has no port"),
+            ("q2xyz.example.org:0", "has no usable port"),
+            ("q2xyz.example.org:http", "has no usable port"),
+            ("192.0.2.010:10093", "isn't a valid IPv4 address"),
+            ("0xc000020a:10093", "isn't a valid IPv4 address"),
+            ("q2 xyz:10093", "isn't address:port or host:port"),
+        ] {
+            let err = parse_err(&port(bad)).to_string();
+            assert!(err.contains(&format!("[[axip]] A: peer {bad:?} {why}")), "{bad}: {err}");
+        }
+    }
+
+    /// A raw AXIP socket is IPv4: an IPv6 source can't be bound.
+    #[test]
+    fn a_raw_port_needs_an_ipv4_source() {
+        let port = |source: &str| {
+            format!(
+                "[station]\ncallsign = \"Q1ABC\"\n[[axip]]\nname = \"A\"\nkind = \"ip\"\n\
+                 peer = \"192.0.2.1\"\nsource = \"{source}\"\nneighbor = \"Q2XYZ-7\"\n"
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load(&write(dir.path(), "ferrite.toml", &port("192.0.2.9"))).is_ok());
+        let err = parse_err(&port("2001:db8::9")).to_string();
+        assert!(err.contains("[[axip]] A: source 2001:db8::9 is IPv6"), "{err}");
     }
 
     #[test]
