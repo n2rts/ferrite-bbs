@@ -178,4 +178,13 @@ a network namespace with no route out). **Unverified on the air.**
 
 ## To-do
 
+- Convers and Slack, both ways: a front end (layer 4) on the hub, through
+  Slack's Socket Mode (outgoing; no public endpoint), tokens in the secrets
+  file. Configured channel pairs only (convers number to Slack channel).
+  A Slack user links a BBS account (a one-time code from the web settings
+  page, sent to the bot) and sends as that account through its own hub
+  session, so the callsign rule still holds; unlinked users read only.
+  `/convers list` (channels, users, topics) and `/convers who <channel>`,
+  answered to the asker only. Slack markup to plain ASCII text, split at
+  `MAX_TEXT`; Slack's rate limits; reconnects; a fake Slack server in tests.
 - NTS traffic desk: outstanding traffic by ZIP and age, and marking it handled.
