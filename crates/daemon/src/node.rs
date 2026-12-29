@@ -409,7 +409,19 @@ struct Driver {
     neighbors: Vec<(Address, String)>,
     /// Each port: its socket (shared by the ports on one local address) and
     /// its peer.
-    ports: Vec<(Arc<Transport>, SocketAddr)>,
+    ports: Vec<Port>,
+    /// Where a port's lookup of its peer's name reports ([`Port::lookup`]).
+    resolved: mpsc::UnboundedSender<(usize, io::Result<SocketAddr>)>,
+    /// How a name is looked up: the system's ([`look_up`]), or a test's.
+    resolver: Resolver,
+    /// When each configured neighbor was last heard, any frame, or when
+    /// the node started: one silent for [`Driver::silence`] is taken for
+    /// down ([`Node::set_down`]).
+    alive: HashMap<Address, Instant>,
+    /// Routes through a neighbor not heard for this long would have aged
+    /// out (`obsolescence` broadcasts): a configured neighbor (whose own
+    /// route is kept) silent that long is taken for down.
+    silence: Duration,
     /// Which port reaches each NET/ROM neighbor: the configured ones, and
     /// any other heard sending NODES (on the port it was first heard on).
     /// Not other stations: a direct link has its own port, `link_port`.
@@ -498,6 +510,79 @@ struct Driver {
     /// Each terminal's output allowance ([`OUTPUT_ALLOWANCE`]), by where it
     /// writes: what it has written that's still to be acknowledged.
     credits: HashMap<Chan, Credit>,
+}
+
+/// One AXIP port: its socket (shared by the ports on one local address),
+/// its peer, and for a peer named by DNS, its lookups.
+#[derive(Debug, Clone)]
+struct Port {
+    transport: Arc<Transport>,
+    /// Where its frames go and are taken from: `None` while a name hasn't
+    /// resolved.
+    peer: Option<SocketAddr>,
+    /// The ports on this socket by peer, which its reader goes by.
+    by_peer: Arc<std::sync::RwLock<HashMap<SocketAddr, usize>>>,
+    lookup: Option<Lookup>,
+}
+
+impl Port {
+    /// A port with a fixed peer, given by address.
+    #[cfg(test)]
+    fn fixed(transport: Arc<Transport>, peer: SocketAddr) -> Self {
+        Self { transport, peer: Some(peer), by_peer: Default::default(), lookup: None }
+    }
+}
+
+/// A UDP peer given by name (`host:port`): looked up again every
+/// [`LOOKUP_EVERY`], at once when the link to it fails, and every
+/// [`LOOKUP_RETRY`] while the name doesn't resolve, so a peer on dynamic
+/// DNS is followed when its address moves. Each lookup is the system's
+/// (`getaddrinfo`, as everything else here), and until one succeeds the
+/// last address found stays in use.
+#[derive(Debug, Clone)]
+struct Lookup {
+    name: String,
+    /// The socket's family: an address of the other can't be sent to.
+    v4: bool,
+    due: Instant,
+    running: bool,
+    /// The last lookup failed (said once, when it starts failing).
+    failing: bool,
+}
+
+/// How often a peer's name is looked up again.
+const LOOKUP_EVERY: Duration = Duration::from_secs(5 * 60);
+/// How often, while it doesn't resolve.
+const LOOKUP_RETRY: Duration = Duration::from_secs(30);
+/// How long one lookup may take.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Looks up a `host:port` name for an address of the family wanted (IPv4
+/// if true).
+type Resolver = Arc<
+    dyn Fn(String, bool) -> std::pin::Pin<Box<dyn Future<Output = io::Result<SocketAddr>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// The system's lookups ([`look_up`]).
+fn system_resolver() -> Resolver {
+    Arc::new(|name, v4| Box::pin(async move { look_up(&name, v4).await }))
+}
+
+/// `name` (`host:port`) looked up by the system: its first address of the
+/// family wanted.
+async fn look_up(name: &str, v4: bool) -> io::Result<SocketAddr> {
+    let found = tokio::time::timeout(LOOKUP_TIMEOUT, tokio::net::lookup_host(name))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "lookup timed out"))??;
+    let mut found = found.peekable();
+    if found.peek().is_none() {
+        return Err(io::Error::other("no addresses"));
+    }
+    found
+        .find(|a| a.is_ipv4() == v4)
+        .ok_or_else(|| io::Error::other(if v4 { "no IPv4 address" } else { "no IPv6 address" }))
 }
 
 /// What an ended session keeps, and where: in bytes.
@@ -753,10 +838,16 @@ pub async fn start(
     let mut node = Node::new(call.clone(), &nr.alias, params);
     let (index, id) = first_circuit();
     node.start_circuits_at(index, id);
+    let (resolved, resolved_rx) = mpsc::unbounded_channel();
+    let every = Duration::from_secs(nr.broadcast_minutes.max(1) * 60);
     let mut driver = Driver {
         node,
         neighbors: Vec::new(),
         ports: Vec::new(),
+        resolved,
+        resolver: system_resolver(),
+        alive: HashMap::new(),
+        silence: every * u32::from(nr.obsolescence.max(1)),
         port_of: HashMap::new(),
         links: HashMap::new(),
         link_port: HashMap::new(),
@@ -793,7 +884,10 @@ pub async fn start(
         heard_calls: HashMap::new(),
     };
     // Each port's neighbor, peer, and the local address its socket is on.
-    let mut wanted: Vec<(&Axip, Address, Shared, SocketAddr)> = Vec::new();
+    // Each: the port, its neighbor, its socket's local end, its peer (if
+    // found), and its lookups (if named).
+    type Wanted<'a> = (&'a Axip, Address, Shared, Option<SocketAddr>, Option<Lookup>);
+    let mut wanted: Vec<Wanted> = Vec::new();
     for p in ports {
         let Some(neighbor) = Address::parse(&p.neighbor) else {
             tracing::error!(
@@ -802,7 +896,7 @@ pub async fn start(
             );
             continue;
         };
-        let (shared, peer) = match where_from(p).await {
+        let (shared, peer) = match where_from(p) {
             Ok(w) => w,
             Err(e) => {
                 tracing::error!(
@@ -812,29 +906,69 @@ pub async fn start(
                 continue;
             }
         };
+        // A name that doesn't resolve yet leaves the port open, looking it
+        // up until it does.
+        let (peer, lookup) = match peer {
+            Peer::Fixed(a) => (Some(a), None),
+            Peer::Named { name, v4 } => {
+                let now = Instant::now();
+                match look_up(&name, v4).await {
+                    Ok(a) => (
+                        Some(a),
+                        Some(Lookup {
+                            name,
+                            v4,
+                            due: now + LOOKUP_EVERY,
+                            running: false,
+                            failing: false,
+                        }),
+                    ),
+                    Err(e) => {
+                        tracing::warn!(
+                            event = "axip.peer_unresolved", port = %p.name, target = %name,
+                            error = %e, "axip: peer's name doesn't resolve; trying again",
+                        );
+                        (
+                            None,
+                            Some(Lookup {
+                                name,
+                                v4,
+                                due: now + LOOKUP_RETRY,
+                                running: false,
+                                failing: true,
+                            }),
+                        )
+                    }
+                }
+            }
+        };
         // Two ports to one peer on one socket: its frames couldn't be told
         // apart.
-        if let Some((other, ..)) = wanted.iter().find(|(_, _, s, q)| *s == shared && *q == peer) {
+        if let Some(q) = peer
+            && let Some((other, ..)) =
+                wanted.iter().find(|(_, _, s, o, _)| *s == shared && *o == Some(q))
+        {
             tracing::error!(
-                event = "axip.duplicate_peer", port = %p.name, other_port = %other.name, %peer,
+                event = "axip.duplicate_peer", port = %p.name, other_port = %other.name, peer = %q,
                 "axip: another port has this peer; port skipped",
             );
             continue;
         }
-        wanted.push((p, neighbor, shared, peer));
+        wanted.push((p, neighbor, shared, peer, lookup));
     }
     // One socket per local address, with all its ports' peers.
-    let mut sockets: Vec<(Shared, Arc<Transport>, HashMap<SocketAddr, usize>)> = Vec::new();
-    for (_, _, shared, _) in &wanted {
+    type ByPeer = Arc<std::sync::RwLock<HashMap<SocketAddr, usize>>>;
+    let mut sockets: Vec<(Shared, Arc<Transport>, ByPeer)> = Vec::new();
+    for (_, _, shared, ..) in &wanted {
         if sockets.iter().any(|(s, ..)| s == shared) {
             continue;
         }
         let peers: Vec<SocketAddr> =
-            wanted.iter().filter(|(_, _, s, _)| s == shared).map(|(.., q)| *q).collect();
+            wanted.iter().filter(|(_, _, s, ..)| s == shared).filter_map(|(.., q, _)| *q).collect();
         match shared.open(peers).await {
-            Ok(t) => sockets.push((shared.clone(), Arc::new(t), HashMap::new())),
+            Ok(t) => sockets.push((shared.clone(), Arc::new(t), Default::default())),
             Err(e) => {
-                for (p, ..) in wanted.iter().filter(|(_, _, s, _)| s == shared) {
+                for (p, ..) in wanted.iter().filter(|(_, _, s, ..)| s == shared) {
                     tracing::error!(
                         event = "axip.port_failed_to_open", port = %p.name, error = %e,
                         "axip: port failed to open",
@@ -843,17 +977,27 @@ pub async fn start(
             }
         }
     }
-    for (p, neighbor, shared, peer) in wanted {
-        let Some((_, transport, by_peer)) = sockets.iter_mut().find(|(s, ..)| *s == shared) else {
+    let mut used = vec![false; sockets.len()];
+    for (p, neighbor, shared, peer, lookup) in wanted {
+        let Some(at) = sockets.iter().position(|(s, ..)| *s == shared) else {
             continue;
         };
+        let (_, transport, by_peer) = &sockets[at];
+        used[at] = true;
         tracing::info!(
             event = "axip.port_open", port = %p.name, transport = p.kind.as_str(), peer = %p.peer,
             %neighbor, "axip: port open",
         );
         let idx = driver.ports.len();
-        by_peer.insert(peer, idx);
-        driver.ports.push((transport.clone(), peer));
+        if let Some(q) = peer {
+            by_peer.write().unwrap_or_else(|e| e.into_inner()).insert(q, idx);
+        }
+        driver.ports.push(Port {
+            transport: transport.clone(),
+            peer,
+            by_peer: by_peer.clone(),
+            lookup,
+        });
         driver.port_names.push(p.name.clone());
         driver.port_of.insert(neighbor.clone(), idx);
         driver.port_params.push(LinkParams {
@@ -866,6 +1010,7 @@ pub async fn start(
         });
         let alias = p.neighbor_alias.clone().unwrap_or_default();
         driver.node.add_neighbor(&neighbor, &alias);
+        driver.alive.insert(neighbor.clone(), Instant::now());
         driver.neighbors.push((neighbor, alias));
     }
     // Once the ports are known: a route through a neighbor with no port
@@ -876,8 +1021,8 @@ pub async fn start(
     // waiting or not, and lets its socket go: after the stop's wind-down,
     // whose answers it delivers.
     let mut readers = tokio::task::JoinSet::new();
-    for (shared, transport, by_peer) in sockets {
-        if by_peer.is_empty() {
+    for ((shared, transport, by_peer), used) in sockets.into_iter().zip(used) {
+        if !used {
             continue;
         }
         let tx = frame_tx.clone();
@@ -889,7 +1034,12 @@ pub async fn start(
                 };
                 match got {
                     Ok(Received::Frame { frame, from }) => {
-                        let Some(&idx) = by_peer.get(&shared.peer_key(from)) else { continue };
+                        let idx = by_peer
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&shared.peer_key(from))
+                            .copied();
+                        let Some(idx) = idx else { continue };
                         if tx.send((idx, frame)).await.is_err() {
                             return;
                         }
@@ -934,11 +1084,10 @@ pub async fn start(
             });
         }
     }
-    let every = Duration::from_secs(nr.broadcast_minutes.max(1) * 60);
     let (bc_tx, bc_rx) = mpsc::channel(4);
     registry.set_broadcast(bc_tx);
     let radio = Box::pin(supervise(
-        driver.run(cmd_rx, frame_rx, bc_rx, every, stop.clone()),
+        driver.run(cmd_rx, frame_rx, bc_rx, resolved_rx, every, stop.clone()),
         readers,
         stop,
     ));
@@ -1026,22 +1175,29 @@ impl std::fmt::Display for Shared {
     }
 }
 
+/// A port's peer as configured: an address, or a name to look up.
+#[derive(Debug)]
+enum Peer {
+    Fixed(SocketAddr),
+    Named { name: String, v4: bool },
+}
+
 /// A port's socket and peer.
-async fn where_from(p: &Axip) -> io::Result<(Shared, SocketAddr)> {
+fn where_from(p: &Axip) -> io::Result<(Shared, Peer)> {
     match p.kind {
         AxipKind::Ip => {
             let ip: std::net::IpAddr = p
                 .peer
                 .parse()
                 .map_err(|_| io::Error::other(format!("bad peer address {}", p.peer)))?;
-            Ok((Shared::Raw(p.source), SocketAddr::new(ip, 0)))
+            Ok((Shared::Raw(p.source), Peer::Fixed(SocketAddr::new(ip, 0))))
         }
         AxipKind::Udp => {
-            let peer = tokio::net::lookup_host(&p.peer)
-                .await?
-                .next()
-                .ok_or_else(|| io::Error::other("peer didn't resolve"))?;
             let bind = p.bind.unwrap_or_else(|| "0.0.0.0:10093".parse().expect("literal"));
+            let peer = match p.peer.trim().parse::<SocketAddr>() {
+                Ok(a) => Peer::Fixed(a),
+                Err(_) => Peer::Named { name: p.peer.trim().to_string(), v4: bind.is_ipv4() },
+            };
             Ok((Shared::Udp(bind), peer))
         }
     }
@@ -1053,10 +1209,12 @@ impl Driver {
         mut cmds: mpsc::Receiver<Cmd>,
         mut frames: mpsc::Receiver<(usize, Frame)>,
         mut broadcasts: mpsc::Receiver<()>,
+        mut resolved: mpsc::UnboundedReceiver<(usize, io::Result<SocketAddr>)>,
         every: Duration,
         mut stop: watch::Receiver<bool>,
     ) {
         let mut broadcast = tokio::time::interval(every);
+        let mut lookups = tokio::time::interval(LOOKUP_RETRY);
         let mut save =
             tokio::time::interval_at(tokio::time::Instant::now() + SAVE_EVERY, SAVE_EVERY);
         // The first goes now, as JNOS sends one when the timer is set.
@@ -1105,6 +1263,8 @@ impl Driver {
                     self.on_node(outs).await;
                 }
                 _ = broadcast.tick() => self.broadcast().await,
+                _ = lookups.tick() => self.look_up_due(),
+                Some((port, found)) = resolved.recv() => self.on_resolved(port, found),
                 _ = save.tick() => self.save_routes(jiff::Timestamp::now().as_second()),
                 _ = mail_for.tick(), if self.mail_for.is_some() => self.send_mail_for().await,
                 Some(()) = broadcasts.recv() => self.requested_broadcast().await,
@@ -1213,7 +1373,8 @@ impl Driver {
     }
 
     async fn transmit_on(&self, idx: usize, neighbor: &Address, frame: &Frame) {
-        let Some((transport, peer)) = self.ports.get(idx) else { return };
+        // A peer whose name hasn't resolved yet: nowhere to send.
+        let Some(Port { transport, peer: Some(peer), .. }) = self.ports.get(idx) else { return };
         if let Err(e) = transport.send_to(frame, *peer).await {
             tracing::warn!(event = "axip.send_failed", %neighbor, error = %e, "axip: send failed");
         }
@@ -1222,6 +1383,112 @@ impl Driver {
     /// The settings for a link on port `idx`.
     fn params_on(&self, idx: usize) -> LinkParams {
         self.port_params.get(idx).copied().unwrap_or_default()
+    }
+
+    /// Starts the lookups that are due, each in a task of its own: the
+    /// driver never waits on DNS.
+    fn look_up_due(&mut self) {
+        let now = Instant::now();
+        for (idx, port) in self.ports.iter_mut().enumerate() {
+            let Some(l) = &mut port.lookup else { continue };
+            if l.running || l.due > now {
+                continue;
+            }
+            l.running = true;
+            let found = (self.resolver)(l.name.clone(), l.v4);
+            let tx = self.resolved.clone();
+            tokio::spawn(async move {
+                let _ = tx.send((idx, found.await));
+            });
+        }
+    }
+
+    /// A lookup's answer for port `idx`. A new address replaces the old,
+    /// for sending and for which frames are the port's; a failure keeps the
+    /// address in use, if there is one.
+    fn on_resolved(&mut self, idx: usize, found: io::Result<SocketAddr>) {
+        let now = Instant::now();
+        let name = self.port_names.get(idx).cloned().unwrap_or_default();
+        let Some(port) = self.ports.get(idx) else { return };
+        let Some(l) = &port.lookup else { return };
+        let (target, failing) = (l.name.clone(), l.failing);
+        let (due, failing) = match found {
+            Ok(a) if port.peer == Some(a) => (now + LOOKUP_EVERY, false),
+            Ok(a) => {
+                let other = self.ports.iter().enumerate().find(|(j, o)| {
+                    *j != idx && Arc::ptr_eq(&o.transport, &port.transport) && o.peer == Some(a)
+                });
+                if let Some((j, _)) = other {
+                    tracing::error!(
+                        event = "axip.duplicate_peer", port = %name,
+                        other_port = %self.port_names.get(j).map_or("", String::as_str), peer = %a,
+                        "axip: another port has this peer; port skipped",
+                    );
+                } else {
+                    tracing::info!(
+                        event = "axip.peer_resolved", port = %name, %target, peer = %a,
+                        "axip: peer's address found",
+                    );
+                    self.ports[idx].peer = Some(a);
+                    self.refresh_peers(idx);
+                }
+                (now + LOOKUP_EVERY, false)
+            }
+            Err(e) => {
+                if !failing {
+                    tracing::warn!(
+                        event = "axip.peer_unresolved", port = %name, %target, error = %e,
+                        "axip: peer's name doesn't resolve; trying again",
+                    );
+                }
+                (now + LOOKUP_RETRY, true)
+            }
+        };
+        if let Some(l) = &mut self.ports[idx].lookup {
+            l.running = false;
+            l.due = due;
+            l.failing = failing;
+        }
+    }
+
+    /// Gives port `idx`'s socket the peers of all its ports, as they are
+    /// now: what it sends to and takes frames from, and which port each
+    /// frame is.
+    fn refresh_peers(&self, idx: usize) {
+        let transport = &self.ports[idx].transport;
+        let mine: Vec<(usize, SocketAddr)> = self
+            .ports
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| Arc::ptr_eq(&o.transport, transport))
+            .filter_map(|(j, o)| o.peer.map(|a| (j, a)))
+            .collect();
+        transport.set_peers(mine.iter().map(|(_, a)| *a).collect());
+        let mut by_peer = self.ports[idx].by_peer.write().unwrap_or_else(|e| e.into_inner());
+        by_peer.clear();
+        by_peer.extend(mine.into_iter().map(|(j, a)| (a, j)));
+    }
+
+    /// The link from the node to `neighbor` failed (`why`): it's taken for
+    /// down, and its circuits hear of it ([`Node::neighbor_lost`]). A peer
+    /// named by DNS is looked up again at once, in case it moved.
+    async fn lost_neighbor(&mut self, neighbor: &Address, why: &str) {
+        if !self.port_of.contains_key(neighbor) {
+            return;
+        }
+        if !self.node.is_down(neighbor) {
+            tracing::warn!(
+                event = "netrom.neighbor_down", %neighbor, reason = why,
+                "netrom: neighbor down; routes through others come first",
+            );
+        }
+        let outs = self.node.neighbor_lost(neighbor, Instant::now());
+        Box::pin(self.on_node(outs)).await;
+        if let Some(l) = self.port_of.get(neighbor).and_then(|&i| self.ports[i].lookup.as_mut()) {
+            l.due = Instant::now();
+        }
+        self.look_up_due();
+        self.publish();
     }
 
     /// Reports each link's state for `status`.
@@ -1246,6 +1513,14 @@ impl Driver {
                     circuits: self.circuits.len(),
                     last_heard: self.heard.get(n).and_then(|h| h.frame),
                     last_nodes: self.heard.get(n).and_then(|h| h.nodes),
+                    down: self.node.is_down(n),
+                    address: self.port_of.get(n).and_then(|&i| self.ports.get(i)).map(|p| {
+                        match (p.peer, &p.lookup) {
+                            (Some(a), _) if a.port() == 0 => a.ip().to_string(),
+                            (Some(a), _) => a.to_string(),
+                            (None, _) => "unresolved".into(),
+                        }
+                    }),
                 }
             })
             .collect::<Vec<_>>();
@@ -1373,9 +1648,21 @@ impl Driver {
     async fn broadcast(&mut self) {
         // Keep configured neighbors in the table, then age the rest.
         self.node.obsolesce();
+        let now = Instant::now();
         for (n, alias) in self.neighbors.clone() {
             self.node.add_neighbor(&n, &alias);
+            let quiet = self.alive.get(&n).is_some_and(|t| now.duration_since(*t) >= self.silence);
+            if quiet && self.node.set_down(&n, true) {
+                tracing::warn!(
+                    event = "netrom.neighbor_down", neighbor = %n, reason = "not heard",
+                    "netrom: neighbor down; routes through others come first",
+                );
+                if let Some(l) = self.port_of.get(&n).and_then(|&i| self.ports[i].lookup.as_mut()) {
+                    l.due = now;
+                }
+            }
         }
+        self.look_up_due();
         // A learned next hop's port expires with its routes. Configured
         // neighbors were refreshed above. Live links keep their own port.
         let next_hops: HashSet<_> =
@@ -1405,7 +1692,7 @@ impl Driver {
         let Ok(Ok(mut mailboxes)) = found else { return };
         mailboxes.retain(|b| !m.exclude.contains(b));
         for &port in &m.ports {
-            let (transport, peer) = &self.ports[port];
+            let Port { transport, peer: Some(peer), .. } = &self.ports[port] else { continue };
             let room = self.params_on(port).paclen;
             for text in mail_for_texts(&mailboxes, room.clamp(32, 256)) {
                 let frame = Frame {
@@ -1484,6 +1771,14 @@ impl Driver {
         self.note_heard(port, &f.source);
         if self.neighbors.iter().any(|(n, _)| *n == f.source) {
             self.heard.entry(f.source.clone()).or_default().frame = Some(jiff::Timestamp::now());
+            self.alive.insert(f.source.clone(), Instant::now());
+        }
+        // Heard on its own port: a neighbor taken for down is up.
+        if self.port_of.get(&f.source) == Some(&port) && self.node.set_down(&f.source, false) {
+            tracing::info!(
+                event = "netrom.neighbor_up", neighbor = %f.source, "netrom: neighbor up",
+            );
+            self.publish();
         }
         if f.dest.call() == "NODES"
             && f.pid == Some(PID_NETROM)
@@ -1703,6 +1998,10 @@ impl Driver {
                     self.links.remove(key);
                     if let Some(port) = self.link_port.remove(key) {
                         Box::pin(self.open_waiting(&(key.clone(), port))).await;
+                    }
+                    // Unanswered, or out of retries: not a goodbye.
+                    if node_call && (why == "no answer" || why.starts_with("link failed")) {
+                        Box::pin(self.lost_neighbor(neighbor, why)).await;
                     }
                 }
             }
@@ -2591,6 +2890,12 @@ mod tests {
             node: Node::new(Address::parse("Q1ABC-7").unwrap(), "QNODE", NodeParams::default()),
             neighbors: Vec::new(),
             ports: Vec::new(),
+            resolved: mpsc::unbounded_channel().0,
+            resolver: Arc::new(|_, _| {
+                Box::pin(async { Err(io::Error::other("no lookups in tests")) })
+            }),
+            alive: HashMap::new(),
+            silence: Duration::from_secs(6 * 30 * 60),
             port_of: HashMap::new(),
             links: HashMap::new(),
             link_port: HashMap::new(),
@@ -2727,7 +3032,7 @@ mod tests {
         let port = Transport::udp("127.0.0.1:0".parse().unwrap(), vec![peer.local_addr().unwrap()])
             .await
             .unwrap();
-        d.ports.push((Arc::new(port), peer.local_addr().unwrap()));
+        d.ports.push(Port::fixed(Arc::new(port), peer.local_addr().unwrap()));
         d.port_of.insert(neighbor.clone(), 0);
         d.node.add_neighbor(&neighbor, "QXYZ");
         let params = LinkParams { window: 2, ..Default::default() };
@@ -2885,7 +3190,7 @@ mod tests {
         let port = Transport::udp("127.0.0.1:0".parse().unwrap(), vec![peer.local_addr().unwrap()])
             .await
             .unwrap();
-        d.ports.push((Arc::new(port), peer.local_addr().unwrap()));
+        d.ports.push(Port::fixed(Arc::new(port), peer.local_addr().unwrap()));
         d.port_of.insert(caller.clone(), 0);
         (d, cmds, peer)
     }
@@ -2943,6 +3248,200 @@ mod tests {
         assert!(matches!(f.control, Control::U { kind: Unnumbered::Ui, .. }));
         assert_eq!(f.pid, Some(PID_NONE));
         assert_eq!(f.info, b"Mail for: q3def q4ghi");
+    }
+
+    /// A UI frame to NODES from `source`, with no entries.
+    fn nodes_from(source: &Address) -> Frame {
+        Frame {
+            dest: Address::parse("NODES").unwrap(),
+            source: source.clone(),
+            digis: vec![],
+            command: true,
+            control: Control::U { kind: Unnumbered::Ui, pf: false },
+            pid: Some(PID_NETROM),
+            info: ferrite_netrom::Nodes { alias: "QXYZ".into(), entries: vec![] }.encode(),
+        }
+    }
+
+    /// A driver with one port to Q2XYZ-7, named by DNS and found at `at`
+    /// (the lookups themselves aren't made here).
+    async fn named_port(at: SocketAddr) -> (Driver, mpsc::Receiver<Cmd>, Address) {
+        let (mut d, cmds) = driver();
+        let neighbor = Address::parse("Q2XYZ-7").unwrap();
+        let transport =
+            Arc::new(Transport::udp("127.0.0.1:0".parse().unwrap(), vec![at]).await.unwrap());
+        let by_peer: Arc<std::sync::RwLock<HashMap<SocketAddr, usize>>> = Default::default();
+        by_peer.write().unwrap().insert(at, 0);
+        d.ports.push(Port {
+            transport,
+            peer: Some(at),
+            by_peer,
+            lookup: Some(Lookup {
+                name: "q2xyz.example.org:10093".into(),
+                v4: true,
+                due: Instant::now() + LOOKUP_EVERY,
+                running: true,
+                failing: false,
+            }),
+        });
+        d.port_names.push("TO-Q2XYZ".into());
+        d.port_of.insert(neighbor.clone(), 0);
+        d.node.add_neighbor(&neighbor, "QXYZ");
+        d.neighbors.push((neighbor.clone(), "QXYZ".into()));
+        d.alive.insert(neighbor.clone(), Instant::now());
+        (d, cmds, neighbor)
+    }
+
+    /// A peer named by DNS whose address moves is followed: frames go to
+    /// the new address and are taken from it, not the old; status says
+    /// where. A lookup that fails keeps the address in use. A new address
+    /// another port on the socket already has isn't taken.
+    #[tokio::test]
+    async fn a_peer_on_dynamic_dns_is_followed() {
+        let old = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let new = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (old_at, new_at) = (old.local_addr().unwrap(), new.local_addr().unwrap());
+        let (mut d, _cmds, neighbor) = named_port(old_at).await;
+        let frame = nodes_from(&d.node.call.clone());
+
+        d.on_resolved(0, Ok(new_at));
+        let l = d.ports[0].lookup.clone().unwrap();
+        assert!(!l.running && !l.failing, "{l:?}");
+        assert_eq!(d.ports[0].peer, Some(new_at));
+        let by_peer = d.ports[0].by_peer.read().unwrap().clone();
+        assert_eq!(by_peer, HashMap::from([(new_at, 0)]), "frames from the new address are its");
+        d.transmit_on(0, &neighbor, &frame).await;
+        assert_eq!(heard(&new).await, vec![frame.clone()]);
+        assert!(heard(&old).await.is_empty(), "nothing to the old address");
+        let here = d.ports[0].transport.local_addr().unwrap();
+        old.send_to(&frame.encode_with_fcs(), here).await.unwrap();
+        assert!(matches!(
+            d.ports[0].transport.recv().await.unwrap(),
+            Received::Dropped { why: "not a configured peer", .. }
+        ));
+        d.publish_links();
+        let link = d.registry.status().links.remove(0);
+        assert_eq!(link.address, Some(new_at.to_string()));
+
+        d.ports[0].lookup.as_mut().unwrap().running = true;
+        d.on_resolved(0, Err(io::Error::other("no such host")));
+        let l = d.ports[0].lookup.clone().unwrap();
+        assert!(l.failing && !l.running, "{l:?}");
+        assert!(l.due <= Instant::now() + LOOKUP_RETRY, "tried again soon");
+        assert_eq!(d.ports[0].peer, Some(new_at), "the last address stays in use");
+        d.on_resolved(0, Ok(new_at));
+        assert!(!d.ports[0].lookup.as_ref().unwrap().failing, "resolving again");
+
+        // A second port on the same socket, at the old address.
+        let mut other = d.ports[0].clone();
+        other.peer = Some(old_at);
+        other.lookup = None;
+        d.ports.push(other);
+        d.port_names.push("TO-Q4GHI".into());
+        d.refresh_peers(0);
+        d.on_resolved(0, Ok(old_at));
+        assert_eq!(d.ports[0].peer, Some(new_at), "another port's address isn't taken");
+        let by_peer = d.ports[0].by_peer.read().unwrap().clone();
+        assert_eq!(by_peer, HashMap::from([(new_at, 0), (old_at, 1)]));
+    }
+
+    /// The lookups as the driver runs them, with a resolver whose answer
+    /// changes partway: a due lookup starts (one at a time), its answer
+    /// comes back, and the next frame goes to the new address.
+    #[tokio::test]
+    async fn due_lookups_run_in_the_background_and_move_the_peer() {
+        let old = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let new = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (old_at, new_at) = (old.local_addr().unwrap(), new.local_addr().unwrap());
+        let (mut d, _cmds, neighbor) = named_port(old_at).await;
+        let answer = Arc::new(std::sync::Mutex::new(old_at));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (a, n) = (answer.clone(), asked.clone());
+        d.resolver = Arc::new(move |name, v4| {
+            assert_eq!((name.as_str(), v4), ("q2xyz.example.org:10093", true));
+            n.fetch_add(1, Ordering::SeqCst);
+            let at = *a.lock().unwrap();
+            Box::pin(async move { Ok(at) })
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        d.resolved = tx;
+        d.ports[0].lookup.as_mut().unwrap().running = false;
+
+        d.look_up_due();
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "not due yet");
+        d.ports[0].lookup.as_mut().unwrap().due = Instant::now();
+        *answer.lock().unwrap() = new_at;
+        d.look_up_due();
+        d.look_up_due();
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "one lookup at a time");
+        let (idx, found) = rx.recv().await.unwrap();
+        d.on_resolved(idx, found);
+        let frame = nodes_from(&d.node.call.clone());
+        d.transmit(&neighbor, &frame).await;
+        assert_eq!(heard(&new).await, vec![frame]);
+        assert!(heard(&old).await.is_empty());
+        let l = d.ports[0].lookup.clone().unwrap();
+        assert!(!l.running && l.due > Instant::now() + LOOKUP_EVERY / 2, "{l:?}");
+    }
+
+    /// N16 and R06: a link to a neighbor that fails (out of retries, or
+    /// never answered) takes it for down: its open circuits end, its name
+    /// is looked up again at once, and status says so. A goodbye doesn't.
+    /// Any frame from it on its port brings it back up.
+    #[tokio::test]
+    async fn a_failed_link_takes_its_neighbor_down_until_it_is_heard() {
+        let far = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (mut d, _cmds, neighbor) = named_port(far.local_addr().unwrap()).await;
+        d.ports[0].lookup.as_mut().unwrap().running = false;
+        let key: LinkKey = (d.node.call.clone(), neighbor.clone());
+        let (_, outs) =
+            d.node.connect(&Address::parse("Q3DEF").unwrap(), &neighbor, Instant::now()).unwrap();
+        d.on_node(outs).await;
+
+        d.on_link_events(&key, vec![Event::Disconnected("disconnected by peer")]).await;
+        assert!(!d.node.is_down(&neighbor), "a goodbye isn't a failure");
+
+        let before = Instant::now();
+        d.on_link_events(&key, vec![Event::Disconnected("link failed: too many retries")]).await;
+        assert!(d.node.is_down(&neighbor));
+        let l = d.ports[0].lookup.clone().unwrap();
+        assert!(
+            l.running && l.due >= before && l.due <= Instant::now(),
+            "looked up at once: {l:?}"
+        );
+        d.publish_links();
+        assert!(d.registry.status().links[0].down);
+
+        d.on_frame(1, nodes_from(&neighbor)).await;
+        assert!(d.node.is_down(&neighbor), "its call on another port isn't it");
+        d.on_frame(0, nodes_from(&neighbor)).await;
+        assert!(!d.node.is_down(&neighbor), "heard again");
+        d.publish_links();
+        assert!(!d.registry.status().links[0].down);
+
+        d.on_link_events(&key, vec![Event::Disconnected("no answer")]).await;
+        assert!(d.node.is_down(&neighbor), "never answered");
+    }
+
+    /// R06: a configured neighbor (whose own route is always kept) not
+    /// heard for as long as routes through it would last is taken for down
+    /// at the scheduled broadcast; one heard within that isn't.
+    #[tokio::test]
+    async fn a_silent_neighbor_is_taken_down_at_the_broadcast() {
+        let far = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (mut d, _cmds, neighbor) = named_port(far.local_addr().unwrap()).await;
+        d.silence = Duration::from_secs(60);
+        d.broadcast().await;
+        assert!(!d.node.is_down(&neighbor), "heard lately");
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
+        d.alive.insert(neighbor.clone(), long_ago);
+        d.broadcast().await;
+        assert!(d.node.is_down(&neighbor), "silent too long");
+        assert!(d.node.table().contains_key(&neighbor), "still in the table, as the last choice");
+        d.on_frame(0, nodes_from(&neighbor)).await;
+        assert!(!d.node.is_down(&neighbor));
+        d.broadcast().await;
+        assert!(!d.node.is_down(&neighbor), "heard just now");
     }
 
     /// Every frame counts toward its sender's place in the heard list, by
@@ -5518,7 +6017,7 @@ mod tests {
             let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let addr = peer.local_addr().unwrap();
             let port = Transport::udp("127.0.0.1:0".parse().unwrap(), vec![addr]).await.unwrap();
-            d.ports.push((Arc::new(port), addr));
+            d.ports.push(Port::fixed(Arc::new(port), addr));
             d.port_names.push(name.into());
             peers.push(peer);
         }
@@ -5548,8 +6047,8 @@ mod tests {
         let shared = Arc::new(
             Transport::udp("127.0.0.1:0".parse().unwrap(), vec![good, bad]).await.unwrap(),
         );
-        d.ports.push((shared.clone(), good));
-        d.ports.push((shared, bad));
+        d.ports.push(Port::fixed(shared.clone(), good));
+        d.ports.push(Port::fixed(shared, bad));
         d.port_names.extend(["GOOD".into(), "BAD".into()]);
         let (q2, q3) = (Address::parse("Q2XYZ-7").unwrap(), Address::parse("Q3DEF-7").unwrap());
         // The failing one first, so a send that stopped at it would starve

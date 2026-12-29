@@ -1530,8 +1530,10 @@ fn links_text(links: &[ferrite_daemon::registry::LinkInfo]) -> String {
     let mut out = format!("links      (NET/ROM circuits open on the node: {circuits})\n");
     for l in links {
         let heard = l.last_heard.map(|t| format!("  heard {t}")).unwrap_or_default();
+        let at = l.address.as_ref().map(|a| format!("  at {a}")).unwrap_or_default();
+        let down = if l.down { "  DOWN (routes through others first)" } else { "" };
         out.push_str(&format!(
-            "  {:<10} {:<10} {:<20} backlog {:>6}{heard}\n",
+            "  {:<10} {:<10} {:<20} backlog {:>6}{heard}{at}{down}\n",
             l.port, l.neighbor, l.state, l.backlog
         ));
     }
@@ -1559,7 +1561,12 @@ mod tests {
             circuits: 1,
             ..Default::default()
         };
-        let text = super::links_text(&[link("a", "Q2XYZ-7"), link("b", "Q4GHI-7")]);
+        let mut down = link("b", "Q4GHI-7");
+        down.down = true;
+        down.address = Some("192.0.2.4:10093".into());
+        let text = super::links_text(&[link("a", "Q2XYZ-7"), down]);
+        assert!(text.contains("at 192.0.2.4:10093  DOWN"), "{text}");
+        assert_eq!(text.matches("DOWN").count(), 1, "{text}");
         assert_eq!(text.matches("circuits").count(), 1, "{text}");
         assert!(text.contains("circuits open on the node: 1"), "{text}");
         assert_eq!(text.lines().count(), 3);

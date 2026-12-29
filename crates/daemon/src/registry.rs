@@ -243,6 +243,14 @@ pub struct LinkInfo {
     /// When the neighbor last sent NODES.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_nodes: Option<jiff::Timestamp>,
+    /// Taken for down (its link failed, or it hasn't been heard for as
+    /// long as routes last): routes through other neighbors come first.
+    #[serde(default)]
+    pub down: bool,
+    /// The address its frames go to (for a peer named by DNS, as last
+    /// found), or `unresolved`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
 }
 
 /// A forwarding partner.

@@ -17,6 +17,7 @@
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::RwLock;
 
 use ferrite_ax25::Frame;
 use tokio::net::UdpSocket;
@@ -24,13 +25,15 @@ use tokio::net::UdpSocket;
 /// IP protocol number for AX.25 over IP.
 pub const IPPROTO_AX25: i32 = 93;
 
-/// How frames travel.
+/// How frames travel. The peers can change while it's open
+/// ([`Transport::set_peers`]): a peer named by a DNS name whose address
+/// moves.
 #[derive(Debug)]
 pub enum Transport {
     /// IP protocol 93 to and from `peers`.
-    RawIp { socket: UdpSocket, peers: Vec<IpAddr> },
+    RawIp { socket: UdpSocket, peers: RwLock<Vec<IpAddr>> },
     /// UDP to and from `peers`.
-    Udp { socket: UdpSocket, peers: Vec<SocketAddr> },
+    Udp { socket: UdpSocket, peers: RwLock<Vec<SocketAddr>> },
 }
 
 /// A frame from a peer, or why one was dropped.
@@ -60,12 +63,24 @@ impl Transport {
         }
         s.set_nonblocking(true)?;
         let std: std::net::UdpSocket = s.into();
-        Ok(Self::RawIp { socket: UdpSocket::from_std(std)?, peers })
+        Ok(Self::RawIp { socket: UdpSocket::from_std(std)?, peers: RwLock::new(peers) })
     }
 
     /// Binds a UDP socket for the given peers.
     pub async fn udp(bind: SocketAddr, peers: Vec<SocketAddr>) -> io::Result<Self> {
-        Ok(Self::Udp { socket: UdpSocket::bind(bind).await?, peers })
+        Ok(Self::Udp { socket: UdpSocket::bind(bind).await?, peers: RwLock::new(peers) })
+    }
+
+    /// Replaces the peers frames are sent to and accepted from. For raw IP
+    /// only the addresses count.
+    pub fn set_peers(&self, new: Vec<SocketAddr>) {
+        match self {
+            Self::RawIp { peers, .. } => {
+                *peers.write().unwrap_or_else(|e| e.into_inner()) =
+                    new.iter().map(SocketAddr::ip).collect()
+            }
+            Self::Udp { peers, .. } => *peers.write().unwrap_or_else(|e| e.into_inner()) = new,
+        }
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -94,10 +109,18 @@ impl Transport {
     pub async fn send(&self, frame: &Frame) -> io::Result<()> {
         let bytes = frame.encode_with_fcs();
         let (socket, to): (_, Vec<SocketAddr>) = match self {
-            Self::RawIp { socket, peers } => {
-                (socket, peers.iter().map(|p| SocketAddr::new(*p, 0)).collect())
+            Self::RawIp { socket, peers } => (
+                socket,
+                peers
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .map(|p| SocketAddr::new(*p, 0))
+                    .collect(),
+            ),
+            Self::Udp { socket, peers } => {
+                (socket, peers.read().unwrap_or_else(|e| e.into_inner()).clone())
             }
-            Self::Udp { socket, peers } => (socket, peers.clone()),
         };
         let mut first = Ok(());
         for p in to {
@@ -128,7 +151,7 @@ impl Transport {
         };
         match self {
             Self::RawIp { peers, .. } => {
-                if !peers.contains(&from.ip()) {
+                if !peers.read().unwrap_or_else(|e| e.into_inner()).contains(&from.ip()) {
                     return Ok(Received::Dropped { from, why: "not a configured peer" });
                 }
                 // A raw IPv4 socket delivers the IP header too.
@@ -138,7 +161,7 @@ impl Transport {
                 Ok(decode(payload, from))
             }
             Self::Udp { peers, .. } => {
-                if !peers.contains(&from) {
+                if !peers.read().unwrap_or_else(|e| e.into_inner()).contains(&from) {
                     return Ok(Received::Dropped { from, why: "not a configured peer" });
                 }
                 Ok(decode(&buf[..n], from))
@@ -283,10 +306,7 @@ mod tests {
         let a_addr = a.local_addr().unwrap();
         let b = Transport::udp("127.0.0.1:0".parse().unwrap(), vec![a_addr]).await.unwrap();
         let b_addr = b.local_addr().unwrap();
-        let a = match a {
-            Transport::Udp { socket, .. } => Transport::Udp { socket, peers: vec![b_addr] },
-            other => other,
-        };
+        a.set_peers(vec![b_addr]);
         let f = Frame {
             dest: Address::parse("Q2XYZ-7").unwrap(),
             source: Address::parse("Q1ABC-7").unwrap(),
@@ -318,5 +338,46 @@ mod tests {
             socket.send_to(&bad, b_addr).await.unwrap();
         }
         assert!(matches!(b.recv().await.unwrap(), Received::Dropped { why: "bad FCS", .. }));
+    }
+
+    /// A peer whose address moved (`set_peers`): frames go to the new
+    /// address, and are taken from it, not from the old one.
+    #[tokio::test]
+    async fn peers_can_move_while_open() {
+        let old = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let new = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (old_addr, new_addr) = (old.local_addr().unwrap(), new.local_addr().unwrap());
+        let t = Transport::udp("127.0.0.1:0".parse().unwrap(), vec![old_addr]).await.unwrap();
+        let here = t.local_addr().unwrap();
+        let f = Frame {
+            dest: Address::parse("NODES").unwrap(),
+            source: Address::parse("Q1ABC-7").unwrap(),
+            digis: vec![],
+            command: true,
+            control: Control::U { kind: Unnumbered::Ui, pf: false },
+            pid: Some(PID_NONE),
+            info: b"moved".to_vec(),
+        };
+        t.set_peers(vec![new_addr]);
+        t.send(&f).await.unwrap();
+        let mut buf = [0u8; 512];
+        let (n, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), new.recv_from(&mut buf))
+                .await
+                .expect("sent to the new address")
+                .unwrap();
+        assert_eq!(Frame::decode_with_fcs(&buf[..n]).unwrap(), f);
+        let none =
+            tokio::time::timeout(std::time::Duration::from_millis(100), old.recv_from(&mut buf));
+        assert!(none.await.is_err(), "nothing to the old one");
+        old.send_to(&f.encode_with_fcs(), here).await.unwrap();
+        assert!(matches!(
+            t.recv().await.unwrap(),
+            Received::Dropped { why: "not a configured peer", .. }
+        ));
+        new.send_to(&f.encode_with_fcs(), here).await.unwrap();
+        assert!(
+            matches!(t.recv().await.unwrap(), Received::Frame { from, .. } if from == new_addr)
+        );
     }
 }

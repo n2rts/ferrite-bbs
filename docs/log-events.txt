@@ -47,6 +47,8 @@ ax25.unknown_pid
 axip.bad_neighbor
 axip.dropped
 axip.duplicate_peer
+axip.peer_resolved
+axip.peer_unresolved
 axip.port_failed_to_open
 axip.port_open
 axip.reader_stopped
@@ -178,6 +180,8 @@ netrom.data_after_end
 netrom.drain_over_budget
 netrom.incoming_circuit
 netrom.line_cut_short
+netrom.neighbor_down
+netrom.neighbor_up
 netrom.no_ports
 netrom.nodes_broadcast_sent
 netrom.nodes_poll

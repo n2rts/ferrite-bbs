@@ -3,7 +3,7 @@
 //! through this node is out of scope until Phase III; packets for other nodes
 //! are dropped.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use ferrite_ax25::Address;
@@ -222,6 +222,10 @@ pub struct Node {
     /// Stopping: a new circuit is refused, before anything is allocated
     /// or acknowledged; open circuits go on (`stop_accepting`).
     refusing: bool,
+    /// Neighbors taken for down ([`Node::set_down`]): a route through one
+    /// is used only when no other neighbor has a route, and isn't
+    /// advertised.
+    down: HashSet<Address>,
 }
 
 impl Node {
@@ -237,7 +241,74 @@ impl Node {
             gone: Vec::new(),
             cancelled: Vec::new(),
             refusing: false,
+            down: HashSet::new(),
         }
+    }
+
+    /// Takes `neighbor` for down, or up again. Its routes stay in the
+    /// table and age as before; while it's down they're the last choice,
+    /// and NODES leaves them out, so neighbors aren't sent this way to a
+    /// node that can't be reached. Returns whether that changed anything.
+    pub fn set_down(&mut self, neighbor: &Address, down: bool) -> bool {
+        if down { self.down.insert(neighbor.clone()) } else { self.down.remove(neighbor) }
+    }
+
+    /// Whether `neighbor` is taken for down.
+    pub fn is_down(&self, neighbor: &Address) -> bool {
+        self.down.contains(neighbor)
+    }
+
+    /// The route to use for `d`: the best through a neighbor that isn't
+    /// down, or with none, the best there is (a station with one neighbor
+    /// keeps trying it).
+    fn best<'a>(&self, d: &'a Destination) -> Option<&'a Route> {
+        d.routes.iter().find(|r| !self.down.contains(&r.neighbor)).or(d.routes.first())
+    }
+
+    /// The link to `neighbor` failed: no answer, or out of retries. It's
+    /// taken for down. Every circuit through it, open or closing, ends now,
+    /// so its session hears at once rather than when it next writes: the
+    /// established neighbor isn't swapped for another (the far end knows
+    /// the circuit by its path); a disconnect goes its way in case the far
+    /// end is there after all. A call not yet answered is sent again by
+    /// the best other route, as a retry would (same numbers and budget).
+    pub fn neighbor_lost(&mut self, neighbor: &Address, now: Instant) -> Vec<Out> {
+        self.down.insert(neighbor.clone());
+        let mut out = Vec::new();
+        let through: Vec<u8> = self
+            .circuits
+            .iter()
+            .filter(|(_, c)| c.neighbor == *neighbor)
+            .map(|(i, _)| *i)
+            .collect();
+        for index in through {
+            let Some(c) = self.circuits.get(&index) else { continue };
+            if c.state == CState::Connecting {
+                let Some(best) = self.table.get(&c.remote).and_then(|d| self.best(d)) else {
+                    continue;
+                };
+                if best.neighbor == *neighbor {
+                    continue;
+                }
+                let via = best.neighbor.clone();
+                let timeout = self.params.timeout;
+                let c = self.circuits.get_mut(&index).expect("just seen");
+                c.neighbor = via.clone();
+                c.deadline = Some(now + timeout);
+                let (remote, id, user) = (c.remote.clone(), c.id, c.user.clone());
+                let payload = self.connect_request(&user);
+                let packet =
+                    self.packet(&remote, Hdr(index, id, 0, 0), Opcode::ConnectRequest, 0, payload);
+                out.push(Out::Send { neighbor: via, packet });
+                continue;
+            }
+            let (remote, ti, tid) = (c.remote.clone(), c.their_index, c.their_id);
+            let packet =
+                self.packet(&remote, Hdr(ti, tid, 0, 0), Opcode::DisconnectRequest, 0, vec![]);
+            out.push(Out::Send { neighbor: neighbor.clone(), packet });
+            out.push(self.retire(index, "link to the neighbor failed", now));
+        }
+        out
     }
 
     /// Where circuit numbers start: the index (0 to 255) and the ID (1 to
@@ -392,7 +463,8 @@ impl Node {
             .iter()
             .filter(|_| self.params.transit)
             .filter_map(|(dest, d)| {
-                let best = d.routes.first()?;
+                // Only through a neighbor that isn't down.
+                let best = d.routes.iter().find(|r| !self.down.contains(&r.neighbor))?;
                 if best.obsolescence < self.params.min_obsolescence_broadcast {
                     return None;
                 }
@@ -413,9 +485,10 @@ impl Node {
             .collect()
     }
 
-    /// The neighbor to reach `dest` through.
+    /// The neighbor to reach `dest` through: the best route through a
+    /// neighbor that isn't down, or failing that the best there is.
     pub fn route_to(&self, dest: &Address) -> Option<Address> {
-        self.table.get(dest)?.routes.first().map(|r| r.neighbor.clone())
+        self.best(self.table.get(dest)?).map(|r| r.neighbor.clone())
     }
 
     fn alloc(&mut self) -> Option<(u8, u8)> {
@@ -993,7 +1066,10 @@ impl Node {
             // Keep the same circuit numbers and retry budget, but a
             // withdrawn first hop must not strand an unanswered call.
             if c.state == CState::Connecting {
-                let Some(best) = self.table.get(&c.remote).and_then(|d| d.routes.first()) else {
+                let best = self.table.get(&c.remote).and_then(|d| {
+                    d.routes.iter().find(|r| !self.down.contains(&r.neighbor)).or(d.routes.first())
+                });
+                let Some(best) = best else {
                     out.push(self.retire(index, "no route to that node", now));
                     continue;
                 };
@@ -2190,5 +2266,122 @@ mod tests {
             let answer = y.receive(&a("Q1ABC-7"), packet, now);
             assert_eq!(payload(&answer), ack, "x {x_on}, y {y_on}");
         }
+    }
+
+    /// `dest` as `via` advertises it, at `quality`.
+    fn advertised(x: &mut Node, via: &Address, dest: &Address, quality: u8) {
+        let entry = NodesEntry {
+            dest: dest.clone(),
+            alias: "DEST".into(),
+            neighbor: dest.clone(),
+            quality,
+        };
+        x.receive_nodes(via, &Nodes { alias: "VIA".into(), entries: vec![entry] });
+    }
+
+    /// The destinations in our NODES broadcast, each with the neighbor we
+    /// give for it.
+    fn advertising(x: &Node) -> Vec<(Address, Address)> {
+        x.nodes_broadcast()
+            .iter()
+            .flat_map(|b| Nodes::decode(b).unwrap().entries)
+            .map(|e| (e.dest, e.neighbor))
+            .collect()
+    }
+
+    /// R06: a neighbor taken for down is the last choice, not gone. With
+    /// another neighbor's route, that's used and advertised; with none,
+    /// the down one is still tried (one neighbor, still called) but no
+    /// longer advertised. Up again, it's first again.
+    #[test]
+    fn a_down_neighbor_is_the_last_choice() {
+        let (dest, only, primary, backup) =
+            (a("Q3DEF-7"), a("Q5JKL-7"), a("Q2XYZ-7"), a("Q4GHI-7"));
+        let mut x = Node::new(a("Q1ABC-7"), "QABC", Params::default());
+        advertised(&mut x, &primary, &dest, 255);
+        advertised(&mut x, &backup, &dest, 240);
+        advertised(&mut x, &primary, &only, 255);
+        assert_eq!(x.route_to(&dest), Some(primary.clone()));
+        assert!(advertising(&x).contains(&(dest.clone(), primary.clone())));
+
+        assert!(x.set_down(&primary, true));
+        assert!(!x.set_down(&primary, true), "already down");
+        assert!(x.is_down(&primary));
+        assert_eq!(x.route_to(&dest), Some(backup.clone()), "the other neighbor's route");
+        assert_eq!(x.route_to(&only), Some(primary.clone()), "no other: still tried");
+        let ads = advertising(&x);
+        assert!(ads.contains(&(dest.clone(), backup.clone())), "{ads:?}");
+        assert!(!ads.iter().any(|(_, n)| *n == primary), "nothing through it: {ads:?}");
+        assert!(!ads.iter().any(|(d, _)| *d == only), "{ads:?}");
+        assert_eq!(x.table()[&dest].routes.len(), 2, "its routes are kept");
+
+        assert!(x.set_down(&primary, false));
+        assert_eq!(x.route_to(&dest), Some(primary.clone()));
+        assert!(advertising(&x).contains(&(only.clone(), primary)));
+    }
+
+    /// A call's retry goes by a neighbor that isn't down, when one has a
+    /// route: one taken for down by silence, with no lost link to move the
+    /// call at once, is passed over at the retry.
+    #[test]
+    fn a_retry_passes_over_a_down_neighbor() {
+        let (dest, primary, backup) = (a("Q3DEF-7"), a("Q2XYZ-7"), a("Q4GHI-7"));
+        let mut x = Node::new(a("Q1ABC-7"), "QABC", Params::default());
+        advertised(&mut x, &primary, &dest, 255);
+        advertised(&mut x, &backup, &dest, 240);
+        let (c, first) = x.connect(&a("Q5JKL"), &dest, Instant::now()).unwrap();
+        assert!(matches!(&first[0], Out::Send { neighbor, .. } if *neighbor == primary));
+        x.set_down(&primary, true);
+        let retry = x.tick(x.next_deadline().unwrap());
+        assert!(
+            matches!(&retry[0], Out::Send { neighbor, .. } if *neighbor == backup),
+            "{retry:?}"
+        );
+        assert_eq!(x.circuits[&c].neighbor, backup);
+    }
+
+    /// N16: when the link to a neighbor fails, an open circuit through it
+    /// (idle: nothing outstanding, no timer) ends at once, with a
+    /// disconnect sent its way; it isn't moved to another neighbor. A call
+    /// not yet answered goes again at once by the other route, with the
+    /// same numbers; one with no other route waits for its retry.
+    #[test]
+    fn a_lost_link_ends_its_circuits_and_sends_calls_another_way() {
+        let (mut x, mut y) = pair();
+        let now = Instant::now();
+        let (open, outs) = x.connect(&a("Q3DEF"), &y.call.clone(), now).unwrap();
+        let (_, _, ev) = run(&mut x, &mut y, outs, true, now, &mut |_| false);
+        assert!(ev.contains(&Out::Connected { circuit: open }));
+        assert!(x.next_deadline().is_none(), "idle: no timer would notice");
+
+        let (far, stuck, backup) = (a("Q3DEF-7"), a("Q5JKL-7"), a("Q4GHI-7"));
+        advertised(&mut x, &y.call.clone(), &far, 255);
+        advertised(&mut x, &backup, &far, 240);
+        advertised(&mut x, &y.call.clone(), &stuck, 255);
+        let (calling, first) = x.connect(&a("Q3DEF"), &far, now).unwrap();
+        let (waiting, _) = x.connect(&a("Q3DEF"), &stuck, now).unwrap();
+        let Out::Send { neighbor, packet: request } = &first[0] else { panic!("{first:?}") };
+        assert_eq!(neighbor, &y.call);
+
+        let later = now + Duration::from_secs(1);
+        let outs = x.neighbor_lost(&y.call.clone(), later);
+        assert!(x.is_down(&y.call));
+        assert!(
+            outs.contains(&Out::Closed { circuit: open, reason: "link to the neighbor failed" })
+        );
+        let disc = outs.iter().find_map(|o| match o {
+            Out::Send { neighbor, packet } if *neighbor == y.call => Packet::decode(packet),
+            _ => None,
+        });
+        assert_eq!(disc.map(|p| p.opcode), Some(Opcode::DisconnectRequest), "{outs:?}");
+        let again = outs.iter().find_map(|o| match o {
+            Out::Send { neighbor, packet } if *neighbor == backup => Some(packet),
+            _ => None,
+        });
+        assert_eq!(again, Some(request), "the same call, the other way: {outs:?}");
+        assert_eq!(x.circuits[&calling].neighbor, backup);
+        assert!(!x.circuits.contains_key(&open));
+        assert_eq!(x.circuits[&waiting].neighbor, y.call, "no other route: left to its retry");
+        assert_eq!(outs.len(), 3, "{outs:?}");
     }
 }
