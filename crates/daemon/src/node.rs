@@ -3684,6 +3684,89 @@ mod tests {
         );
     }
 
+    /// Receivers dropped while data is still arriving for them, on other
+    /// threads, as sessions end (S11): what they never read is given back,
+    /// so once the healthy sessions have read theirs the backlog is back to
+    /// nothing, and the busy links, theirs too, are clear again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dropped_receivers_give_their_backlog_back() {
+        let bbs = Address::parse("Q1ABC").unwrap();
+        let (mut d, _cmds, _peer) = direct(&Address::parse("Q2XYZ").unwrap()).await;
+        d.port_names.push("TO-Q2".into());
+        let ua = Control::U { kind: Unnumbered::Ua, pf: true };
+        let mut keys = Vec::new();
+        let mut terminals = Vec::new();
+        for n in 1..=6 {
+            let far = Address::parse(&format!("Q2XYZ-{n}")).unwrap();
+            let (reply, wait) = oneshot::channel();
+            d.open_link(bbs.clone(), "TO-Q2", far.clone(), reply, Instant::now()).await;
+            d.on_frame(0, frame(&bbs, &far, ua, b"")).await;
+            terminals.push(wait.await.unwrap().expect("connected"));
+            keys.push((bbs.clone(), far));
+        }
+        let healthy = terminals.split_off(4);
+        // Each reads a little, then goes while what came since is unread,
+        // and more comes after.
+        let (go, gone) = tokio::sync::watch::channel(false);
+        let mut dropping = Vec::new();
+        for mut t in terminals {
+            let mut gone = gone.clone();
+            dropping.push(tokio::spawn(async move {
+                t.recv().await;
+                gone.wait_for(|g| *g).await.unwrap();
+                assert!(!t.rx.is_empty(), "some left unread");
+                drop(t);
+            }));
+        }
+        let (read, may_read) = tokio::sync::watch::channel(false);
+        let mut reading = Vec::new();
+        for mut t in healthy {
+            let mut may_read = may_read.clone();
+            reading.push(tokio::spawn(async move {
+                may_read.wait_for(|r| *r).await.unwrap();
+                while let Ok(Some(_)) =
+                    tokio::time::timeout(Duration::from_millis(500), t.recv()).await
+                {
+                }
+                t
+            }));
+        }
+
+        let chunk = vec![b'x'; 16 * 1024];
+        let mut was_busy = false;
+        for round in 0..12u8 {
+            for (_, far) in &keys {
+                let i = Control::I { ns: round % 8, nr: 0, poll: false };
+                d.on_frame(0, frame(&bbs, far, i, &chunk)).await;
+            }
+            // Gone before the high mark: the rounds after this one are
+            // for receivers that have closed.
+            if round == 1 {
+                assert!(!d.busy);
+                go.send(true).unwrap();
+                for t in dropping.drain(..) {
+                    t.await.unwrap();
+                }
+            }
+            tokio::task::yield_now().await;
+            d.check_busy().await;
+            was_busy |= d.busy;
+        }
+        assert!(was_busy, "the backlog went past the high mark");
+        read.send(true).unwrap();
+        let mut _kept = Vec::new();
+        for t in reading {
+            _kept.push(t.await.unwrap());
+        }
+
+        assert_eq!(d.queued.load(Ordering::Relaxed), 0, "back to the baseline");
+        d.check_busy().await;
+        assert!(!d.busy);
+        for k in &keys {
+            assert!(d.links.get(k).is_none_or(|l| !l.busy()), "{k:?} still busy");
+        }
+    }
+
     #[tokio::test]
     async fn a_cancelled_ax25_open_stops_calling() {
         let (bbs, far) = (Address::parse("Q1ABC").unwrap(), Address::parse("Q2XYZ").unwrap());
