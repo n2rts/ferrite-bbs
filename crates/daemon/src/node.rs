@@ -958,19 +958,30 @@ async fn start_with(
             }
         };
         // Two ports to one peer on one socket: its frames couldn't be told
-        // apart. A fixed peer's port is left out; a named one's waits for
-        // its name to resolve elsewhere, as a DNS mix-up may pass.
+        // apart. A fixed peer keeps it, wherever it is in the config, as it
+        // can't move; a named one waits for its name to resolve elsewhere,
+        // as a DNS mix-up may pass. Of two fixed, the second is left out;
+        // of two named, the first keeps it.
         if let Some(q) = peer
-            && let Some((other, ..)) =
-                wanted.iter().find(|(_, _, s, o, _)| *s == shared && *o == Some(q))
+            && let Some(at) =
+                wanted.iter().position(|(_, _, s, o, _)| *s == shared && *o == Some(q))
         {
+            let earlier = &mut wanted[at];
+            let fixed_here = lookup.is_none() && earlier.4.is_some();
+            let (waiting, keeping) =
+                if fixed_here { (&earlier.0.name, &p.name) } else { (&p.name, &earlier.0.name) };
             tracing::error!(
-                event = "axip.duplicate_peer", port = %p.name, other_port = %other.name, peer = %q,
+                event = "axip.duplicate_peer", port = %waiting, other_port = %keeping, peer = %q,
                 "axip: another port has this peer; not used",
             );
-            let Some(l) = &mut lookup else { continue };
+            let (address, retry) = if fixed_here {
+                (&mut earlier.3, &mut earlier.4)
+            } else {
+                (&mut peer, &mut lookup)
+            };
+            let Some(l) = retry else { continue };
             l.due = Instant::now() + LOOKUP_RETRY;
-            peer = None;
+            *address = None;
         }
         wanted.push((p, neighbor, shared, peer, lookup));
     }
@@ -3622,27 +3633,33 @@ mod tests {
 
     /// Starts a node with two udp ports on one socket: TO-Q2XYZ to the
     /// peer at `fixed`, and TO-Q3DEF named `q3def.example.org`, looked up
-    /// by `resolver`. Returns the stop, the registry once the driver has
-    /// published its links, and the radio.
+    /// by `resolver`; the named one first in the config if `named_first`.
+    /// Returns the stop, the registry once the driver has published its
+    /// links, and the radio.
     async fn start_two(
         fixed: SocketAddr,
         resolver: Resolver,
+        named_first: bool,
     ) -> (watch::Sender<bool>, Arc<crate::registry::Registry>, tokio::task::JoinHandle<()>) {
         let (d, _cmds) = driver();
         let cfg: NetRom = toml::from_str("call = 'Q1ABC-7'\nalias = 'QABC'").unwrap();
-        let ports: Vec<Axip> = [
+        let mut ports = [
             ("TO-Q2XYZ", fixed.to_string(), "Q2XYZ-7"),
             ("TO-Q3DEF", "q3def.example.org:10093".to_string(), "Q3DEF-7"),
-        ]
-        .into_iter()
-        .map(|(name, peer, neighbor)| {
-            toml::from_str(&format!(
-                "name = '{name}'\nkind = 'udp'\npeer = '{peer}'\nbind = '127.0.0.1:0'\n\
+        ];
+        if named_first {
+            ports.reverse();
+        }
+        let ports: Vec<Axip> = ports
+            .into_iter()
+            .map(|(name, peer, neighbor)| {
+                toml::from_str(&format!(
+                    "name = '{name}'\nkind = 'udp'\npeer = '{peer}'\nbind = '127.0.0.1:0'\n\
                  neighbor = '{neighbor}'"
-            ))
-            .unwrap()
-        })
-        .collect();
+                ))
+                .unwrap()
+            })
+            .collect();
         let (stop, rx) = watch::channel(false);
         let registry = d.registry.clone();
         let (_handle, radio) =
@@ -3666,7 +3683,7 @@ mod tests {
         let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let resolver: Resolver =
             Arc::new(|_, _| Box::pin(async { Err(io::Error::other("no such host")) }));
-        let (stop, registry, radio) = start_two(peer.local_addr().unwrap(), resolver).await;
+        let (stop, registry, radio) = start_two(peer.local_addr().unwrap(), resolver, false).await;
         let sent = heard(&peer).await;
         let nodes: Vec<Nodes> = sent
             .iter()
@@ -3683,22 +3700,59 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), radio).await.unwrap().unwrap();
     }
 
-    /// A name that resolves at startup to another port's peer on the same
-    /// socket (a DNS mix-up that may pass) leaves its port open, waiting,
-    /// rather than gone until a restart.
+    /// A name that resolves at startup to a fixed port's peer on the same
+    /// socket (a DNS mix-up that may pass): the fixed port keeps its peer,
+    /// whichever comes first in the config, as it can't move; the named
+    /// one stays open, down and waiting, rather than gone until a restart.
     #[tokio::test]
-    async fn a_name_resolving_to_another_ports_peer_keeps_its_port() {
-        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let at = peer.local_addr().unwrap();
-        let resolver: Resolver = Arc::new(move |_, _| Box::pin(async move { Ok(at) }));
-        let (stop, registry, radio) = start_two(at, resolver).await;
-        let links = registry.status().links;
-        let l = links.iter().find(|l| l.neighbor == "Q3DEF-7");
-        let l = l.unwrap_or_else(|| panic!("its port is gone: {links:?}"));
-        assert_eq!(l.address.as_deref(), Some("unresolved"), "{l:?}");
-        assert!(l.down, "{l:?}");
+    async fn a_name_resolving_to_a_fixed_ports_peer_waits_for_it() {
+        for named_first in [false, true] {
+            let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let at = peer.local_addr().unwrap();
+            let resolver: Resolver = Arc::new(move |_, _| Box::pin(async move { Ok(at) }));
+            let (stop, registry, radio) = start_two(at, resolver, named_first).await;
+            let links = registry.status().links;
+            assert_eq!(links.len(), 2, "named first {named_first}: {links:?}");
+            let fixed = links.iter().find(|l| l.neighbor == "Q2XYZ-7").unwrap();
+            assert_eq!(fixed.address, Some(at.to_string()), "named first {named_first}");
+            assert!(!fixed.down, "named first {named_first}: {fixed:?}");
+            let named = links.iter().find(|l| l.neighbor == "Q3DEF-7").unwrap();
+            assert_eq!(named.address.as_deref(), Some("unresolved"), "{named:?}");
+            assert!(named.down, "named first {named_first}: {named:?}");
+            let sent = heard(&peer).await;
+            assert!(sent.iter().any(|f| f.dest.call() == "NODES"), "the fixed port sends");
+            stop.send(true).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), radio).await.unwrap().unwrap();
+        }
+    }
+
+    /// The driver, running and otherwise idle, wakes for a lookup when
+    /// it's due, not at some later tick.
+    #[tokio::test]
+    async fn an_idle_driver_wakes_for_a_lookup_when_it_is_due() {
+        let far = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (mut d, _cmds, _) = named_port(far.local_addr().unwrap()).await;
+        let l = d.ports[0].lookup.as_mut().unwrap();
+        l.running = false;
+        l.due = Instant::now() + Duration::from_millis(150);
+        let asked = Arc::new(tokio::sync::Notify::new());
+        let ask = asked.clone();
+        d.resolver = Arc::new(move |_, _| {
+            ask.notify_one();
+            Box::pin(async { Err(io::Error::other("no such host")) })
+        });
+        let (tx, resolved) = mpsc::unbounded_channel();
+        d.resolved = tx;
+        let (_cmds_tx, cmds) = mpsc::channel(1);
+        let (_frames_tx, frames) = mpsc::channel(1);
+        let (_broadcasts_tx, broadcasts) = mpsc::channel(1);
+        let (stop, stopped) = watch::channel(false);
+        let every = Duration::from_secs(900);
+        let radio = tokio::spawn(d.run(cmds, frames, broadcasts, resolved, every, stopped));
+        let woke = tokio::time::timeout(Duration::from_secs(2), asked.notified()).await;
         stop.send(true).unwrap();
         tokio::time::timeout(Duration::from_secs(5), radio).await.unwrap().unwrap();
+        assert!(woke.is_ok(), "the lookup wasn't made when due");
     }
 
     /// Every frame counts toward its sender's place in the heard list, by
@@ -4546,6 +4600,57 @@ mod tests {
                 payload: vec![],
             }
         }
+    }
+
+    /// N16 through the AX.25 timers themselves: a link that runs out of
+    /// retries under an idle circuit ends the circuit (its session hears),
+    /// and the next call to that node goes by the backup neighbor, on its
+    /// own port.
+    #[tokio::test]
+    async fn a_link_out_of_retries_ends_its_circuit_and_the_next_call_takes_the_backup() {
+        let (mut d, _cmds) = driver();
+        let [first, second] = two_ports(&mut d).await;
+        let (primary, backup) =
+            (Address::parse("Q2XYZ-7").unwrap(), Address::parse("Q4GHI-7").unwrap());
+        let (node, user) = (d.node.call.clone(), Address::parse("Q5JKL").unwrap());
+        let key: LinkKey = (node.clone(), primary.clone());
+        d.on_frame(0, nodes_from(&primary)).await;
+        d.on_frame(1, nodes_with(&backup, &primary, 230)).await;
+        d.on_frame(0, frame(&node, &primary, sabm(), b"")).await;
+        let (reply, wait) = oneshot::channel();
+        d.on_cmd(Cmd::Connect { user: user.clone(), dest: primary.clone(), reply }).await;
+        let mut far = Neighbor { node: node.clone(), call: primary.clone(), ns: 0, nr: 0 };
+        let sent = far.heard(&first).await;
+        let request = sent.iter().find(|p| p.opcode == Opcode::ConnectRequest).unwrap();
+        let ack = Packet {
+            index: request.index,
+            id: request.id,
+            tx: 3,
+            rx: 4,
+            payload: vec![4],
+            ..far.packet(Opcode::ConnectAck)
+        };
+        far.send(&mut d, &ack).await;
+        let mut session = wait.await.unwrap().unwrap();
+
+        // Nothing more from the far end: T3, then T1 until N2 runs out.
+        for _ in 0..20 {
+            let Some(link) = d.links.get_mut(&key) else { break };
+            let Some(at) = link.next_deadline() else { break };
+            let evs = link.tick(at);
+            d.on_link_events(&key, evs).await;
+            if d.node.is_down(&primary) {
+                break;
+            }
+        }
+        assert!(d.node.is_down(&primary), "out of retries");
+        let ended = tokio::time::timeout(Duration::from_secs(1), session.recv_any()).await;
+        assert!(ended.unwrap().is_none(), "the idle session hears its circuit ended");
+
+        let (reply, _wait) = oneshot::channel();
+        d.on_cmd(Cmd::Connect { user, dest: primary, reply }).await;
+        let got = heard(&second).await;
+        assert!(got.iter().any(|f| f.dest == backup && is(Unnumbered::Sabm)(f)), "{got:?}");
     }
 
     /// The text in `packets`' information.
