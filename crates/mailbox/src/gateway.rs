@@ -263,6 +263,34 @@ mod tests {
         }
     }
 
+    /// `C`'s limit counts lines already handed on toward the radio (M06):
+    /// with a far end taking nothing and 32 lines in the channel, exactly the
+    /// limit is held, one more byte is an overflow, and the line after it is
+    /// never read.
+    #[tokio::test(start_paused = true)]
+    async fn c_counts_lines_already_handed_toward_the_radio() {
+        let (_send, from) = tokio::sync::mpsc::channel(1);
+        let (to, _rx) = tokio::sync::mpsc::channel(32);
+        let mut link = crate::onward::OnwardLink { from, to };
+        let line = "x".repeat(4095);
+        let mut t = Typist {
+            lines: std::iter::repeat_n(line, RELAY_QUEUE_LIMIT / 4096).collect(),
+            shown: vec![],
+        };
+        // Exactly 256 KiB including CR, followed by one more CR and a
+        // sentinel that must be left unread.
+        t.lines.extend([String::new(), "L".into()]);
+        let result = crate::onward::relay(&mut t, &mut link).await;
+        assert_eq!(
+            result.as_ref().err().and_then(overflowed),
+            Some(RELAY_QUEUE_LIMIT),
+            "result {result:?}, {} channel slots used, {} lines left",
+            link.to.max_capacity() - link.to.capacity(),
+            t.lines.len()
+        );
+        assert_eq!(t.lines, ["L"]);
+    }
+
     /// A user whose connection takes nothing and says nothing.
     struct BlockedCaller;
 
@@ -313,7 +341,9 @@ mod tests {
     async fn c_sees_a_hang_up_behind_queued_lines() {
         let (_send, from) = tokio::sync::mpsc::channel(1);
         let (to, _rx) = tokio::sync::mpsc::channel(1);
-        to.send(b"waiting".to_vec()).await.unwrap();
+        to.send(crate::onward::RelayBudget::default().line(b"waiting".to_vec()).unwrap())
+            .await
+            .unwrap();
         let mut link = crate::onward::OnwardLink { from, to };
         let mut t = Typist { lines: (0..32).map(|_| "one".to_string()).collect(), shown: vec![] };
         let ended =

@@ -546,11 +546,36 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Terminal for TelnetTerminal<S> {
         let mut remote = Watched { inner: &mut remote, base, last: &last };
         let (mut user_in, mut user_out) = tokio::io::split(&mut self.stream);
         let (mut far_in, mut far_out) = tokio::io::split(&mut remote);
+        // The far end's output, shown as it comes. At the idle limit, a
+        // write the user isn't taking is the user gone (an error, so the
+        // mailbox writes nothing more to them); silence both ways is just
+        // the gateway ending.
+        let mut displaying = false;
+        let display = async {
+            let mut buf = vec![0; 8192];
+            loop {
+                let n = far_in.read(&mut buf).await?;
+                if n == 0 {
+                    return Ok(());
+                }
+                displaying = true;
+                user_out.write_all(&buf[..n]).await?;
+                user_out.flush().await?;
+                displaying = false;
+            }
+        };
         let ended = tokio::select! {
-            // A copy flushes as it goes, and at the far end's close.
-            copied = tokio::io::copy(&mut far_in, &mut user_out) => copied.map(|_| ()),
+            copied = display => copied,
             sent = pass_on(&mut user_in, &mut far_out) => sent,
-            () = idle(base, &last) => Ok(()),
+            () = idle(base, &last) => {
+                if displaying {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "the user isn't taking output",
+                    ));
+                }
+                Ok(())
+            }
         };
         match ended {
             Err(e)
@@ -673,6 +698,27 @@ async fn idle(base: tokio::time::Instant, last: &AtomicU64) {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, duplex};
+
+    /// A telnet gateway whose user has stopped taking its output (M06): at
+    /// the idle limit the bridge ends as an error, so the mailbox doesn't
+    /// wait for ever on its "Back at" prompt to the same user.
+    #[tokio::test(start_paused = true)]
+    async fn a_user_taking_no_gateway_output_is_let_go_at_the_idle_limit() {
+        let ls = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote = tokio::net::TcpStream::connect(ls.local_addr().unwrap()).await.unwrap();
+        let (mut far, _) = ls.accept().await.unwrap();
+        far.write_all(&[b'x'; 32768]).await.unwrap();
+        remote.readable().await.unwrap();
+        let (_not_reading, server) = duplex(8);
+        let mut t = TelnetTerminal::new(server, "test");
+        tokio::time::timeout(IDLE + LAST_WORDS * 2, async {
+            if t.bridge(remote).await.is_ok() {
+                let _ = t.write_text("\nBack at Q1ABC.\n").await;
+            }
+        })
+        .await
+        .expect("after the gateway idle timer the BBS prompt still blocks");
+    }
 
     /// A telnet gateway's far end says goodbye and closes (M06): the bridge
     /// ends then, with the goodbye shown, and the user's side still open for

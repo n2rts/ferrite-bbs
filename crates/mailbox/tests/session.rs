@@ -1075,7 +1075,8 @@ impl ferrite_mailbox::Onward for FarNode {
             let released = OnDrop(self.released.clone());
             return Box::pin(async move {
                 let (from_tx, from) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
-                let (to, to_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+                let (to, to_rx) =
+                    tokio::sync::mpsc::channel::<ferrite_mailbox::onward::RelayLine>(1);
                 tokio::spawn(async move {
                     let _held = to_rx;
                     from_tx.send(b"Welcome to QDEF\rq3def> ".to_vec()).await.unwrap();
@@ -1092,11 +1093,13 @@ impl ferrite_mailbox::Onward for FarNode {
                 return Err(io::Error::other("no route to that node"));
             }
             let (from_tx, from) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
-            let (to, mut to_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+            let (to, mut to_rx) =
+                tokio::sync::mpsc::channel::<ferrite_mailbox::onward::RelayLine>(8);
             tokio::spawn(async move {
                 // A prompt with no line ending, as BBSs send them.
                 from_tx.send(b"Welcome to QXYZ\rq2xyz> ".to_vec()).await.unwrap();
                 while let Some(line) = to_rx.recv().await {
+                    let line = line.bytes;
                     heard.lock().unwrap().push(line.clone());
                     if line == b"BYE\r" {
                         from_tx.send(b"73\r".to_vec()).await.unwrap();

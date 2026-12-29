@@ -117,7 +117,7 @@ impl NodeHandle {
 /// A terminal's bytes, both ways, for `C`.
 fn onward_link(mut radio: RadioTerminal) -> ferrite_mailbox::OnwardLink {
     let (from_tx, from) = mpsc::channel::<Vec<u8>>(32);
-    let (to, mut to_rx) = mpsc::channel::<Vec<u8>>(32);
+    let (to, mut to_rx) = mpsc::channel::<ferrite_mailbox::onward::RelayLine>(32);
     tokio::spawn(async move {
         // Each way on its own: a write waiting for the allowance (a far end
         // that has stopped taking data) holds up neither what the far end
@@ -133,7 +133,8 @@ fn onward_link(mut radio: RadioTerminal) -> ferrite_mailbox::OnwardLink {
         };
         let sending = async {
             while let Some(data) = to_rx.recv().await {
-                if RadioTerminal::send_via(&cmd, &credit, &chan, epoch, &data).await.is_err() {
+                if RadioTerminal::send_via(&cmd, &credit, &chan, epoch, &data.bytes).await.is_err()
+                {
                     break;
                 }
             }
@@ -3869,7 +3870,12 @@ mod tests {
         let t = d.new_terminal(Chan::Link(key), "test".into());
         t.credit.forget_permits(OUTPUT_ALLOWANCE);
         let link = onward_link(t);
-        link.to.send(b"stuck\r".to_vec()).await.unwrap();
+        link.to
+            .send(
+                ferrite_mailbox::onward::RelayBudget::default().line(b"stuck\r".to_vec()).unwrap(),
+            )
+            .await
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(cmds.try_recv().is_err(), "the write is waiting");
         drop(link);
@@ -3892,7 +3898,9 @@ mod tests {
         let mut link = onward_link(t);
         // Put one item in, then wait for the writer to take it.
         let initial = link.to.capacity();
-        link.to.send(b"typed\r".to_vec()).await.unwrap();
+        let budget = ferrite_mailbox::onward::RelayBudget::default();
+        let limit = ferrite_mailbox::gateway::RELAY_QUEUE_LIMIT;
+        link.to.send(budget.line(b"typed\r".to_vec()).unwrap()).await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), async {
             while link.to.capacity() < initial {
                 tokio::task::yield_now().await;
@@ -3900,11 +3908,15 @@ mod tests {
         })
         .await
         .unwrap();
+        // The channel is empty but the radio writer still holds six bytes.
+        assert!(budget.line(vec![0; limit - 6]).is_ok());
+        assert!(budget.line(vec![0; limit - 5]).is_err());
         d.deliver_direct(&key, b"remote prompt".to_vec());
         let received = tokio::time::timeout(Duration::from_secs(1), link.from.recv()).await;
         drop(link);
         let close = tokio::time::timeout(Duration::from_secs(1), cmds.recv()).await.unwrap();
         assert!(matches!(close, Some(Cmd::Close { .. })));
+        assert!(budget.line(vec![0; limit]).is_ok(), "cancelled write returned its charge");
         assert_eq!(
             received.expect("radio output blocked behind a write").unwrap(),
             b"remote prompt"
