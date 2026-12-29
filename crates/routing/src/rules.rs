@@ -189,10 +189,16 @@ pub struct Partner {
     /// the trail shows this station once, as it did under JNOS alone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub relay: bool,
-    /// Lines sent after logging in, before forwarding: e.g. `["BBS"]` to
-    /// reach the mailbox of a LinBPQ node from its FBB port.
+    /// Lines sent after logging in by `telnet` or `tcp`, before forwarding:
+    /// e.g. `["BBS"]` to reach the mailbox of a LinBPQ node from its FBB
+    /// port.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after_login: Vec<String>,
+    /// Lines sent once an `ax25` or `netrom` connection is up, before
+    /// forwarding: e.g. `["BBS"]` where the call is a LinBPQ node's rather
+    /// than its BBS's. A connection to the BBS's own call needs none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after_connect: Vec<String>,
     /// B1 over telnet, as FBB does it: offered on telnet to this partner,
     /// calling or called, with each 0xFF byte doubled and nothing else
     /// changed (LinFBB's telnet port). Off for JNOS, whose telnet carries

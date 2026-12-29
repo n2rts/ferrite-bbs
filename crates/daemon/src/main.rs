@@ -553,6 +553,9 @@ fn check_config(config_path: PathBuf, database: bool) -> anyhow::Result<ExitCode
                         for problem in ways.iter().filter_map(|w| w.as_ref().err()) {
                             eprintln!("warning: partner {}: {problem}", p.call);
                         }
+                        for unsent in ferrite_daemon::forward::unsent_lines(p) {
+                            eprintln!("warning: partner {}: {unsent}", p.call);
+                        }
                         if p.relay && ways.iter().flatten().any(|how| how.starts_with("NET/ROM")) {
                             eprintln!(
                                 "warning: partner {}: relay = true is for a JNOS \

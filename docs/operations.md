@@ -285,6 +285,14 @@ carries, here AMPRNet's `44.0.0.0/9` and `44.128.0.0/10`. Any tunnel
   keeping the last address). The firewall has to let the neighbor's UDP
   in from any address, since its address changes; ferrite drops frames
   from anyone not configured.
+- **A LinBPQ neighbor.** Its sysop's `MAP` line says which kind:
+  `MAP CALL address B` is raw AXIP (`kind = "ip"`, `peer` the address),
+  and `MAP CALL address UDP port B` is AXUDP. The `B` means it sends
+  NODES. Their side needs a `MAP` line for each of your calls it answers,
+  one per SSID (seen with LinBPQ 6.0.26.1): the node's call, with `B`,
+  and the station's call with SSID 0, which forwarding connects come
+  from. If its BBS is reached through the node (connect, then `BBS`),
+  give the partner `after_connect = ["BBS"]` in `routes.toml`.
 - **More than one neighbor.** A neighbor whose link fails, or that's
   silent for as long as routes through it last (`obsolescence` NODES
   intervals), is taken for down (`netrom.neighbor_down`) until it's heard

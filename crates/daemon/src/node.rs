@@ -114,6 +114,84 @@ impl NodeHandle {
     }
 }
 
+/// The far end of a connection that a [`fake_node`] answered, for other
+/// modules' tests.
+#[cfg(test)]
+pub(crate) struct FarEnd {
+    /// How it was reached: `ax25 PORT CALL` or `netrom CALL`.
+    pub how: String,
+    says: mpsc::UnboundedSender<Vec<u8>>,
+    queued: Arc<AtomicUsize>,
+    /// What the near end wrote, piece by piece.
+    pub heard: mpsc::UnboundedReceiver<Vec<u8>>,
+}
+
+#[cfg(test)]
+impl FarEnd {
+    /// Sends `text` to the near end.
+    pub fn say(&self, text: &str) {
+        self.queued.fetch_add(text.len(), Ordering::Relaxed);
+        self.says.send(text.as_bytes().to_vec()).unwrap();
+    }
+}
+
+/// A node with no ports, for other modules' tests: it answers every
+/// connect, NET/ROM or AX.25, at once, and hands the test its far end.
+#[cfg(test)]
+pub(crate) fn fake_node(call: Address) -> (NodeHandle, mpsc::UnboundedReceiver<FarEnd>) {
+    let (cmd, mut cmds) = mpsc::channel(32);
+    let (ends_tx, ends) = mpsc::unbounded_channel();
+    let handle = NodeHandle { cmd: cmd.clone(), call };
+    tokio::spawn(async move {
+        let mut open: HashMap<u64, (mpsc::UnboundedSender<Vec<u8>>, Arc<Semaphore>)> =
+            HashMap::new();
+        let mut epoch = 0;
+        while let Some(c) = cmds.recv().await {
+            let (how, chan, reply) = match c {
+                Cmd::Connect { dest, reply, .. } => {
+                    (format!("netrom {dest}"), Chan::Circuit(1), reply)
+                }
+                Cmd::ConnectAx25 { local, port, dest, reply } => {
+                    (format!("ax25 {port} {dest}"), Chan::Link((local, dest)), reply)
+                }
+                Cmd::Send { epoch, data, .. } => {
+                    if let Some((heard, credit)) = open.get(&epoch) {
+                        credit.add_permits(data.len());
+                        let _ = heard.send(data);
+                    }
+                    continue;
+                }
+                Cmd::Close { epoch, .. } => {
+                    open.remove(&epoch);
+                    continue;
+                }
+            };
+            epoch += 1;
+            let (says, rx) = mpsc::unbounded_channel();
+            let (heard, heard_rx) = mpsc::unbounded_channel();
+            let credit = Arc::new(Semaphore::new(OUTPUT_ALLOWANCE));
+            let queued = Arc::new(AtomicUsize::new(0));
+            open.insert(epoch, (heard, credit.clone()));
+            let t = RadioTerminal {
+                chan,
+                epoch,
+                rx,
+                cmd: cmd.clone(),
+                buf: Vec::new(),
+                after_cr: false,
+                cut: None,
+                peer: how.clone(),
+                queued: queued.clone(),
+                credit,
+            };
+            if reply.send(Ok(t)).is_ok() {
+                let _ = ends_tx.send(FarEnd { how, says, queued, heard: heard_rx });
+            }
+        }
+    });
+    (handle, ends)
+}
+
 /// A terminal's bytes, both ways, for `C`.
 fn onward_link(mut radio: RadioTerminal) -> ferrite_mailbox::OnwardLink {
     let (from_tx, from) = mpsc::channel::<Vec<u8>>(32);

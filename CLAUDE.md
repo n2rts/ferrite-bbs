@@ -142,7 +142,9 @@ station since the cutover (December 2026).
   `"tcp host:port"`, `"netrom CALL-n"`, or `"ax25 PORT CALL"` (straight
   over AX.25 on an `[[axip]]` port) (or a list of these, alternates
   tried in order until one connects), each call its own task, from a
-  chosen `source` address if set. The SID offers `B1F` only where the
+  chosen `source` address if set; then the partner's `after_login`
+  lines (telnet, TCP) or `after_connect` lines (radio), such as a
+  LinBPQ node's `BBS` command. The SID offers `B1F` only where the
   terminal is binary-clean (`Terminal::binary`: NET/ROM circuits and plain
   TCP, and telnet to a partner with `b1_over_telnet`, LinFBB's way). B1 is
   written from the F6FBB documentation and a capture of the live JNOS link:

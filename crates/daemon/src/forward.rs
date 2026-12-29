@@ -484,8 +484,11 @@ async fn open_link(
         // A line first: on a direct AX.25 connection JNOS 2.0r-rc sends its
         // SID only once the caller has said something (seen 2026-12-27);
         // over NET/ROM it sends it at once. A BBS that has spoken already
-        // takes it as an empty line.
-        t.write_text("\n").await?;
+        // takes it as an empty line. With `after_connect` lines, they're
+        // what is said first, to a node and not a BBS.
+        if p.after_connect.is_empty() {
+            t.write_text("\n").await?;
+        }
         return Ok(Link::Radio(t));
     }
     if let Some(dest) = netrom_target(c) {
@@ -517,7 +520,14 @@ async fn run_link(
     link: Link,
 ) -> std::io::Result<ferrite_fwd::Summary> {
     match link {
-        Link::Radio(mut t) => fwd.call(&mut t, &p.call.to_uppercase()).await,
+        Link::Radio(mut t) => {
+            // Reaching a node, not its BBS: its command for the BBS (`BBS`
+            // on a LinBPQ node) first, as after a login by telnet or TCP.
+            for line in &p.after_connect {
+                t.write_text(&format!("{line}\n")).await?;
+            }
+            fwd.call(&mut t, &p.call.to_uppercase()).await
+        }
         Link::Tcp { raw: true, stream, addr, login } => {
             call_raw(fwd, p, stream, &addr, &login).await
         }
@@ -601,7 +611,48 @@ pub fn describe_connect(
     ports: &[String],
     source: Option<std::net::IpAddr>,
 ) -> Vec<Result<String, String>> {
-    p.connects().map(|c| describe_one(p, c, login, node, ports, source)).collect()
+    p.connects()
+        .map(|c| {
+            let sending = match lines_for(p, c) {
+                [] => String::new(),
+                lines => {
+                    let lines: Vec<String> = lines.iter().map(|l| format!("{l:?}")).collect();
+                    format!(", sending {}", lines.join(", "))
+                }
+            };
+            describe_one(p, c, login, node, ports, source).map(|how| how + &sending)
+        })
+        .collect()
+}
+
+/// Whether `c` is a radio connect line (`ax25` or `netrom`).
+fn is_radio(c: &str) -> bool {
+    ax25_target(c).is_some() || netrom_target(c).is_some()
+}
+
+/// The lines `p` is sent before forwarding on connect line `c`: its
+/// `after_connect` over radio, its `after_login` by telnet or TCP.
+fn lines_for<'a>(p: &'a Partner, c: &str) -> &'a [String] {
+    if is_radio(c) { &p.after_connect } else { &p.after_login }
+}
+
+/// For `check-config`: lines `p` has that none of its connect lines
+/// would send (`after_login` with only radio lines, say).
+pub fn unsent_lines(p: &Partner) -> Vec<String> {
+    let mut unsent = Vec::new();
+    if !p.after_login.is_empty() && p.connects().all(is_radio) {
+        unsent.push(
+            "after_login is sent only by telnet or tcp, and no connect line is one              (for ax25 or netrom, use after_connect)"
+                .to_string(),
+        );
+    }
+    if !p.after_connect.is_empty() && !p.connects().any(is_radio) {
+        unsent.push(
+            "after_connect is sent only over ax25 or netrom, and no connect line is one              (for telnet or tcp, use after_login)"
+                .to_string(),
+        );
+    }
+    unsent
 }
 
 fn describe_one(
@@ -859,6 +910,78 @@ mod tests {
         assert!(ways[1].as_ref().unwrap_err().contains("no [[axip]] port TO-Q9"), "{ways:?}");
         let ways = super::describe_connect(&p, false, false, &ports, None);
         assert!(ways[0].as_ref().unwrap_err().contains("needs [netrom]"), "{ways:?}");
+        // Each line names what it sends first: radio after_connect, telnet
+        // and TCP after_login. Lines that nothing sends are a warning.
+        let mut p = ferrite_routing::Partner {
+            connect: vec!["ax25 TO-Q2 Q2XYZ-7".into(), "tcp 192.0.2.1:8772".into()],
+            after_connect: vec!["BBS".into()],
+            ..p
+        };
+        let ways = super::describe_connect(&p, true, true, &ports, None);
+        assert_eq!(ways[0].as_deref(), Ok("AX.25 to Q2XYZ-7 on TO-Q2, sending \"BBS\""));
+        assert_eq!(ways[1].as_deref(), Ok("plain TCP (B1 possible) to 192.0.2.1:8772"));
+        p.after_login = vec!["BBS".into(), "X".into()];
+        let ways = super::describe_connect(&p, true, true, &ports, None);
+        assert!(ways[1].as_ref().unwrap().ends_with("8772, sending \"BBS\", \"X\""), "{ways:?}");
+        assert!(super::unsent_lines(&p).is_empty());
+        p.connect.truncate(1);
+        let unsent = super::unsent_lines(&p);
+        assert!(unsent.len() == 1 && unsent[0].contains("use after_connect"), "{unsent:?}");
+        p.connect = vec!["telnet 192.0.2.1:23".into()];
+        let unsent = super::unsent_lines(&p);
+        assert!(unsent.len() == 1 && unsent[0].contains("use after_login"), "{unsent:?}");
+    }
+
+    /// A partner's BBS reached through its node, LinBPQ's way (connect to
+    /// the node, then `BBS`), straight over AX.25 or by NET/ROM: the
+    /// `after_connect` lines are the first thing said, and the node's own
+    /// words before the BBS's SID are passed over. Without them, a direct
+    /// AX.25 connection opens with an empty line, for JNOS; `after_login`
+    /// isn't sent over radio.
+    #[tokio::test]
+    async fn after_login_over_radio_reaches_the_bbs_behind_a_node() {
+        let station = ferrite_ax25::Address::parse("Q1ABC").unwrap();
+        for (connect, after) in [
+            ("ax25 TO-Q3 Q3DEF-7", vec!["BBS"]),
+            ("netrom Q3DEF-7", vec!["BBS"]),
+            ("ax25 TO-Q3 Q3DEF-7", vec![]),
+        ] {
+            let (node, mut ends) = crate::node::fake_node(station.clone());
+            let near = forwarder("Q1ABC", &[("Q3DEF", connect)]);
+            let mut p = near.routes.get().partner[0].clone();
+            p.after_connect = after.iter().map(|l| l.to_string()).collect();
+            p.after_login = vec!["NOT-BY-RADIO".into()];
+            let round = crate::reload::ForwardSettings {
+                generation: 0,
+                partners: vec![],
+                logins: Default::default(),
+                interval: std::time::Duration::from_secs(3600),
+                max_sessions: 1,
+                session_limit: std::time::Duration::from_secs(60),
+                source: None,
+            };
+            let call =
+                tokio::spawn(
+                    async move { super::call_partner(&near, Some(&node), &p, &round).await },
+                );
+            let within = std::time::Duration::from_secs(5);
+            let mut far = tokio::time::timeout(within, ends.recv()).await.unwrap().unwrap();
+            assert_eq!(far.how, connect);
+            far.say("Q3DEF-7 QDEF test node\r");
+            async fn heard(far: &mut crate::node::FarEnd) -> String {
+                let piece =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), far.heard.recv());
+                String::from_utf8(piece.await.expect("nothing said").unwrap()).unwrap()
+            }
+            let first = heard(&mut far).await;
+            let expected = if after.is_empty() { "\r" } else { "BBS\r" };
+            assert_eq!(first, expected, "{connect} {after:?}: what's said first");
+            far.say("Q3DEF:Q3DEF-7} Connected to BBS\r[BPQ-6.0.26.1-IHJM$]\rde Q3DEF>\r");
+            let sid = heard(&mut far).await;
+            assert!(sid.starts_with("[FERRITE-"), "{connect} {after:?}: then our SID: {sid:?}");
+            drop(far);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), call).await;
+        }
     }
 
     /// A station for these tests: `call`, with `partners` (call, connect).

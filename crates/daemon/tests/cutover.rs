@@ -110,6 +110,14 @@ fn check_config_says_how_each_partner_is_reached() {
         &format!("{netrom}relay = true\n"),
     );
     assert!(err.contains("relay = true is for a JNOS relaying"), "{err}");
+    // A BBS behind its node: what's sent once connected is listed, and
+    // lines that no connect line sends are a warning.
+    let node = "secrets_file = 'secrets.toml'\n[netrom]\ncall = 'Q1ABC-7'\nalias = 'QNODE'\n";
+    let (out, err) = write(node, &format!("{netrom}after_connect = ['BBS']\n"));
+    assert!(out.contains("partner   Q2XYZ: NET/ROM to Q2XYZ-7, sending \"BBS\""), "{out}");
+    assert!(!err.contains("warning"), "{err}");
+    let (_, err) = write(node, &format!("{netrom}after_login = ['BBS']\n"));
+    assert!(err.contains("warning: partner Q2XYZ: after_login is sent only by"), "{err}");
 
     // Not a form the scheduler knows.
     let (_, err) = write("", "[[partner]]\ncall = 'Q2XYZ'\nconnect = 'telnet a b c'\n");

@@ -94,6 +94,18 @@ queues = ["q2xyz"]
 # after_login = ["BBS"]
 # areas = ["tech"]
 
+# A BBS behind a LinBPQ node, reached by connecting to the node (straight over
+# AX.25 on an [[axip]] port, or by NET/ROM) and then giving the node its BBS
+# command. after_connect lines go out once the connection is up, in place of
+# the empty line a direct AX.25 connection otherwise opens with (for JNOS).
+# A connection to the BBS's own call needs none. (after_login is for telnet
+# and tcp only; check-config warns of either one that no connect line sends.)
+# [[partner]]
+# call = "Q5JKL"
+# connect = "ax25 TO-Q5JKL Q5JKL-9"
+# after_connect = ["BBS"]
+# areas = ["tech"]
+
 # A LinFBB station over telnet. FBB runs B1 on its telnet port with each 0xFF
 # byte doubled, and b1_over_telnet does the same, calling it or called by it.
 # Leave it off for JNOS over telnet, which carries B1 unescaped: with JNOS,
