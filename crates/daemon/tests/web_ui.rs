@@ -776,7 +776,7 @@ async fn every_page_carries_the_policy_and_nothing_inline() {
     let me = Http::login(addr, "q3def").await;
     let op = Http::login(addr, "q1abc").await;
     let anon = Http { addr, cookie: String::new() };
-    let pages: [(&Http, &str, u16); 26] = [
+    let pages: [(&Http, &str, u16); 28] = [
         (&anon, "/", 200),
         (&anon, "/feed/tech", 401),
         (&anon, "/health", 200),
@@ -803,6 +803,8 @@ async fn every_page_carries_the_policy_and_nothing_inline() {
         (&op, "/sysop/partners", 200),
         (&op, "/sysop/sessions?outcome=failed", 200),
         (&me, "/sysop", 303),
+        (&anon, "/station", 303),
+        (&me, "/station?range=24h", 200),
     ];
     for (who, path, want) in pages {
         let (status, r) = who.get(path).await;

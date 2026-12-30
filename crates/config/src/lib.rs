@@ -45,7 +45,7 @@ pub struct Config {
     #[serde(default)]
     pub aprs: Aprs,
     #[serde(default)]
-    pub web: Listener,
+    pub web: Web,
     /// IMAP: `listen` (143, STARTTLS with [tls]) and `listen_tls` (993).
     #[serde(default)]
     pub imap: Listener,
@@ -159,6 +159,30 @@ fn default_wp_update_hours() -> u64 {
 
 fn default_wp_age_days() -> u64 {
     180
+}
+
+/// `[web]`: its listeners, as any listener's, and whether the station page
+/// is public.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Web {
+    #[serde(default)]
+    pub listen: Vec<std::net::SocketAddr>,
+    /// HTTPS listeners (needs [tls]).
+    #[serde(default)]
+    pub listen_tls: Vec<std::net::SocketAddr>,
+    #[serde(default)]
+    pub permit: Option<Vec<Cidr>>,
+    /// Accepted and warned about: the web takes passwords on its login page
+    /// whatever this says (A35.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plaintext_auth: Option<bool>,
+    /// The station page (`/station`) for anyone the access list lets in,
+    /// without logging in: traffic counted by day, the partners and how
+    /// they're doing, the node's neighbors. Never users, messages, or
+    /// addresses. Off unless set; a reload applies it.
+    #[serde(default)]
+    pub public_station: bool,
 }
 
 /// A plain listener: addresses, and an optional access list overriding
@@ -1312,11 +1336,15 @@ pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
     let mut warnings = Vec::new();
     // Settings their section accepts but its service never reads (A35.2):
     // said, whatever their value, rather than silently ignored.
-    for (name, section, why) in [
-        ("web", &config.web, "the web takes passwords on its login page; use [tls] for HTTPS"),
-        ("finger", &config.finger, "finger has no logins"),
+    for (name, setting, why) in [
+        (
+            "web",
+            config.web.plaintext_auth,
+            "the web takes passwords on its login page; use [tls] for HTTPS",
+        ),
+        ("finger", config.finger.plaintext_auth, "finger has no logins"),
     ] {
-        if let Some(v) = section.plaintext_auth {
+        if let Some(v) = setting {
             warnings.push(format!("[{name}] plaintext_auth = {v} does nothing: {why}"));
         }
     }
@@ -1595,6 +1623,23 @@ mod tests {
         let loaded =
             load(&write(dir.path(), "ferrite.toml", "[station]\ncallsign = 'Q1ABC'\n")).unwrap();
         assert!(!loaded.config.imap.plaintext_auth() && !loaded.config.irc.plaintext_auth());
+    }
+
+    /// `public_station` is [web]'s alone: off unless set, and refused in
+    /// another listener's section, which has no station page.
+    #[test]
+    fn only_the_web_has_a_public_station_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = "[station]\ncallsign = 'Q1ABC'\n";
+        let loaded = load(&write(dir.path(), "ferrite.toml", base)).unwrap();
+        assert!(!loaded.config.web.public_station, "off unless set");
+        let text = format!("{base}[web]\nlisten = ['127.0.0.1:8000']\npublic_station = true\n");
+        let loaded = load(&write(dir.path(), "ferrite.toml", &text)).unwrap();
+        assert!(loaded.config.web.public_station);
+        assert_eq!(loaded.config.web.listen.len(), 1);
+        let text = format!("{base}[telnet]\npublic_station = true\n");
+        let err = load(&write(dir.path(), "ferrite.toml", &text)).unwrap_err().to_string();
+        assert!(err.contains("public_station"), "{err}");
     }
 
     /// The ttylink and convers calls: AX.25 calls, each its own, and the

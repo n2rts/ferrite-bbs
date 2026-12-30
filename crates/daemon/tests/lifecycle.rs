@@ -619,3 +619,38 @@ async fn closed_output_does_not_skip_the_audit_of_committed_changes() {
         "committed changes should be logged once: {text}"
     );
 }
+
+/// `[web] public_station` reaches every web listener, and a reload turns
+/// it off without a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_station_page_follows_the_config() {
+    let web = free_port();
+    let on = format!("[web]\nlisten = ['{web}']\npublic_station = true\n");
+    let d = Daemon::start("station", true, &on, None).await;
+    let get = |path: &'static str| async move {
+        let mut stream = tokio::net::TcpStream::connect(web).await.unwrap();
+        stream
+            .write_all(format!("GET {path} HTTP/1.0\r\nHost: x\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut body = String::new();
+        let mut r = BufReader::new(stream);
+        while r.read_line(&mut body).await.unwrap() > 0 {}
+        body
+    };
+    let page = get("/station").await;
+    assert_eq!(page.split_whitespace().nth(1), Some("200"), "public: {page}");
+    let r =
+        d.reload_with(true, &format!("[web]\nlisten = ['{web}']\npublic_station = false\n")).await;
+    assert!(
+        matches!(&r, Response::Ok { message } if message.contains("[web] public_station")),
+        "{r:?}"
+    );
+    let page = get("/station").await;
+    assert_eq!(
+        page.split_whitespace().nth(1),
+        Some("303"),
+        "a login first, after the reload: {page}"
+    );
+    d.shut_down().await;
+}

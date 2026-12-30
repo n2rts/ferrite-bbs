@@ -648,6 +648,14 @@ places for connections in use. `/sysop/partners/CALL` is one partner's
 history, and `/sysop/sessions` every forwarding session, called or
 answered, with what it did and why one failed.
 
+`/station` is the station page: traffic, the partners and how they're
+doing, and the node's neighbors. Logged-in users see it; with `[web]
+public_station = true` (a reload applies it) so does anyone `permit` lets
+in, without logging in, and the login page links to it. That public view
+is counts by the day only: no logins, subjects, addresses, connect lines,
+error text, or version, and it's drawn at most once a minute however
+often it's asked for.
+
 The checks ask the daemon over the admin socket, which only its group may
 use, and that group also reads the database and the config. So NRPE runs
 them as the `ferrite` user through one sudo rule rather than joining the

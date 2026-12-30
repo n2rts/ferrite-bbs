@@ -204,10 +204,15 @@ guest_login = true
 # position = "4103.  N/07348.  WB"   # or a ready-made position, as JNOS's `aprs bc pos`
 
 [web]
-# The web interface: areas, reading, sending, and the sysop hold queue, plus
-# /health. Plain HTTP on `listen`; HTTPS on `listen_tls` (needs [tls]).
+# The web interface: areas, reading, sending, and for the sysop the station's
+# overview, partners, sessions, and queues, plus /health. Plain HTTP on
+# `listen`; HTTPS on `listen_tls` (needs [tls]).
 # listen = ["0.0.0.0:8000"]
 # listen_tls = ["0.0.0.0:443"]
+# The station page (/station) for anyone `permit` lets in, without logging in:
+# traffic counted by day, the partners and how they're doing, the node's
+# neighbors. Never users, messages, or addresses. A reload applies it.
+# public_station = false
 
 [finger]
 # RFC 1288 finger: who's on, and registration details. Off unless listed.

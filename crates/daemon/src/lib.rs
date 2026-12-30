@@ -568,6 +568,8 @@ pub async fn run_until(
 
     // The web interface. axum runs its own accept loop; the access list is
     // enforced inside it.
+    // `[web] public_station`: one for every web listener, and the reloader.
+    let public_station = Live::new(config.web.public_station);
     let web_addrs = config.web.listen.iter().map(|a| (*a, None));
     let web_tls = config.web.listen_tls.iter().map(|a| (*a, tls.clone()));
     for (addr, tls) in web_addrs.chain(web_tls).collect::<Vec<_>>() {
@@ -607,7 +609,8 @@ pub async fn run_until(
         })
         .with_permit(web_permit)
         .with_places(registry.admission("web"), registry.handshakes())
-        .with_insights(Arc::new(web_insights::WebInsights(registry.clone())));
+        .with_insights(Arc::new(web_insights::WebInsights(registry.clone())))
+        .with_public_station(public_station.clone());
         let registry = registry.clone();
         let record = {
             let (registry, https) = (registry.clone(), tls.is_some());
@@ -769,19 +772,22 @@ pub async fn run_until(
     );
 
     // Reloading: SIGHUP (systemctl reload) or the admin `reload` request.
-    let reloader = Arc::new(reload::Reloader::new(
-        loaded.path.clone(),
-        config.clone(),
-        loaded.secrets.clone(),
-        mailbox.routes.clone(),
-        mailbox.config.clone(),
-        forwarder.hold_older_than.clone(),
-        forwarder.session_limit.clone(),
-        forward_settings,
-        expire,
-        permits,
-        registry.clone(),
-    ));
+    let reloader = Arc::new(
+        reload::Reloader::new(
+            loaded.path.clone(),
+            config.clone(),
+            loaded.secrets.clone(),
+            mailbox.routes.clone(),
+            mailbox.config.clone(),
+            forwarder.hold_older_than.clone(),
+            forwarder.session_limit.clone(),
+            forward_settings,
+            expire,
+            permits,
+            registry.clone(),
+        )
+        .with_public_station(public_station),
+    );
     install_reload(&registry, &reloader);
     #[cfg(unix)]
     {

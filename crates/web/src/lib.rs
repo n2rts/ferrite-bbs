@@ -37,6 +37,7 @@ mod charts;
 mod dashboard;
 pub mod insights;
 mod mail;
+mod station;
 mod sysop;
 mod traffic;
 mod ui;
@@ -68,6 +69,10 @@ pub struct Web {
     /// What only the daemon knows, for the station pages; none in tests
     /// that don't need it.
     insights: Option<Arc<dyn insights::Insights>>,
+    /// `[web] public_station`: the station page without a login.
+    public_station: ferrite_core::Live<bool>,
+    /// The public station page's body, by range, and when it was drawn.
+    public_cache: Arc<Mutex<HashMap<&'static str, (Instant, String)>>>,
 }
 
 use ferrite_core::admission::{Admission, Ticket};
@@ -98,6 +103,8 @@ impl Web {
             connections: Admission::new("web", DEFAULT_CONNECTIONS),
             handshakes: Admission::new("https handshakes", DEFAULT_HANDSHAKES),
             insights: None,
+            public_station: ferrite_core::Live::new(false),
+            public_cache: Arc::default(),
         }
     }
 
@@ -115,6 +122,13 @@ impl Web {
     /// (the daemon, on a config reload).
     pub fn with_permit(mut self, permit: ferrite_core::Live<Vec<Cidr>>) -> Self {
         self.permit = permit;
+        self
+    }
+
+    /// `[web] public_station`, shared with whoever updates it (the daemon,
+    /// on a config reload).
+    pub fn with_public_station(mut self, public: ferrite_core::Live<bool>) -> Self {
+        self.public_station = public;
         self
     }
 
@@ -147,6 +161,7 @@ impl Web {
             .route("/settings/totp/new", post(account::totp_new))
             .route("/settings/totp/confirm", post(account::totp_confirm))
             .route("/settings/totp/remove", post(account::totp_remove))
+            .route("/station", get(station::station))
             .route("/sysop", get(dashboard::overview))
             .route("/sysop/partners", get(dashboard::partners_page))
             .route("/sysop/partners/{call}", get(dashboard::partner))

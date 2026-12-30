@@ -86,9 +86,18 @@ impl ForwardSettings {
     }
 }
 
-/// Sections whose only live part is `permit`.
+/// Listener sections: their `permit` is live, and [`live_keys`] says what
+/// else is; the rest waits for a restart.
 const LISTENERS: &[&str] =
     &["telnet", "smtp", "pop3", "imap", "nntp", "web", "ssh", "irc", "finger"];
+
+/// The settings of listener section `section` a reload applies.
+fn live_keys(section: &str) -> &'static [&'static str] {
+    match section {
+        "web" => &["permit", "public_station"],
+        _ => &["permit"],
+    }
+}
 /// Sections that apply in full.
 const LIVE: &[&str] = &["forward", "expire", "mailbox", "access"];
 
@@ -105,6 +114,8 @@ pub struct Reloader {
     pub forward: Live<ForwardSettings>,
     pub expire: Live<ferrite_config::Expire>,
     pub permits: Vec<(Live<Vec<Cidr>>, PermitOf)>,
+    /// `[web] public_station`, shared with every web listener.
+    pub public_station: Option<Live<bool>>,
     pub registry: Arc<crate::registry::Registry>,
     /// The configuration the daemon started with: what's in effect for
     /// everything that needs a restart.
@@ -149,12 +160,19 @@ impl Reloader {
             forward,
             expire,
             permits,
+            public_station: None,
             registry,
             routes_from_file: Mutex::new(config.paths.routes_file.exists()),
             reloading: Mutex::new(()),
             startup: (config.clone(), secrets.clone()),
             current: Mutex::new((config, secrets)),
         }
+    }
+
+    /// Applies `[web] public_station` to `live` at each reload.
+    pub fn with_public_station(mut self, live: Live<bool>) -> Self {
+        self.public_station = Some(live);
+        self
     }
 
     /// Loads and checks the files, applies what can be applied live, and
@@ -213,6 +231,9 @@ impl Reloader {
         for (live, of) in &self.permits {
             live.set(permit(new, *of));
         }
+        if let Some(live) = &self.public_station {
+            live.set(new.web.public_station);
+        }
         *current = (loaded.config.clone(), loaded.secrets.clone());
         drop(current);
 
@@ -261,13 +282,18 @@ fn diff(
         if LIVE.contains(&k.as_str()) {
             applied.push(name);
         } else if LISTENERS.contains(&k.as_str()) {
-            if x.and_then(|v| v.get("permit")) != y.and_then(|v| v.get("permit")) {
-                applied.push(format!("{name} permit"));
+            let live = live_keys(k);
+            for key in live {
+                if x.and_then(|v| v.get(*key)) != y.and_then(|v| v.get(*key)) {
+                    applied.push(format!("{name} {key}"));
+                }
             }
             let (mut x, mut y) = (x.cloned(), y.cloned());
             for v in [&mut x, &mut y].into_iter().flatten() {
                 if let Some(o) = v.as_object_mut() {
-                    o.remove("permit");
+                    for key in live {
+                        o.remove(*key);
+                    }
                 }
             }
             if x != y {
@@ -300,12 +326,14 @@ fn effective(startup: &Config, loaded: &Config) -> serde_json::Value {
         };
     }
     for k in LISTENERS {
-        let permit = new.get(*k).and_then(|v| v.get("permit")).cloned();
-        if let Some(o) = out.get_mut(*k).and_then(|v| v.as_object_mut()) {
-            match permit {
-                Some(p) => o.insert("permit".into(), p),
-                None => o.remove("permit"),
-            };
+        for key in live_keys(k) {
+            let value = new.get(*k).and_then(|v| v.get(*key)).cloned();
+            if let Some(o) = out.get_mut(*k).and_then(|v| v.as_object_mut()) {
+                match value {
+                    Some(p) => o.insert((*key).into(), p),
+                    None => o.remove(*key),
+                };
+            }
         }
     }
     serde_json::Value::Object(out)
@@ -408,5 +436,66 @@ mod tests {
         let moved = cfg("[telnet]\nlisten = [\"0.0.0.0:2323\"]\n");
         assert_eq!(diff(&old, &s, &moved, &s).1, ["[telnet]"], "a new port needs a restart");
         assert_eq!(diff(&old, &s, &old, &s), (vec![], vec![]));
+    }
+
+    /// `[web] public_station` is live, as `permit` is: a reload turns the
+    /// station page on and off for every web listener, while a new port
+    /// still waits for a restart; status's effective config says so.
+    #[test]
+    fn the_public_station_page_follows_a_reload() {
+        let s = Secrets::default();
+        let old = cfg("[web]\nlisten = [\"127.0.0.1:8000\"]\n");
+        let on = cfg("[web]\nlisten = [\"127.0.0.1:8000\"]\npublic_station = true\n");
+        assert_eq!(diff(&old, &s, &on, &s), (vec!["[web] public_station".to_string()], vec![]));
+        let moved = cfg("[web]\nlisten = [\"127.0.0.1:8001\"]\npublic_station = true\n");
+        assert_eq!(
+            diff(&old, &s, &moved, &s),
+            (vec!["[web] public_station".to_string()], vec!["[web]".to_string()])
+        );
+        let e = effective(&old, &moved);
+        assert_eq!(e["web"]["public_station"], serde_json::json!(true));
+        assert_eq!(e["web"]["listen"], serde_json::json!(["127.0.0.1:8000"]), "the port waits");
+
+        // Through a reload of the file.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bbs.toml");
+        let write = |public: bool| {
+            std::fs::write(
+                &path,
+                format!(
+                    "[station]\ncallsign = 'Q1ABC'\nisolated = true\n[paths]\ndata_dir = '.'\n\
+                     [web]\nlisten = ['127.0.0.1:8000']\npublic_station = {public}\n"
+                ),
+            )
+            .unwrap();
+        };
+        write(false);
+        let loaded = ferrite_config::load(&path).unwrap();
+        let routes = Routes::default();
+        let forward = Live::new(ForwardSettings::initial(&loaded.config, &loaded.secrets, &routes));
+        let registry = Arc::new(crate::registry::Registry::new("t".into(), &loaded.config));
+        let public = Live::new(loaded.config.web.public_station);
+        let reloader = Reloader::new(
+            path.clone(),
+            loaded.config.clone(),
+            loaded.secrets.clone(),
+            Live::new(routes),
+            Live::new(loaded.config.mailbox.clone()),
+            Live::new(None),
+            Live::new(session_limit(&loaded.config)),
+            forward,
+            Live::new(loaded.config.expire.clone()),
+            Vec::new(),
+            registry,
+        )
+        .with_public_station(public.clone());
+        assert!(!*public.get());
+        write(true);
+        let said = reloader.reload().unwrap();
+        assert!(*public.get(), "on after the reload");
+        assert!(said.contains("[web] public_station"), "{said}");
+        write(false);
+        reloader.reload().unwrap();
+        assert!(!*public.get(), "and off again");
     }
 }

@@ -115,6 +115,7 @@ pub(crate) const THEME_COOKIE: &str = "ferrite_theme";
 /// Where a page belongs in the navigation, to mark it current.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Nav {
+    Station,
     Overview,
     Partners,
     Sessions,
@@ -188,8 +189,11 @@ const MARK: &str = "<svg viewBox=\"0 0 24 24\" aria-hidden=\"true\" fill=\"none\
 /// A link in the navigation: its label, where it goes, and which it is.
 type Link = (&'static str, String, Nav);
 
-fn nav_groups(who: Option<&Login>) -> Vec<(&'static str, Vec<Link>)> {
-    let Some(l) = who else { return Vec::new() };
+fn nav_groups(web: &Web, who: Option<&Login>) -> Vec<(&'static str, Vec<Link>)> {
+    let station = ("Station", vec![("Station", "/station".to_string(), Nav::Station)]);
+    let Some(l) = who else {
+        return if *web.public_station.get() { vec![station] } else { Vec::new() };
+    };
     let mut mail = vec![
         ("Areas", "/".to_string(), Nav::Areas),
         ("My mail", format!("/area/{}", seg(&l.login.to_ascii_lowercase())), Nav::MyMail),
@@ -199,7 +203,7 @@ fn nav_groups(who: Option<&Login>) -> Vec<(&'static str, Vec<Link>)> {
     if l.can_send {
         mail.push(("Send", "/post".to_string(), Nav::Send));
     }
-    let mut groups = vec![("Mail", mail)];
+    let mut groups = vec![("Mail", mail), station];
     groups.push(("Account", vec![("Settings", "/settings".to_string(), Nav::Settings)]));
     if l.sysop {
         groups.push((
@@ -217,9 +221,9 @@ fn nav_groups(who: Option<&Login>) -> Vec<(&'static str, Vec<Link>)> {
     groups
 }
 
-fn nav_html(who: Option<&Login>, current: Nav) -> String {
+fn nav_html(web: &Web, who: Option<&Login>, current: Nav) -> String {
     let mut out = String::new();
-    for (heading, links) in nav_groups(who) {
+    for (heading, links) in nav_groups(web, who) {
         let _ = write!(out, "<div class=\"nav-group\"><h2>{heading}</h2>");
         for (label, href, which) in links {
             let here = if which == current { " aria-current=\"page\"" } else { "" };
@@ -292,7 +296,7 @@ pub(crate) fn render(web: &Web, who: Option<&Login>, p: &Page<'_>, body: &str) -
         "<a class=\"brand\" href=\"/\">{MARK}<span>{} <small>BBS</small></span></a>",
         esc(&own)
     );
-    let nav = nav_html(who, p.nav);
+    let nav = nav_html(web, who, p.nav);
     let account = account_html(who);
     let mut head = String::new();
     if !p.crumbs.is_empty() {
@@ -355,11 +359,16 @@ pub(crate) fn login(web: &Web, message: &str) -> Html<String> {
          autocapitalize=\"characters\" spellcheck=\"false\" required autofocus></label>\
          <label class=\"field\"><span>Password</span><input name=\"password\" type=\"password\" \
          autocomplete=\"current-password\" required></label>\
-         <button class=\"primary\">Log in</button></form></div>{theme}</main></body></html>",
+         <button class=\"primary\">Log in</button></form>{station}</div>{theme}</main></body></html>",
         own = esc(&own),
         css = *CSS_VERSION,
         icon = *ICON_VERSION,
         theme = theme_form(),
+        station = if *web.public_station.get() {
+            "<p class=\"login-links\"><a href=\"/station\">The station page</a></p>"
+        } else {
+            ""
+        },
     ))
 }
 
