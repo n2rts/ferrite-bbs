@@ -585,9 +585,21 @@ pub async fn run_until(
                 "status": if s.ready { "ok" } else if failed || store != "ok" { "degraded" } else { "starting" },
                 "ready": s.ready,
                 "store": store,
-                "version": s.version,
                 "uptime_seconds": s.uptime_seconds,
-                "listeners": s.listeners,
+                "listeners": s
+                    .listeners
+                    .iter()
+                    .map(|l| {
+                        let state = match l.state {
+                            registry::ListenerState::Starting => "starting",
+                            registry::ListenerState::Listening => "listening",
+                            registry::ListenerState::Stopped => "stopped",
+                            registry::ListenerState::Failed { .. } => "failed",
+                            registry::ListenerState::Unknown => "unknown",
+                        };
+                        serde_json::json!({ "name": l.name, "transport": l.transport, "state": state })
+                    })
+                    .collect::<Vec<_>>(),
                 "sessions": s.sessions.len(),
                 "stopped_workers": s.stopped_workers,
             })

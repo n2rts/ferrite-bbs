@@ -4,9 +4,12 @@
 //! sysops: the hold queue, accounts and roles, and the forward queue. Plus
 //! `/health` for monitoring, and an Atom feed per area at `/feed/{area}`.
 //!
-//! Server-rendered HTML with no scripts. Everything shown is escaped. Sessions
-//! are a random token in an `HttpOnly`, `SameSite=Strict` cookie. Accounts and
-//! passwords are the BBS's. Feed readers can't use the login form, so feeds
+//! Server-rendered HTML, one stylesheet of its own (`static/app.css`), and
+//! no inline styles or scripts: every response carries a Content-Security-
+//! Policy that allows neither (`ui.rs`). Everything shown is escaped.
+//! Sessions are a random token in an `HttpOnly`, `SameSite=Strict` cookie;
+//! the viewer's theme is a cookie of its own. Accounts and passwords are
+//! the BBS's. Feed readers can't use the login form, so feeds
 //! also take HTTP Basic authentication: serve them over HTTPS (`listen_tls`)
 //! when they leave 44net.
 
@@ -17,19 +20,20 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::Router;
-use axum::extract::{ConnectInfo, Form, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, Form, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use ferrite_config::Cidr;
-use ferrite_core::MessageType;
-use ferrite_mailbox::{Context, Post};
+use ferrite_mailbox::Context;
 use ferrite_store::{AreaKind, ListEntry};
 use serde::Deserialize;
 
 mod account;
+mod mail;
 mod sysop;
+mod ui;
 
 const SESSION_COOKIE: &str = "ferrite_session";
 const SESSION_LIFETIME: Duration = Duration::from_secs(12 * 3600);
@@ -106,18 +110,18 @@ impl Web {
 
     pub fn router(self) -> Router {
         Router::new()
-            .route("/", get(home))
+            .route("/", get(mail::home))
             .route("/login", post(login))
             .route("/logout", post(logout))
-            .route("/area/{name}", get(area))
-            .route("/area/{name}/read", post(read_all))
-            .route("/area/{name}/{uid}", get(read))
-            .route("/area/{name}/{uid}/kill", post(kill))
-            .route("/search", get(search))
-            .route("/post", get(post_form).post(post_submit))
-            .route("/sent", get(sent_list))
-            .route("/sent/{id}", get(sent_one))
-            .route("/sent/{id}/withdraw", post(sent_withdraw))
+            .route("/area/{name}", get(mail::area))
+            .route("/area/{name}/read", post(mail::read_all))
+            .route("/area/{name}/{uid}", get(mail::read))
+            .route("/area/{name}/{uid}/kill", post(mail::kill))
+            .route("/search", get(mail::search))
+            .route("/post", get(mail::post_form).post(mail::post_submit))
+            .route("/sent", get(mail::sent_list))
+            .route("/sent/{id}", get(mail::sent_one))
+            .route("/sent/{id}/withdraw", post(mail::sent_withdraw))
             .route("/settings", get(account::settings))
             .route("/settings/profile", post(account::profile))
             .route("/settings/password", post(account::password))
@@ -131,9 +135,11 @@ impl Web {
             .route("/sysop/queue", get(sysop::queue))
             .route("/sysop/queue/{id}", get(sysop::queued))
             .route("/feed/{name}", get(feed))
-            .route("/sysop/held", get(held))
-            .route("/sysop/held", post(held_action))
+            .route("/sysop/held", get(sysop::held))
+            .route("/sysop/held", post(sysop::held_action))
             .route("/health", get(health))
+            .route("/static/{name}", get(static_file))
+            .route("/theme", post(set_theme))
             .layer(middleware::from_fn_with_state(self.clone(), access))
             .with_state(self)
     }
@@ -473,7 +479,10 @@ async fn access(
     next: Next,
 ) -> Response {
     if !ferrite_config::permits(&web.permit.get(), peer.ip()) {
-        return (StatusCode::FORBIDDEN, "not permitted from this network").into_response();
+        let mut refused =
+            (StatusCode::FORBIDDEN, "not permitted from this network").into_response();
+        ui::security_headers(refused.headers_mut());
+        return refused;
     }
     // One request's lines share a span (axum runs each connection in a
     // task of its own, out of reach of one per connection).
@@ -481,7 +490,69 @@ async fn access(
     let https = req.extensions().get::<Https>().is_some_and(|h| h.0);
     let span =
         ferrite_mailbox::connection_span(if https { "https" } else { "http" }, &peer.to_string());
-    next.run(req).instrument(span).await
+    // The theme to draw the page in, and where the theme form comes back
+    // to: this page, if it can be fetched again (a form's result can't).
+    let cx = ui::RequestCx {
+        theme: cookie(req.headers(), ui::THEME_COOKIE)
+            .and_then(|t| ui::Theme::parse(&t))
+            .unwrap_or_default(),
+        path: match req.method() {
+            &axum::http::Method::GET => {
+                req.uri().path_and_query().map_or("/", |p| p.as_str()).to_string()
+            }
+            _ => "/".to_string(),
+        },
+    };
+    let mut resp = ui::REQUEST.scope(cx, next.run(req)).instrument(span).await;
+    ui::security_headers(resp.headers_mut());
+    resp
+}
+
+/// The stylesheet and the icon.
+async fn static_file(Path(name): Path<String>) -> Response {
+    ui::asset(&name)
+}
+
+#[derive(Deserialize)]
+struct ThemeForm {
+    theme: String,
+    #[serde(default)]
+    back: String,
+}
+
+/// Sets the viewer's theme (a cookie; `auto` clears it), then goes back to
+/// the page it was chosen on.
+async fn set_theme(Form(f): Form<ThemeForm>) -> Response {
+    let Some(theme) = ui::Theme::parse(&f.theme) else {
+        return (StatusCode::BAD_REQUEST, "no such theme").into_response();
+    };
+    // Lax, not Strict: a link from elsewhere still shows the chosen theme,
+    // and it grants nothing.
+    let cookie = match theme {
+        ui::Theme::Auto => {
+            format!("{}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax", ui::THEME_COOKIE)
+        }
+        t => format!(
+            "{}={}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax",
+            ui::THEME_COOKIE,
+            t.as_str()
+        ),
+    };
+    let mut resp = Redirect::to(local_path(&f.back)).into_response();
+    if let Ok(v) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    resp
+}
+
+/// `back` if it's a path on this server, else the home page: a form's
+/// return address can't send anyone elsewhere.
+fn local_path(back: &str) -> &str {
+    let local = back.starts_with('/')
+        && !back.starts_with("//")
+        && !back.contains('\\')
+        && back.bytes().all(|b| b.is_ascii_graphic());
+    if local { back } else { "/" }
 }
 
 fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -525,90 +596,8 @@ fn seg(s: &str) -> String {
         .collect()
 }
 
-fn page(web: &Web, title: &str, who: Option<&Login>, body: &str) -> Html<String> {
-    let own = web.mailbox.station.callsign.base().to_string();
-    let mut nav = String::new();
-    if let Some(l) = who {
-        let _ = write!(
-            nav,
-            "<a href=\"/\">Areas</a> · <a href=\"/area/{}\">My mail</a>",
-            seg(&l.login.to_ascii_lowercase())
-        );
-        nav.push_str(" · <a href=\"/sent\">Sent</a> · <a href=\"/search\">Search</a>");
-        if l.can_send {
-            nav.push_str(" · <a href=\"/post\">Send</a>");
-        }
-        nav.push_str(" · <a href=\"/settings\">Settings</a>");
-        if l.sysop {
-            nav.push_str(
-                " · <a href=\"/sysop/held\">Hold queue</a> · <a href=\"/sysop/users\">Users</a> \
-                 · <a href=\"/sysop/queue\">Forward queue</a>",
-            );
-        }
-        let _ = write!(
-            nav,
-            " · {} <form method=\"post\" action=\"/logout\" style=\"display:inline\"><button>Log out</button></form>",
-            esc(&l.login)
-        );
-    }
-    Html(format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{} - {}</title>\
-         <style>body{{font-family:sans-serif;max-width:60em;margin:1em auto;padding:0 1em}}\
-         table{{border-collapse:collapse}}td,th{{padding:.2em .6em;text-align:left}}\
-         pre{{white-space:pre-wrap;background:#f4f4f4;padding:1em}}\
-         tr:nth-child(even){{background:#f8f8f8}}.notice{{background:#eef6ee;padding:.5em}}\
-         .actions form{{display:inline;margin-right:.5em}}</style></head>\
-         <body><header><strong>{} BBS</strong> {nav}</header><hr><h1>{}</h1>{body}</body></html>",
-        esc(title),
-        esc(&own),
-        esc(&own),
-        esc(title)
-    ))
-}
-
 fn login_page(web: &Web, message: &str) -> Response {
-    let body = format!(
-        "{}<form method=\"post\" action=\"/login\"><p><label>Callsign <input name=\"login\" autofocus></label></p>\
-         <p><label>Password <input name=\"password\" type=\"password\"></label></p><p><button>Log in</button></p></form>",
-        if message.is_empty() {
-            String::new()
-        } else {
-            format!("<p><strong>{}</strong></p>", esc(message))
-        }
-    );
-    page(web, "Log in", None, &body).into_response()
-}
-
-async fn home(State(web): State<Web>, headers: HeaderMap) -> Response {
-    let Some(me) = web.session(&headers).await else { return login_page(&web, "") };
-    let uid = me.user_id;
-    let areas = match web.read_store(move |s| s.areas(uid)).await {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    let mut body = String::from(
-        "<table><tr><th>Area</th><th>Messages</th><th>New</th><th>Description</th></tr>",
-    );
-    let mine = me.login.to_ascii_lowercase();
-    for a in areas {
-        let visible = me.sysop
-            || (a.kind == AreaKind::Public && !me.no_read && (a.listed || a.messages > 0))
-            || a.name == mine;
-        if !visible {
-            continue;
-        }
-        let _ = write!(
-            body,
-            "<tr><td><a href=\"/area/{}\">{}</a></td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            seg(&a.name),
-            esc(&a.name),
-            a.messages,
-            a.unread,
-            esc(a.description.as_deref().unwrap_or(""))
-        );
-    }
-    body.push_str("</table>");
-    page(&web, "Areas", Some(&me), &body).into_response()
+    ui::login(web, message).into_response()
 }
 
 #[derive(Deserialize)]
@@ -815,758 +804,6 @@ async fn readable(web: &Web, me: &Login, name: &str) -> Result<Option<i64>, Resp
     Ok(found
         .filter(|(_, kind)| me.sysop || mine || (*kind == AreaKind::Public && !me.no_read))
         .map(|(id, _)| id))
-}
-
-/// Messages per page of an area listing.
-const PAGE: usize = 100;
-
-#[derive(Deserialize, Default)]
-struct ListQuery {
-    #[serde(default)]
-    page: Option<usize>,
-    /// Filter: subject, from, or to containing this.
-    #[serde(default)]
-    q: Option<String>,
-}
-
-/// One row of a message table; `area` is shown when listing several areas.
-fn row(out: &mut String, area_name: &str, e: &ListEntry, show_area: bool) {
-    let _ = write!(
-        out,
-        "<tr><td>{}</td>{}<td>{}{}</td><td>{}</td><td>{}</td><td>{}</td><td><a href=\"/area/{}/{}\">{}</a></td></tr>",
-        e.uid,
-        if show_area {
-            format!("<td><a href=\"/area/{}\">{}</a></td>", seg(area_name), esc(area_name))
-        } else {
-            String::new()
-        },
-        if e.read { "" } else { "<strong>new</strong> " },
-        e.held.as_ref().map(|h| format!("held: {}", esc(h))).unwrap_or_default(),
-        esc(e.from_addr.as_deref().unwrap_or("")),
-        esc(e.to_addr.as_deref().unwrap_or("")),
-        date(e),
-        seg(area_name),
-        e.uid,
-        esc(e.subject.as_deref().filter(|s| !s.is_empty()).unwrap_or("(no subject)"))
-    );
-}
-
-async fn area(
-    State(web): State<Web>,
-    headers: HeaderMap,
-    Path(name): Path<String>,
-    Query(q): Query<ListQuery>,
-) -> Response {
-    let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
-    let name = name.to_ascii_lowercase();
-    let id = match readable(&web, &me, &name).await {
-        Ok(Some(id)) => id,
-        Ok(None) => {
-            let body = if name.eq_ignore_ascii_case(&me.login) {
-                "<p>No mail yet.</p>"
-            } else {
-                "<p>No such area.</p>"
-            };
-            return page(&web, &name, Some(&me), body).into_response();
-        }
-        Err(r) => return r,
-    };
-    let (uid, sysop) = (me.user_id, me.sysop);
-    let filter = q.q.as_deref().map(str::trim).filter(|f| !f.is_empty());
-    // Visibility, the filter, and the page are applied in the database: only
-    // one page is read, however big the area (F96).
-    let wanted = q.page.unwrap_or(1).max(1);
-    let f = filter.map(String::from);
-    let listing = web
-        .read_store(move |s| {
-            let page = |n: usize| {
-                s.list_area_page(id, uid, sysop, f.as_deref(), ((n - 1) * PAGE) as i64, PAGE as i64)
-            };
-            let first = page(wanted)?;
-            let pages = (first.total as usize).div_ceil(PAGE).max(1);
-            // Past the end: the last page.
-            if wanted > pages { Ok((page(pages)?, pages)) } else { Ok((first, pages)) }
-        })
-        .await;
-    let (listing, pages) = match listing {
-        Ok(l) => l,
-        Err(r) => return r,
-    };
-    let page_no = wanted.min(pages);
-    let unread = listing.unread;
-    let list = listing.entries;
-
-    let mut body = format!(
-        "<div class=\"actions\"><form method=\"get\" action=\"/area/{0}\"><input name=\"q\" value=\"{1}\" \
-         placeholder=\"subject, from, or to\"> <button>Filter</button></form>\
-         <a href=\"/feed/{0}\">Atom feed</a>",
-        seg(&name),
-        esc(filter.unwrap_or(""))
-    );
-    if unread > 0 {
-        let _ = write!(
-            body,
-            " <form method=\"post\" action=\"/area/{}/read\"><button>Mark all read</button></form>",
-            seg(&name)
-        );
-    }
-    body.push_str("</div>");
-    if list.is_empty() {
-        body.push_str(if filter.is_some() {
-            "<p>Nothing matches.</p>"
-        } else {
-            "<p>No messages.</p>"
-        });
-        return page(&web, &name, Some(&me), &body).into_response();
-    }
-    body.push_str(
-        "<table><tr><th>#</th><th></th><th>From</th><th>To</th><th>Date</th><th>Subject</th></tr>",
-    );
-    for e in &list {
-        row(&mut body, &name, e, false);
-    }
-    body.push_str("</table>");
-    if pages > 1 {
-        let qs = filter.map(|f| format!("&amp;q={}", seg(f))).unwrap_or_default();
-        body.push_str("<p>Page ");
-        for p in 1..=pages {
-            if p == page_no {
-                let _ = write!(body, "<strong>{p}</strong> ");
-            } else {
-                let _ = write!(body, "<a href=\"/area/{}?page={p}{qs}\">{p}</a> ", seg(&name));
-            }
-        }
-        body.push_str("</p>");
-    }
-    page(&web, &name, Some(&me), &body).into_response()
-}
-
-async fn read_all(
-    State(web): State<Web>,
-    headers: HeaderMap,
-    Path(name): Path<String>,
-) -> Response {
-    let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
-    let id = match readable(&web, &me, &name).await {
-        Ok(Some(id)) => id,
-        Ok(None) => return (StatusCode::NOT_FOUND, "no such area").into_response(),
-        Err(r) => return r,
-    };
-    // What this user sees: held messages are hidden from all but sysops, and
-    // stay unread until they can be seen (F35).
-    let (uid, held_too) = (me.user_id, me.sysop);
-    match web.store(move |s| s.transaction(|tx| tx.mark_visible_read(uid, id, held_too))).await {
-        Ok(_) => {
-            Redirect::to(&format!("/area/{}", seg(&name.to_ascii_lowercase()))).into_response()
-        }
-        Err(r) => r,
-    }
-}
-
-#[derive(Deserialize)]
-struct SearchQuery {
-    #[serde(default)]
-    q: String,
-}
-
-/// The most results a search shows.
-const SEARCH_LIMIT: usize = 200;
-
-async fn search(
-    State(web): State<Web>,
-    headers: HeaderMap,
-    Query(q): Query<SearchQuery>,
-) -> Response {
-    let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
-    let text = q.q.trim().to_string();
-    let mut body = format!(
-        "<form method=\"get\" action=\"/search\"><input name=\"q\" value=\"{}\" size=\"40\" autofocus \
-         placeholder=\"subject, from, or to\"> <button>Search</button></form>",
-        esc(&text)
-    );
-    if text.is_empty() {
-        return page(&web, "Search", Some(&me), &body).into_response();
-    }
-    let (uid, sysop, no_read, mine) =
-        (me.user_id, me.sysop, me.no_read, me.login.to_ascii_lowercase());
-    let t = text.clone();
-    // The newest matches only, chosen and counted in the database (F96).
-    let found = web
-        .read_store(move |s| {
-            let areas = s.areas(uid)?;
-            let visible: Vec<i64> = areas
-                .iter()
-                .filter(|a| sysop || a.name == mine || (a.kind == AreaKind::Public && !no_read))
-                .map(|a| a.id)
-                .collect();
-            let (hits, total) = s.search(uid, &visible, sysop, &t, SEARCH_LIMIT as i64)?;
-            let named = hits
-                .into_iter()
-                .map(|(area, e)| {
-                    let name = areas.iter().find(|a| a.id == area).map(|a| a.name.clone());
-                    (name.unwrap_or_default(), e)
-                })
-                .collect::<Vec<_>>();
-            Ok((named, total))
-        })
-        .await;
-    let (hits, total) = match found {
-        Ok(h) => h,
-        Err(r) => return r,
-    };
-    let _ = write!(
-        body,
-        "<p>{total} found{}.</p>",
-        if total as usize > SEARCH_LIMIT {
-            format!(", the newest {SEARCH_LIMIT} shown")
-        } else {
-            String::new()
-        }
-    );
-    if !hits.is_empty() {
-        body.push_str(
-            "<table><tr><th>#</th><th>Area</th><th></th><th>From</th><th>To</th><th>Date</th><th>Subject</th></tr>",
-        );
-        for (area, e) in hits.iter().take(SEARCH_LIMIT) {
-            row(&mut body, area, e, true);
-        }
-        body.push_str("</table>");
-    }
-    page(&web, "Search", Some(&me), &body).into_response()
-}
-
-fn date(e: &ListEntry) -> String {
-    e.date_sent
-        .or(e.received_at)
-        .and_then(|s| jiff::Timestamp::from_second(s).ok())
-        .map(|t| t.strftime("%Y-%m-%d %H:%M").to_string())
-        .unwrap_or_default()
-}
-
-/// Whether `me` may kill a message in `area` from `from`, as at the BBS.
-fn may_kill(me: &Login, area: &str, from: Option<&str>) -> bool {
-    me.sysop
-        || area.eq_ignore_ascii_case(&me.login)
-        || ferrite_mailbox::access::sender(from) == me.login.to_ascii_lowercase()
-}
-
-async fn read(
-    State(web): State<Web>,
-    headers: HeaderMap,
-    Path((name, n)): Path<(String, i64)>,
-) -> Response {
-    let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
-    let name = name.to_ascii_lowercase();
-    let id = match readable(&web, &me, &name).await {
-        Ok(Some(id)) => id,
-        Ok(None) => return (StatusCode::NOT_FOUND, "no such area").into_response(),
-        Err(r) => return r,
-    };
-    let (uid, sysop) = (me.user_id, me.sysop);
-    let got = match web
-        .read_store(move |s| {
-            let m = s.read_message(id, n, uid)?;
-            // Neighbors, for previous and next links.
-            let list: Vec<i64> = s
-                .list_area(id, uid)?
-                .into_iter()
-                .filter(|e| e.held.is_none() || sysop)
-                .map(|e| e.uid)
-                .collect();
-            let pos = list.iter().position(|&u| u == n);
-            let prev = pos.and_then(|p| p.checked_sub(1)).map(|p| list[p]);
-            let next = pos.and_then(|p| list.get(p + 1).copied());
-            Ok((m, prev, next))
-        })
-        .await
-    {
-        Ok(g) => g,
-        Err(r) => return r,
-    };
-    let (got, prev, next) = got;
-    let Some((e, raw)) = got.filter(|(e, _)| e.held.is_none() || me.sysop) else {
-        return (StatusCode::NOT_FOUND, "no such message").into_response();
-    };
-    let _ = web.store(move |s| s.transaction(|tx| tx.mark_read(uid, id, n))).await;
-    let text = ferrite_core::message::decode_text(&raw.raw);
-    // Every action a button, the ones that only go somewhere too (a GET
-    // form), so they look and work alike.
-    let go = |path: String, label: &str| {
-        format!("<form method=\"get\" action=\"{path}\"><button>{label}</button></form>")
-    };
-    let mut actions = String::from("<div class=\"actions\">");
-    if let Some(p) = prev {
-        actions.push_str(&go(format!("/area/{}/{p}", seg(&name)), "&larr; Previous"));
-    }
-    if let Some(x) = next {
-        actions.push_str(&go(format!("/area/{}/{x}", seg(&name)), "Next &rarr;"));
-    }
-    if me.can_send {
-        let subject = e.subject.as_deref().unwrap_or("");
-        let subject = if subject.to_ascii_lowercase().starts_with("re:") {
-            subject.to_string()
-        } else {
-            format!("Re: {subject}")
-        };
-        // A bulletin's reply goes to the same area and distribution; personal
-        // mail goes back to its sender.
-        let (kind, to) = match e.kind {
-            Some('B') => ("B", e.to_addr.clone().unwrap_or_default()),
-            _ => ("P", e.from_addr.clone().unwrap_or_default()),
-        };
-        let _ = write!(
-            actions,
-            "<form method=\"get\" action=\"/post\"><input type=\"hidden\" name=\"kind\" value=\"{kind}\">\
-             <input type=\"hidden\" name=\"to\" value=\"{}\"><input type=\"hidden\" name=\"subject\" value=\"{}\">\
-             <button>Reply</button></form>",
-            esc(&to),
-            esc(&subject)
-        );
-    }
-    // A held message: released here as from the hold queue, then back to
-    // its area.
-    if e.held.is_some() && me.sysop {
-        let _ = write!(
-            actions,
-            "<form method=\"post\" action=\"/sysop/held\"><input type=\"hidden\" name=\"pick\" value=\"{id}:{n}\">\
-             <input type=\"hidden\" name=\"back\" value=\"{}\"><button name=\"action\" value=\"release\">Release</button></form>",
-            esc(&name)
-        );
-    }
-    if may_kill(&me, &name, e.from_addr.as_deref()) {
-        let _ = write!(
-            actions,
-            "<form method=\"post\" action=\"/area/{}/{n}/kill\"><button>Kill</button></form>",
-            seg(&name)
-        );
-    }
-    actions.push_str(&go(format!("/area/{}", seg(&name)), &format!("Back to {}", esc(&name))));
-    actions.push_str("</div>");
-    let body = format!(
-        "{actions}<p>From: {}<br>To: {}<br>Date: {}<br>BID: {}{}</p><pre>{}</pre>",
-        esc(e.from_addr.as_deref().unwrap_or("")),
-        esc(e.to_addr.as_deref().unwrap_or("")),
-        date(&e),
-        esc(e.bid.as_deref().unwrap_or("")),
-        e.held
-            .as_deref()
-            .map(|h| format!("<br><strong>Held: {}</strong>", esc(h)))
-            .unwrap_or_default(),
-        esc(&text),
-    );
-    page(&web, e.subject.as_deref().unwrap_or("(no subject)"), Some(&me), &body).into_response()
-}
-
-async fn kill(
-    State(web): State<Web>,
-    headers: HeaderMap,
-    Path((name, n)): Path<(String, i64)>,
-) -> Response {
-    let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
-    let name = name.to_ascii_lowercase();
-    let id = match readable(&web, &me, &name).await {
-        Ok(Some(id)) => id,
-        Ok(None) => return (StatusCode::NOT_FOUND, "no such area").into_response(),
-        Err(r) => return r,
-    };
-    let uid = me.user_id;
-    let found = match web.read_store(move |s| s.read_message(id, n, uid)).await {
-        Ok(f) => f,
-        Err(r) => return r,
-    };
-    let Some((e, _)) = found.filter(|(e, _)| e.held.is_none() || me.sysop) else {
-        return (StatusCode::NOT_FOUND, "no such message").into_response();
-    };
-    if !may_kill(&me, &name, e.from_addr.as_deref()) {
-        return (StatusCode::FORBIDDEN, "that message isn't yours to kill").into_response();
-    }
-    match web.store(move |s| s.transaction(|tx| tx.kill_withdrawing(id, n))).await {
-        Ok(withdrawn) => {
-            tracing::info!(
-                event = "web.killed", user = %me.login, area = %name, messages = n, "web: killed",
-            );
-            if let Some(w) = withdrawn.filter(|w| !w.is_empty()) {
-                tracing::info!(
-                    event = "web.forward_withdrawn", user = %me.login, message_id = e.message_id,
-                    withdrawn = %ferrite_core::LogList(&w.stopped),
-                    in_flight = %ferrite_core::LogList(&w.in_flight), reason = "kill",
-                    "web: deliveries that hadn't gone taken back",
-                );
-            }
-            Redirect::to(&format!("/area/{}", seg(&name))).into_response()
-        }
-        Err(r) => r,
-    }
-}
-
-/// Whether `me` may see (and stop) message `id` from Sent: one they sent,
-/// or any, for the sysop. Its list entry if they sent it.
-async fn sent_by_me(web: &Web, me: &Login, id: i64) -> Result<Option<ListEntry>, Response> {
-    let (uid, login) = (me.user_id, me.login.clone());
-    let mine = web.read_store(move |s| s.sent_by(uid, &login)).await?;
-    Ok(mine.into_iter().find(|e| e.uid == id))
-}
-
-/// Sent: what this user sent, from anywhere (the web, the BBS, NNTP,
-/// email), newest first, with where each went; as `SENT` at the BBS and
-/// IMAP's Sent folder.
-async fn sent_list(State(web): State<Web>, headers: HeaderMap) -> Response {
-    let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
-    let (uid, login) = (me.user_id, me.login.clone());
-    let got = web
-        .read_store(move |s| {
-            let latest: Vec<ListEntry> =
-                s.sent_by(uid, &login)?.into_iter().rev().take(50).collect();
-            let wheres =
-                latest.iter().map(|e| s.sent_where(e.uid)).collect::<Result<Vec<_>, _>>()?;
-            Ok((latest, wheres))
-        })
-        .await;
-    let (latest, wheres) = match got {
-        Ok(g) => g,
-        Err(r) => return r,
-    };
-    if latest.is_empty() {
-        return page(&web, "Sent", Some(&me), "<p>You haven't sent anything from here.</p>")
-            .into_response();
-    }
-    let mut body = String::from(
-        "<table><tr><th>#</th><th>Date</th><th>To</th><th>Subject</th><th>Where</th></tr>",
-    );
-    for (e, (filed, deliveries)) in latest.iter().zip(&wheres) {
-        let _ = write!(
-            body,
-            "<tr><td><a href=\"/sent/{id}\">{id}</a></td><td>{}</td><td>{}</td>\
-             <td><a href=\"/sent/{id}\">{}</a></td><td>{}</td></tr>",
-            date(e),
-            esc(e.to_addr.as_deref().unwrap_or("")),
-            esc(e.subject.as_deref().unwrap_or("(no subject)")),
-            esc(&ferrite_mailbox::session::sent_where(&me.login, filed, deliveries)),
-            id = e.uid,
-        );
-    }
-    body.push_str("</table>");
-    page(&web, "Sent", Some(&me), &body).into_response()
-}
-
-/// One sent message: where it went, and a button to stop what hasn't gone.
-async fn sent_one(State(web): State<Web>, headers: HeaderMap, Path(id): Path<i64>) -> Response {
-    let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
-    let e = match sent_by_me(&web, &me, id).await {
-        Ok(Some(e)) => e,
-        Ok(None) => {
-            return (StatusCode::NOT_FOUND, "you haven't sent that message").into_response();
-        }
-        Err(r) => return r,
-    };
-    let got = web.read_store(move |s| Ok((s.message_raw(id)?, s.sent_where(id)?))).await;
-    let (raw, (filed, deliveries)) = match got {
-        Ok((Some(raw), w)) => (raw, w),
-        Ok((None, _)) => return (StatusCode::NOT_FOUND, "no such message").into_response(),
-        Err(r) => return r,
-    };
-    let unsent = deliveries
-        .iter()
-        .any(|d| d.in_flight || matches!(d.state.as_str(), "pending" | "deferred" | "held"));
-    let mut actions = String::from("<div class=\"actions\">");
-    if unsent {
-        let _ = write!(
-            actions,
-            "<form method=\"post\" action=\"/sent/{id}/withdraw\"><button>Stop sending</button></form>"
-        );
-    }
-    actions.push_str(
-        "<form method=\"get\" action=\"/sent\"><button>Back to Sent</button></form></div>",
-    );
-    let body = format!(
-        "{actions}<p>To: {}<br>Date: {}<br>BID: {}<br>Where: {}</p><pre>{}</pre>",
-        esc(e.to_addr.as_deref().unwrap_or("")),
-        date(&e),
-        esc(e.bid.as_deref().unwrap_or("")),
-        esc(&ferrite_mailbox::session::sent_where(&me.login, &filed, &deliveries)),
-        esc(&ferrite_core::message::decode_text(ferrite_core::message::body_of(&raw))),
-    );
-    page(&web, e.subject.as_deref().unwrap_or("(no subject)"), Some(&me), &body).into_response()
-}
-
-/// Stop sending: what hasn't gone of a message this user sent is taken
-/// back, as `KS` at the BBS. The sysop may stop anyone's.
-async fn sent_withdraw(
-    State(web): State<Web>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> Response {
-    let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
-    let mine = match sent_by_me(&web, &me, id).await {
-        Ok(found) => found.is_some(),
-        Err(r) => return r,
-    };
-    if !mine && !me.sysop {
-        return (StatusCode::NOT_FOUND, "you haven't sent that message").into_response();
-    }
-    match web.store(move |s| s.transaction(|tx| tx.withdraw_unsent(id))).await {
-        Ok(withdrawn) => {
-            if !withdrawn.is_empty() {
-                tracing::info!(
-                    event = "web.forward_withdrawn", user = %me.login, message_id = id,
-                    withdrawn = %ferrite_core::LogList(&withdrawn.stopped),
-                    in_flight = %ferrite_core::LogList(&withdrawn.in_flight), reason = "stop",
-                    "web: deliveries that hadn't gone taken back",
-                );
-            }
-            Redirect::to(&format!("/sent/{id}")).into_response()
-        }
-        Err(r) => r,
-    }
-}
-
-#[derive(Deserialize, Default)]
-struct Prefill {
-    #[serde(default)]
-    kind: String,
-    #[serde(default)]
-    to: String,
-    #[serde(default)]
-    subject: String,
-}
-
-async fn post_form(
-    State(web): State<Web>,
-    headers: HeaderMap,
-    Query(f): Query<Prefill>,
-) -> Response {
-    let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
-    if !me.can_send {
-        return page(&web, "Send", Some(&me), "<p>This account can't send messages.</p>")
-            .into_response();
-    }
-    let option = |v: &str, label: &str| {
-        let sel = if f.kind.eq_ignore_ascii_case(v) { " selected" } else { "" };
-        format!("<option value=\"{v}\"{sel}>{label}</option>")
-    };
-    let body = format!(
-        "<form method=\"post\" action=\"/post\">\
-         <p><label>Type <select name=\"kind\">{}{}{}</select></label></p>\
-         <p><label>To <input name=\"to\" size=\"40\" value=\"{}\" placeholder=\"q3def@q2xyz or tech@ww\"></label></p>\
-         <p><label>Subject <input name=\"subject\" size=\"60\" value=\"{}\"></label></p>\
-         <p><textarea name=\"body\" rows=\"15\" cols=\"80\"{}></textarea></p><p><button>Send</button></p></form>",
-        option("P", "Personal"),
-        option("B", "Bulletin"),
-        option("T", "NTS traffic"),
-        esc(&f.to),
-        esc(&f.subject),
-        if f.to.is_empty() { "" } else { " autofocus" }
-    );
-    page(&web, "Send a message", Some(&me), &body).into_response()
-}
-
-#[derive(Deserialize)]
-struct PostForm {
-    kind: String,
-    to: String,
-    subject: String,
-    body: String,
-}
-
-async fn post_submit(
-    State(web): State<Web>,
-    headers: HeaderMap,
-    Form(f): Form<PostForm>,
-) -> Response {
-    let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
-    if !me.can_send {
-        return (StatusCode::FORBIDDEN, "this account can't send").into_response();
-    }
-    let Some(kind) = f.kind.chars().next().and_then(MessageType::from_letter) else {
-        return (StatusCode::BAD_REQUEST, "bad type").into_response();
-    };
-    let to = f.to.trim().to_ascii_lowercase();
-    if to.is_empty() {
-        return page(&web, "Send a message", Some(&me), "<p>Who to? Go back and fill in To.</p>")
-            .into_response();
-    }
-    let body: Vec<u8> = f.body.replace("\r\n", "\n").replace('\n', "\r\n").into_bytes();
-    let from = web.mailbox.sender_address(&me.login);
-    // The rules as they are now, at submission (A32.1).
-    let (rules, subject, origin) =
-        (web.mailbox.post_rules(), f.subject, format!("web:{}", me.login));
-    let result = web
-        .mailbox
-        .store
-        .call(move |s| {
-            rules.post(
-                s,
-                &Post {
-                    kind,
-                    to: &to,
-                    from: &from,
-                    subject: &subject,
-                    body: &body,
-                    bid: None,
-                    origin: &origin,
-                    received_from: None,
-                    raw: None,
-                    received: None,
-                    force_hold: None,
-                    date_sent: None,
-                },
-            )
-        })
-        .await;
-    let msg = match result {
-        Ok(Ok(p)) => format!("<p>Message queued, BID {}.</p>", esc(&p.bid)),
-        Ok(Err(e)) => format!("<p>Not sent: {}</p>", esc(&e.to_string())),
-        Err(_) => "<p>Not sent: store unavailable.</p>".into(),
-    };
-    page(&web, "Send a message", Some(&me), &msg).into_response()
-}
-
-#[derive(Deserialize, Default)]
-struct HeldView {
-    /// `all` ticks every box (the pages have no scripts to do it).
-    #[serde(default)]
-    select: String,
-}
-
-async fn held(
-    State(web): State<Web>,
-    headers: HeaderMap,
-    Query(view): Query<HeldView>,
-) -> Response {
-    let Some(me) = web.session(&headers).await.filter(|m| m.sysop) else {
-        return Redirect::to("/").into_response();
-    };
-    let list = match web.read_store(|s| s.held_messages()).await {
-        Ok(l) => l,
-        Err(r) => return r,
-    };
-    if list.is_empty() {
-        return page(&web, "Hold queue", Some(&me), "<p>Nothing is held.</p>").into_response();
-    }
-    let checked = if view.select == "all" { " checked" } else { "" };
-    let mut body = format!(
-        "<form method=\"post\" action=\"/sysop/held\"><p>{} held. \
-         <button formmethod=\"get\" formaction=\"/sysop/held\" name=\"select\" value=\"all\">Select all</button> \
-         <button formmethod=\"get\" formaction=\"/sysop/held\" name=\"select\" value=\"none\">Select none</button> \
-         Then <button name=\"action\" value=\"release\">Release</button> \
-         <button name=\"action\" value=\"kill\">Kill</button></p>\
-         <table><tr><th></th><th>Area</th><th>#</th><th>Reason</th><th>From</th><th>To</th><th>Subject</th></tr>",
-        list.len()
-    );
-    for (area, area_id, e) in &list {
-        let _ = write!(
-            body,
-            "<tr><td><input type=\"checkbox\" name=\"pick\" value=\"{area_id}:{}\"{checked}></td><td>{}</td><td><a href=\"/area/{}/{}\">{}</a></td>\
-             <td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            e.uid,
-            esc(area),
-            seg(area),
-            e.uid,
-            e.uid,
-            esc(e.held.as_deref().unwrap_or("")),
-            esc(e.from_addr.as_deref().unwrap_or("")),
-            esc(e.to_addr.as_deref().unwrap_or("")),
-            esc(e.subject.as_deref().unwrap_or(""))
-        );
-    }
-    body.push_str("</table></form>");
-    page(&web, "Hold queue", Some(&me), &body).into_response()
-}
-
-async fn held_action(State(web): State<Web>, headers: HeaderMap, body: String) -> Response {
-    let Some(me) = web.session(&headers).await.filter(|m| m.sysop) else {
-        return Redirect::to("/").into_response();
-    };
-    // A repeated `pick` field doesn't fit a struct; parse the form by hand.
-    let mut action = String::new();
-    let mut picks = Vec::new();
-    // Where to go after: an area (from the message page), if it's a plain
-    // name, one a form sends as it is; the hold queue otherwise.
-    let mut back = None;
-    for pair in body.split('&') {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        let v = v.replace("%3A", ":").replace("%3a", ":");
-        match k {
-            "action" => action = v,
-            "back" => {
-                back = Some(v.to_ascii_lowercase()).filter(|n| {
-                    !n.is_empty()
-                        && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-                })
-            }
-            "pick" => {
-                if let Some((a, u)) = v.split_once(':')
-                    && let (Ok(a), Ok(u)) = (a.parse::<i64>(), u.parse::<i64>())
-                {
-                    picks.push((a, u));
-                }
-            }
-            _ => {}
-        }
-    }
-    let kill = match action.as_str() {
-        "kill" => true,
-        "release" => false,
-        _ => return (StatusCode::BAD_REQUEST, "unknown action").into_response(),
-    };
-    // What each pick became: (area id, uid, the release, or None if killed),
-    // and the imported messages a release routed (as at the BBS).
-    let rules = web.mailbox.post_rules();
-    let result = web
-        .store(move |s| {
-            if kill {
-                return s
-                    .transaction(|tx| {
-                        let mut done = Vec::new();
-                        for (a, u) in &picks {
-                            if tx.kill(*a, *u)? {
-                                done.push((*a, *u, None));
-                            }
-                        }
-                        Ok(done)
-                    })
-                    .map(|done| (done, Default::default()));
-            }
-            let mut done = Vec::new();
-            let (_, routed) = ferrite_mailbox::deliver::release_and_route(s, &rules, |tx| {
-                let mut released = Vec::new();
-                for (a, u) in &picks {
-                    if let Some(r) = tx.release(*a, *u)? {
-                        done.push((*a, *u, Some(r)));
-                        released.push(r);
-                    }
-                }
-                Ok(released)
-            })?;
-            Ok((done, routed))
-        })
-        .await;
-    match result {
-        Ok((done, routed)) => {
-            ferrite_mailbox::deliver::log_routed(&routed);
-            // Logged once the transaction has committed: all, or none.
-            for (area_id, uid, released) in done {
-                match released {
-                    None => {
-                        tracing::info!(
-                            event = "web.held_message_killed", user = %me.login, area_id, uid,
-                            "web: held message killed",
-                        )
-                    }
-                    Some(r) => tracing::info!(
-                        event = "web.held_message_released", user = %me.login, area_id,
-                        message_id = r.message_id, was_uid = r.was_uid, uid = r.uid,
-                        "web: held message released",
-                    ),
-                }
-            }
-            match back {
-                Some(area) => Redirect::to(&format!("/area/{}", seg(&area))).into_response(),
-                None => Redirect::to("/sysop/held").into_response(),
-            }
-        }
-        Err(r) => r,
-    }
 }
 
 async fn health(State(web): State<Web>) -> Response {

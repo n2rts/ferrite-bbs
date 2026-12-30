@@ -11,6 +11,9 @@ use ferrite_store::{AreaKind, NewMessage, Store, StoreHandle, UserRecord};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+/// The mark on a message the viewer hasn't read.
+const NEW: &str = "<span class=\"badge new\">New</span>";
+
 async fn server() -> (SocketAddr, StoreHandle) {
     let mut store = Store::open_in_memory().unwrap();
     store
@@ -167,6 +170,12 @@ async fn user_and_sysop_pages() {
             && r.contains("name=\"subject\" value=\"Re: Feedline loss\""),
         "{r}"
     );
+    // The body to read; the header folded away under it.
+    assert!(r.contains("<pre class=\"body\">Feedline loss text"), "{r}");
+    assert!(
+        r.contains("<summary>Headers</summary><pre class=\"body section\">From: Q3DEF@Q1ABC"),
+        "{r}"
+    );
     // Every action is a button: no links among them.
     let actions = div(&r, "<div class=\"actions\">");
     assert!(actions.contains("Previous") && actions.contains("Kill"), "{actions}");
@@ -181,10 +190,12 @@ async fn user_and_sysop_pages() {
     let (_, r) = me.get("/post?kind=B&to=TECH%40WW&subject=Re%3A%20x").await;
     assert!(r.contains("value=\"TECH@WW\"") && r.contains("<option value=\"B\" selected>"), "{r}");
 
-    // Mark all read.
+    // Mark all read: what was new isn't.
+    let (_, r) = me.get("/area/tech").await;
+    assert!(r.contains(NEW), "{r}");
     assert_eq!(me.post("/area/tech/read", "").await.0, 303);
     let (_, r) = me.get("/area/tech").await;
-    assert!(!r.contains("<strong>new</strong>") && !r.contains("Mark all read"), "{r}");
+    assert!(!r.contains(NEW) && !r.contains("Mark all read"), "{r}");
 
     // Settings.
     assert_eq!(me.post("/settings/profile", "name=Pat&home_bbs=q2xyz.%23nj.usa.noam").await.0, 303);
@@ -249,6 +260,11 @@ async fn user_and_sysop_pages() {
     assert_eq!(op.post("/sysop/users", "login=q3def&roles=user%2Cno-send").await.0, 303);
     let (_, r) = me.get("/post").await;
     assert!(r.contains("can't send"), "{r}");
+    let (_, r) = me.get("/").await;
+    assert!(
+        !r.contains("href=\"/post\"") && !r.contains("action=\"/post\""),
+        "no Send offered: {r}"
+    );
     let roles = store.call(|s| s.user_by_login("Q3DEF")).await.unwrap().unwrap().unwrap().roles;
     assert_eq!(roles, "user,no-send");
     let (_, r) = op.get("/sysop/queue").await;
@@ -423,11 +439,11 @@ async fn mark_all_read_spares_what_was_hidden() {
     assert!(list.contains("Ohms law") && !list.contains("Feedline loss"));
     assert_eq!(me.post("/area/tech/read", "").await.0, 303);
     let (_, list) = me.get("/area/tech").await;
-    assert!(!list.contains("<strong>new</strong>"), "what was shown is read: {list}");
+    assert!(!list.contains(NEW), "what was shown is read: {list}");
     hold(&store, 2, None).await;
     let (_, list) = me.get("/area/tech").await;
     assert!(list.contains("Feedline loss"));
-    assert_eq!(list.matches("<strong>new</strong>").count(), 1, "the released one is new: {list}");
+    assert_eq!(list.matches(NEW).count(), 1, "the released one is new: {list}");
 
     // Released, it was renumbered as new mail: it's message 4 now.
     let op = Http::login(addr, "q1abc").await;
@@ -435,7 +451,7 @@ async fn mark_all_read_spares_what_was_hidden() {
     assert_eq!(op.post("/area/tech/read", "").await.0, 303);
     hold(&store, 4, None).await;
     let (_, list) = op.get("/area/tech").await;
-    assert!(!list.contains("<strong>new</strong>"), "the sysop saw it held: {list}");
+    assert!(!list.contains(NEW), "the sysop saw it held: {list}");
 }
 
 /// F36: a feed entry is the body only, decoded as the web reader decodes it,
@@ -750,4 +766,149 @@ async fn sent_shows_where_mail_went_and_stops_it() {
     assert!(r.contains("withdrawn from Q2XYZ") && !r.contains("Stop sending"), "{r}");
     let queued = store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap();
     assert!(queued.is_empty(), "{queued:?}");
+}
+
+/// Every page carries the security headers, and none has an inline style
+/// or script, which the policy would block: anonymous, a user, a sysop.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_page_carries_the_policy_and_nothing_inline() {
+    let (addr, _store) = server().await;
+    let me = Http::login(addr, "q3def").await;
+    let op = Http::login(addr, "q1abc").await;
+    let anon = Http { addr, cookie: String::new() };
+    let pages: [(&Http, &str, u16); 21] = [
+        (&anon, "/", 200),
+        (&anon, "/feed/tech", 401),
+        (&anon, "/health", 200),
+        (&anon, "/static/app.css", 200),
+        (&me, "/", 200),
+        (&me, "/area/tech", 200),
+        (&me, "/area/tech?q=ohms&page=2", 200),
+        (&me, "/area/tech/1", 200),
+        (&me, "/area/q3def", 200),
+        (&me, "/area/nothing-here", 200),
+        (&me, "/search", 200),
+        (&me, "/search?q=ohms", 200),
+        (&me, "/post", 200),
+        (&me, "/sent", 200),
+        (&me, "/settings", 200),
+        (&me, "/sysop/held", 303),
+        (&op, "/sysop/users", 200),
+        (&op, "/sysop/users/q3def", 200),
+        (&op, "/sysop/queue", 200),
+        (&op, "/sysop/held", 200),
+        (&op, "/area/tech/2", 200),
+    ];
+    for (who, path, want) in pages {
+        let (status, r) = who.get(path).await;
+        assert_eq!(status, want, "{path}: {r}");
+        let lower = r.to_ascii_lowercase();
+        for h in [
+            "content-security-policy: default-src 'none'; style-src 'self'; script-src 'self'; \
+             img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; \
+             base-uri 'none'\r\n",
+            "x-content-type-options: nosniff",
+            "referrer-policy: same-origin",
+            "x-frame-options: deny",
+        ] {
+            assert!(lower.contains(h), "{path}: no {h}: {r}");
+        }
+        if lower.contains("content-type: text/html") {
+            for inline in [" style=", "<style", "<script"] {
+                assert!(!lower.contains(inline), "{path}: {inline}: {r}");
+            }
+        }
+    }
+    // Refused by the access list: the headers all the same.
+    let cx = std::sync::Arc::new(Context::new(
+        StoreHandle::spawn(Store::open_in_memory().unwrap()),
+        Arc::new(Routes::parse("t", "").unwrap()),
+        Station { callsign: "Q1ABC".parse().unwrap(), hosts: vec![] },
+        None,
+        Default::default(),
+    ));
+    let web =
+        ferrite_web::Web::new(cx, vec!["10.0.0.0/8".parse().unwrap()], || serde_json::json!({}));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let elsewhere = listener.local_addr().unwrap();
+    tokio::spawn(web.serve(listener));
+    let (status, r) = request(elsewhere, "GET", "/", "", "").await;
+    assert_eq!(status, 403, "{r}");
+    assert!(r.to_ascii_lowercase().contains("content-security-policy: default-src 'none'"), "{r}");
+}
+
+/// The stylesheet and icon are served with their types and a long cache;
+/// pages link them at a URL that changes with their contents.
+#[tokio::test(flavor = "multi_thread")]
+async fn assets_are_served_and_linked_by_content() {
+    let (addr, _store) = server().await;
+    let anon = Http { addr, cookie: String::new() };
+    let (status, css) = anon.get("/static/app.css").await;
+    let lower = css.to_ascii_lowercase();
+    assert_eq!(status, 200);
+    assert!(lower.contains("content-type: text/css; charset=utf-8"), "{css}");
+    assert!(lower.contains("cache-control: public, max-age=31536000, immutable"), "{css}");
+    assert!(css.contains("--sans: system-ui"), "the stylesheet itself");
+    let (status, icon) = anon.get("/static/icon.svg").await;
+    assert_eq!(status, 200);
+    assert!(icon.to_ascii_lowercase().contains("content-type: image/svg+xml"), "{icon}");
+    assert_eq!(anon.get("/static/secret.toml").await.0, 404);
+    let (_, page) = anon.get("/").await;
+    let at = page.find("/static/app.css?v=").expect("the stylesheet's link") + 18;
+    let v = &page[at..at + 12];
+    assert!(v.bytes().all(|b| b.is_ascii_hexdigit()), "a content hash: {v}");
+}
+
+/// The theme: a choice is a cookie, the page is drawn in it, `auto` clears
+/// it, and the form goes back only to a page on this server.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_theme_is_a_cookie_and_comes_back_here() {
+    let (addr, _store) = server().await;
+    let (status, r) =
+        request(addr, "POST", "/theme", "", "theme=dark&back=%2Fsearch%3Fq%3Dx").await;
+    let lower = r.to_ascii_lowercase();
+    assert_eq!(status, 303, "{r}");
+    assert!(lower.contains("location: /search?q=x"), "{r}");
+    assert!(lower.contains("set-cookie: ferrite_theme=dark; path=/; max-age=31536000"), "{r}");
+    let (_, r) = request(addr, "GET", "/", "ferrite_theme=dark", "").await;
+    assert!(r.contains("<html lang=\"en\" data-theme=\"dark\">"), "{r}");
+    assert!(r.contains("value=\"dark\" aria-pressed=\"true\""), "{r}");
+    let (_, r) = request(addr, "GET", "/", "ferrite_theme=nonsense", "").await;
+    assert!(r.contains("<html lang=\"en\">"), "an unknown theme is the default: {r}");
+    let (_, r) = request(addr, "POST", "/theme", "", "theme=auto&back=%2F").await;
+    assert!(
+        r.to_ascii_lowercase().contains("set-cookie: ferrite_theme=; path=/; max-age=0"),
+        "{r}"
+    );
+    for back in
+        ["%2F%2Fevil.example.org%2F", "https%3A%2F%2Fevil.example.org%2F", "%2F%5Cevil.example.org"]
+    {
+        let (_, r) = request(addr, "POST", "/theme", "", &format!("theme=light&back={back}")).await;
+        assert!(r.to_ascii_lowercase().contains("location: /\r\n"), "{back}: {r}");
+    }
+    assert_eq!(request(addr, "POST", "/theme", "", "theme=purple").await.0, 400);
+    // The form on a page comes back to it; on a form's result, home.
+    let me = Http::login(addr, "q3def").await;
+    let (_, r) = me.get("/search?q=ohms").await;
+    assert!(r.contains("name=\"back\" value=\"/search?q=ohms\""), "{r}");
+    let (_, r) = me.post("/post", "kind=P&to=&subject=x&body=y").await;
+    assert!(r.contains("name=\"back\" value=\"/\""), "{r}");
+}
+
+/// The navigation marks where you are, and offers the sysop's pages only
+/// to a sysop.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_navigation_marks_the_current_page() {
+    let (addr, _store) = server().await;
+    let me = Http::login(addr, "q3def").await;
+    let (_, r) = me.get("/search").await;
+    assert_eq!(r.matches("aria-current=\"page\"").count(), 2, "sidebar and menu: {r}");
+    assert!(r.contains("href=\"/search\" aria-current=\"page\""), "{r}");
+    assert!(!r.contains("/sysop/"), "no sysop links for a user: {r}");
+    let (_, r) = me.get("/area/q3def").await;
+    assert!(r.contains("href=\"/area/q3def\" aria-current=\"page\""), "My mail: {r}");
+    let op = Http::login(addr, "q1abc").await;
+    let (_, r) = op.get("/sysop/held").await;
+    assert!(r.contains("href=\"/sysop/held\" aria-current=\"page\""), "{r}");
+    assert!(r.contains("href=\"/sysop/queue\"") && r.contains("href=\"/sysop/users\""), "{r}");
 }

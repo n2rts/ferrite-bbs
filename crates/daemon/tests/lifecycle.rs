@@ -369,6 +369,13 @@ async fn a_failed_listener_means_not_ready() {
     let mut r = BufReader::new(stream);
     while r.read_line(&mut body).await.unwrap() > 0 {}
     assert!(body.contains("\"status\":\"degraded\"") && body.contains("\"ready\":false"), "{body}");
+    // Which listener failed, by name; not where, nor the build.
+    assert!(
+        body.contains("\"state\":\"failed\"") && body.contains("\"name\":\"telnet\""),
+        "{body}"
+    );
+    let port = taken.local_addr().unwrap().port().to_string();
+    assert!(!body.contains(&port) && !body.contains("version"), "{body}");
     d.shut_down().await;
     drop(taken);
 

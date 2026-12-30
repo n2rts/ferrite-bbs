@@ -8,7 +8,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
 
-use crate::{Https, Web, esc, page};
+use crate::ui::{self, Nav, Page};
+use crate::{Https, Web, esc};
 
 /// Outcome codes shown after a change. Fixed texts, so nothing from the
 /// request is reflected into the page.
@@ -72,54 +73,67 @@ pub(crate) async fn settings(
     // go out in this station's updates as the user's own.
     let hint = match (&user.home_bbs, wp.as_deref().and_then(ferrite_mailbox::wp::home_address)) {
         (None, Some(h)) => {
-            format!(" <small>White Pages lists yours as <code>{}</code>.</small>", esc(&h))
+            format!(
+                "<span class=\"hint\">White Pages lists yours as <code>{}</code>.</span>",
+                esc(&h)
+            )
         }
         _ => String::new(),
     };
     let _ = write!(
         body,
-        "<h2>Registration</h2><form method=\"post\" action=\"/settings/profile\">\
-         <p><label>Name <input name=\"name\" value=\"{}\" size=\"30\"></label></p>\
-         <p><label>Home BBS <input name=\"home_bbs\" value=\"{}\" size=\"40\" placeholder=\"Q2XYZ.#NJ.USA.NOAM\"></label>{hint}</p>\
-         <p><label><input type=\"checkbox\" name=\"expert\" value=\"1\"{}> Expert mode at the BBS prompt (short prompts)</label></p>\
-         <p><button>Save</button></p></form>",
+        "<div class=\"grid two\"><section class=\"card\"><h2>Registration</h2>\
+         <form class=\"form\" method=\"post\" action=\"/settings/profile\">\
+         <label class=\"field\"><span>Name</span><input name=\"name\" value=\"{}\" autocomplete=\"name\"></label>\
+         <label class=\"field\"><span>Home BBS</span><input name=\"home_bbs\" value=\"{}\" placeholder=\"Q2XYZ.#NJ.USA.NOAM\" \
+         spellcheck=\"false\">{hint}</label>\
+         <div class=\"checks\"><label><input type=\"checkbox\" name=\"expert\" value=\"1\"{}> Expert mode at the BBS prompt \
+         (short prompts)</label></div>\
+         <div class=\"actions\"><button class=\"primary\">Save</button></div></form></section>",
         esc(user.name.as_deref().unwrap_or("")),
         esc(user.home_bbs.as_deref().unwrap_or("")),
         if user.expert { " checked" } else { "" }
     );
     body.push_str(
-        "<h2>Password</h2><form method=\"post\" action=\"/settings/password\">\
-         <p><label>Current <input type=\"password\" name=\"current\" autocomplete=\"current-password\"></label></p>\
-         <p><label>New <input type=\"password\" name=\"new\" autocomplete=\"new-password\"></label></p>\
-         <p><label>New again <input type=\"password\" name=\"again\" autocomplete=\"new-password\"></label></p>\
-         <p><button>Change password</button></p></form>",
+        "<section class=\"card\"><h2>Password</h2><form class=\"form\" method=\"post\" action=\"/settings/password\">\
+         <label class=\"field\"><span>Current</span><input type=\"password\" name=\"current\" autocomplete=\"current-password\"></label>\
+         <label class=\"field\"><span>New</span><input type=\"password\" name=\"new\" autocomplete=\"new-password\"></label>\
+         <label class=\"field\"><span>New again</span><input type=\"password\" name=\"again\" autocomplete=\"new-password\"></label>\
+         <div class=\"actions\"><button class=\"primary\">Change password</button></div></form></section></div>",
     );
-    body.push_str("<h2>SSH keys</h2>");
+    body.push_str("<section class=\"card section\"><h2>SSH keys</h2>");
     if keys.is_empty() {
-        body.push_str("<p>None yet. With a key you can log in by SSH without a password.</p>");
+        body.push_str(
+            "<p class=\"muted\">None yet. With a key you can log in by SSH without a password.</p>",
+        );
     } else {
-        body.push_str("<table><tr><th>Fingerprint</th><th></th></tr>");
+        body.push_str(
+            "<div class=\"table-wrap\"><table><thead><tr><th>Fingerprint</th><th></th></tr></thead><tbody>",
+        );
         for k in &keys {
             let fp = ferrite_mailbox::auth::ssh_fingerprint(k);
             let _ = write!(
                 body,
-                "<tr><td><code>{}</code></td><td><form method=\"post\" action=\"/settings/keys/remove\">\
-                 <input type=\"hidden\" name=\"key\" value=\"{}\"><button>Remove</button></form></td></tr>",
+                "<tr><td><code>{}</code></td><td class=\"num\"><form method=\"post\" action=\"/settings/keys/remove\">\
+                 <input type=\"hidden\" name=\"key\" value=\"{}\"><button class=\"danger\">Remove</button></form></td></tr>",
                 esc(&fp),
                 esc(k)
             );
         }
-        body.push_str("</table>");
+        body.push_str("</tbody></table></div>");
     }
     body.push_str(
-        "<form method=\"post\" action=\"/settings/keys/add\"><p><label>Add a public key \
-         (the contents of <code>~/.ssh/id_ed25519.pub</code>)<br>\
-         <textarea name=\"key\" rows=\"3\" cols=\"80\"></textarea></label></p><p><button>Add key</button></p></form>",
+        "<form class=\"form section\" method=\"post\" action=\"/settings/keys/add\"><label class=\"field\">\
+         <span>Add a public key</span><textarea name=\"key\" rows=\"3\" cols=\"80\" spellcheck=\"false\"></textarea>\
+         <span class=\"hint\">The contents of <code>~/.ssh/id_ed25519.pub</code>.</span></label>\
+         <div class=\"actions\"><button>Add key</button></div></form></section>",
     );
     if user.is_sysop() {
         body.push_str(&totp_section(&web, &user.login, totp.as_ref(), https));
     }
-    page(&web, "Settings", Some(&me), &body).into_response()
+    let page =
+        Page::new("Settings", Nav::Settings).sub(format!("Your account, {}.", esc(&me.login)));
+    ui::render(&web, Some(&me), &page, &body).into_response()
 }
 
 /// One-time codes, for a sysop: what's set up, a pending setup's QR code
@@ -127,7 +141,7 @@ pub(crate) async fn settings(
 fn totp_section(web: &Web, login: &str, t: Option<&ferrite_store::Totp>, https: bool) -> String {
     use ferrite_mailbox::totp;
     let mut s = String::from(
-        "<h2 id=\"totp\">One-time codes</h2><p>For sysop commands over radio, where a \
+        "<section class=\"card section\"><h2 id=\"totp\">One-time codes</h2><p>For sysop commands over radio, where a \
          callsign is all there is: at the BBS prompt, <code>SYSOP</code> and the code an \
          authenticator app shows unlock them for that session.</p>",
     );
@@ -172,9 +186,10 @@ fn totp_section(web: &Web, login: &str, t: Option<&ferrite_store::Totp>, https: 
         s.push_str(
             "<form method=\"post\" action=\"/settings/totp/remove\"><p><label>Password \
              <input type=\"password\" name=\"password\" autocomplete=\"current-password\"></label> \
-             <button>Remove</button></p></form>",
+             <button class=\"danger\">Remove</button></p></form>",
         );
     }
+    s.push_str("</section>");
     s
 }
 

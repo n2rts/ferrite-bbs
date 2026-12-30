@@ -1,5 +1,5 @@
-//! Sysop pages beyond the hold queue: accounts and their roles, and the
-//! forwarding queue.
+//! Sysop pages: accounts and their roles, the forwarding queue, and the
+//! hold queue.
 
 use std::fmt::Write as _;
 
@@ -8,7 +8,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
 
-use crate::{Web, esc, page, seg};
+use crate::ui::{self, Nav, Page};
+use crate::{Web, esc, seg};
 
 /// The roles an account can have, as `ferrite-bbs user roles` takes them.
 use ferrite_mailbox::auth::ROLES;
@@ -23,7 +24,7 @@ pub(crate) async fn users(State(web): State<Web>, headers: HeaderMap) -> Respons
     };
     let mut body = format!(
         "<p>{} accounts. Roles: {}. A login opens its account: name, home BBS, email, and the \
-         rest. New accounts: <code>ferrite-bbs user add</code>.</p><table><tr><th>Login</th>\
+         rest. New accounts: <code>ferrite-bbs user add</code>.</p><div class=\"card flush section\"><div class=\"table-wrap\"><table><tr><th>Login</th>\
          <th>Name</th><th>Home BBS</th><th>Last login</th><th>Roles</th></tr>",
         users.len(),
         ROLES.join(", ")
@@ -48,14 +49,14 @@ pub(crate) async fn users(State(web): State<Web>, headers: HeaderMap) -> Respons
             esc(&u.roles)
         );
     }
-    body.push_str("</table><dl>");
+    body.push_str("</table></div></div><dl class=\"roles section\">");
     for (role, meaning) in ferrite_mailbox::auth::ROLE_MEANINGS {
         let _ = write!(body, "<dt>{role}</dt><dd>{meaning}</dd>");
     }
     body.push_str(
         "</dl><p>A change applies to the account's open sessions at their next command, on every interface; a disabled account's sessions end there.</p>",
     );
-    page(&web, "Users", Some(&me), &body).into_response()
+    ui::render(&web, Some(&me), &Page::new("Users", Nav::Users), &body).into_response()
 }
 
 #[derive(Deserialize)]
@@ -76,16 +77,18 @@ pub(crate) async fn set_roles(
     let roles = match ferrite_mailbox::auth::parse_roles(&f.roles) {
         Ok(r) => r,
         Err(e) => {
-            let body = format!("<p>Not changed: {}.</p>", esc(&e));
-            return (StatusCode::BAD_REQUEST, page(&web, "Users", Some(&me), &body))
+            let body = format!("<p class=\"alert\">Not changed: {}.</p>", esc(&e));
+            let page = Page::new("Users", Nav::Users);
+            return (StatusCode::BAD_REQUEST, ui::render(&web, Some(&me), &page, &body))
                 .into_response();
         }
     };
     let login = f.login.trim().to_uppercase();
     if login.eq_ignore_ascii_case(&me.login) && !roles.split(',').any(|r| r == "sysop") {
-        let body = "<p>That would take away your own sysop role. Use another sysop account, \
-                    or <code>ferrite-bbs user roles</code>.</p>";
-        return (StatusCode::BAD_REQUEST, page(&web, "Users", Some(&me), body)).into_response();
+        let body = "<p class=\"alert\">That would take away your own sysop role. Use another sysop \
+                    account, or <code>ferrite-bbs user roles</code>.</p>";
+        let page = Page::new("Users", Nav::Users);
+        return (StatusCode::BAD_REQUEST, ui::render(&web, Some(&me), &page, body)).into_response();
     }
     let (l, r) = (login.clone(), roles.clone());
     let changed = web
@@ -154,29 +157,40 @@ pub(crate) async fn account(
     let lines = user.page_lines.map(|n| n.to_string()).unwrap_or_default();
     let _ = write!(
         body,
-        "<form method=\"post\" action=\"/sysop/users/{}\">\
-         <p><label>Name <input name=\"name\" value=\"{}\" size=\"30\"></label></p>\
-         <p><label>Home BBS <input name=\"home_bbs\" value=\"{}\" size=\"40\" placeholder=\"Q2XYZ.#NJ.USA.NOAM\"></label></p>\
-         <p><label>Email <input name=\"email\" value=\"{}\" size=\"40\"></label></p>\
-         <p><label><input type=\"checkbox\" name=\"expert\" value=\"1\"{}> Expert mode at the BBS prompt</label></p>\
-         <p><label>Lines per page <input name=\"page_lines\" value=\"{}\" size=\"4\" placeholder=\"auto\"></label> \
-         (blank: automatic; 0: no paging)</p>\
-         <p><label>Roles <input name=\"roles\" value=\"{}\" size=\"30\"></label> ({})</p>\
-         <p><label>New password <input type=\"password\" name=\"password\" autocomplete=\"new-password\"></label> \
-         (blank: unchanged)</p>\
-         <p><button>Save</button></p></form>\
-         <p class=\"actions\"><a href=\"/area/{}\">Mailbox</a> <a href=\"/sysop/users\">Back to users</a></p>",
+        "<form class=\"card form\" method=\"post\" action=\"/sysop/users/{}\">\
+         <div class=\"field-row\"><label class=\"field\"><span>Name</span><input name=\"name\" value=\"{}\"></label>\
+         <label class=\"field\"><span>Email</span><input name=\"email\" value=\"{}\"></label></div>\
+         <label class=\"field\"><span>Home BBS</span><input name=\"home_bbs\" value=\"{}\" placeholder=\"Q2XYZ.#NJ.USA.NOAM\" \
+         spellcheck=\"false\"></label>\
+         <div class=\"field-row\"><label class=\"field\"><span>Lines per page</span><input name=\"page_lines\" value=\"{}\" \
+         placeholder=\"auto\"><span class=\"hint\">Blank: automatic; 0: no paging.</span></label>\
+         <label class=\"field\"><span>Roles</span><input name=\"roles\" value=\"{}\" spellcheck=\"false\">\
+         <span class=\"hint\">{}</span></label></div>\
+         <div class=\"checks\"><label><input type=\"checkbox\" name=\"expert\" value=\"1\"{}> Expert mode at the BBS prompt</label></div>\
+         <label class=\"field\"><span>New password</span><input type=\"password\" name=\"password\" autocomplete=\"new-password\">\
+         <span class=\"hint\">Blank: unchanged.</span></label>\
+         <div class=\"actions\"><button class=\"primary\">Save</button></div></form>",
         seg(&user.login),
         esc(user.name.as_deref().unwrap_or("")),
-        esc(user.home_bbs.as_deref().unwrap_or("")),
         esc(user.email.as_deref().unwrap_or("")),
-        if user.expert { " checked" } else { "" },
+        esc(user.home_bbs.as_deref().unwrap_or("")),
         esc(&lines),
         esc(&user.roles),
         ROLES.join(", "),
-        seg(&user.login.to_ascii_lowercase()),
+        if user.expert { " checked" } else { "" },
     );
-    page(&web, &user.login, Some(&me), &body).into_response()
+    let actions = format!(
+        "{}{}",
+        ui::go(&format!("/area/{}", seg(&user.login.to_ascii_lowercase())), "Mailbox", ""),
+        ui::go("/sysop/users", "Back to users", "")
+    );
+    let last = user.last_login_at.map_or("never".to_string(), ui::utc);
+    let page = Page::new(&user.login, Nav::Users)
+        .crumbs("<a href=\"/sysop/users\">Users</a>".into())
+        .sub(format!("Last login {}", esc(&last)))
+        .actions(actions)
+        .narrow();
+    ui::render(&web, Some(&me), &page, &body).into_response()
 }
 
 #[derive(Deserialize)]
@@ -327,11 +341,13 @@ pub(crate) async fn queue(State(web): State<Web>, headers: HeaderMap) -> Respons
     if counts.is_empty() {
         body.push_str("<p>Nothing is waiting to be forwarded.</p>");
     } else {
-        body.push_str("<table><tr><th>Partner</th><th>Waiting</th></tr>");
+        body.push_str("<div class=\"card flush section\"><div class=\"table-wrap\"><table><tr><th>Partner</th><th>Waiting</th></tr>");
         for (partner, n) in &counts {
             let _ = write!(body, "<tr><td>{}</td><td>{n}</td></tr>", esc(partner));
         }
-        body.push_str("</table><p>To forward now: <code>ferrite-bbs forward kick</code>.</p>");
+        body.push_str(
+            "</table></div></div><p>To forward now: <code>ferrite-bbs forward kick</code>.</p>",
+        );
         body.push_str(&listing_table(&listing));
         let total: i64 = counts.iter().map(|(_, n)| n).sum();
         if total > listing.len() as i64 {
@@ -343,7 +359,7 @@ pub(crate) async fn queue(State(web): State<Web>, headers: HeaderMap) -> Respons
     // take them, and B1 doesn't say which. Bulletins aren't listed.
     if !declined.is_empty() {
         body.push_str(
-            "<h2>Personal mail and traffic a partner declined</h2>             <table><tr><th>Partner</th><th>#</th><th>Type</th><th>To</th><th>From</th>             <th>Subject</th><th>BID</th><th>Declined</th></tr>",
+            "<h2>Personal mail and traffic a partner declined</h2>             <div class=\"card flush section\"><div class=\"table-wrap\"><table><tr><th>Partner</th><th>#</th><th>Type</th><th>To</th><th>From</th>             <th>Subject</th><th>BID</th><th>Declined</th></tr>",
         );
         for l in &declined {
             let subject = l.subject.as_deref().filter(|s| !s.is_empty()).unwrap_or("(no subject)");
@@ -361,7 +377,7 @@ pub(crate) async fn queue(State(web): State<Web>, headers: HeaderMap) -> Respons
             );
         }
         body.push_str(
-            "</table><p>The partner may have these already, or refused them (too large, say). To offer one again: <code>ferrite-bbs forward requeue N --queue PARTNER</code>.</p>",
+            "</table></div></div><p>The partner may have these already, or refused them (too large, say). To offer one again: <code>ferrite-bbs forward requeue N --queue PARTNER</code>.</p>",
         );
     }
     // Internet mail whose outcome nobody confirmed (F120): kept apart from
@@ -369,7 +385,7 @@ pub(crate) async fn queue(State(web): State<Web>, headers: HeaderMap) -> Respons
     if !unresolved.is_empty() {
         body.push_str(
             "<h2>Internet mail with an unconfirmed outcome</h2>\
-             <table><tr><th>Message</th><th>To</th><th>State</th><th>What happened</th></tr>",
+             <div class=\"card flush section\"><div class=\"table-wrap\"><table><tr><th>Message</th><th>To</th><th>State</th><th>What happened</th></tr>",
         );
         for u in &unresolved {
             let what = match (u.in_flight, u.state.as_str(), &u.unconfirmed) {
@@ -395,11 +411,13 @@ pub(crate) async fn queue(State(web): State<Web>, headers: HeaderMap) -> Respons
             );
         }
         body.push_str(
-            "</table><p>The far end may already have these. \
+            "</table></div></div><p>The far end may already have these. \
              <code>ferrite-bbs forward unresolved</code> lists them with what to do.</p>",
         );
     }
-    page(&web, "Forward queue", Some(&me), &body).into_response()
+    let page = Page::new("Forward queue", Nav::Queue)
+        .sub("Mail waiting for each partner, and what needs a look.".into());
+    ui::render(&web, Some(&me), &page, &body).into_response()
 }
 
 /// How many waiting deliveries the queue page lists.
@@ -425,7 +443,7 @@ fn next_try(l: &ferrite_store::QueueListing) -> String {
 /// The waiting deliveries, each linking to its message.
 fn listing_table(listing: &[ferrite_store::QueueListing]) -> String {
     let mut t = String::from(
-        "<table><tr><th>Partner</th><th>#</th><th>Type</th><th>To</th><th>From</th>         <th>Subject</th><th>BID</th><th>Size</th><th>Received</th><th>Tries</th>         <th>Next</th></tr>",
+        "<div class=\"card flush section\"><div class=\"table-wrap\"><table><tr><th>Partner</th><th>#</th><th>Type</th><th>To</th><th>From</th>         <th>Subject</th><th>BID</th><th>Size</th><th>Received</th><th>Tries</th>         <th>Next</th></tr>",
     );
     for l in listing {
         let subject = l.subject.as_deref().filter(|s| !s.is_empty()).unwrap_or("(no subject)");
@@ -445,7 +463,7 @@ fn listing_table(listing: &[ferrite_store::QueueListing]) -> String {
             id = l.message_id,
         );
     }
-    t.push_str("</table>");
+    t.push_str("</table></div></div>");
     t
 }
 
@@ -467,9 +485,7 @@ pub(crate) async fn queued(
     let (Some(first), Some(raw)) = (deliveries.first(), raw) else {
         return (StatusCode::NOT_FOUND, "no such message in the forward queue").into_response();
     };
-    let mut body = String::from(
-        "<div class=\"actions\"><a href=\"/sysop/queue\">Back to the forward queue</a></div>",
-    );
+    let mut body = String::new();
     let _ = write!(
         body,
         "<p>From: {}<br>To: {}<br>BID: {}<br>Received: {}<br>Size: {} bytes<br>{}</p>",
@@ -485,7 +501,7 @@ pub(crate) async fn queued(
         }
     );
     body.push_str(
-        "<table><tr><th>Partner</th><th>To</th><th>State</th><th>Tries</th><th>Last change</th>         <th>Next</th></tr>",
+        "<div class=\"card flush section\"><div class=\"table-wrap\"><table><tr><th>Partner</th><th>To</th><th>State</th><th>Tries</th><th>Last change</th>         <th>Next</th></tr>",
     );
     for d in &deliveries {
         let waiting = matches!(d.state.as_str(), "pending" | "deferred");
@@ -507,9 +523,168 @@ pub(crate) async fn queued(
             if waiting { next_try(d) } else { String::new() },
         );
     }
-    body.push_str("</table>");
+    body.push_str("</table></div></div>");
     let text = ferrite_core::message::decode_text(&raw);
-    let _ = write!(body, "<pre>{}</pre>", esc(&text));
+    let _ = write!(body, "<pre class=\"body section\">{}</pre>", esc(&text));
     let title = first.subject.as_deref().filter(|s| !s.is_empty()).unwrap_or("(no subject)");
-    page(&web, title, Some(&me), &body).into_response()
+    let page = Page::new(title, Nav::Queue)
+        .crumbs("<a href=\"/sysop/queue\">Forward queue</a>".into())
+        .actions(ui::go("/sysop/queue", "Back to the forward queue", ""));
+    ui::render(&web, Some(&me), &page, &body).into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct HeldView {
+    /// `all` ticks every box (the pages have no scripts to do it).
+    #[serde(default)]
+    select: String,
+}
+
+pub(crate) async fn held(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Query(view): Query<HeldView>,
+) -> Response {
+    let Some(me) = web.session(&headers).await.filter(|m| m.sysop) else {
+        return Redirect::to("/").into_response();
+    };
+    let list = match web.read_store(|s| s.held_messages()).await {
+        Ok(l) => l,
+        Err(r) => return r,
+    };
+    if list.is_empty() {
+        let page = Page::new("Hold queue", Nav::Held);
+        let body = "<div class=\"card\"><p class=\"empty\">Nothing is held.</p></div>";
+        return ui::render(&web, Some(&me), &page, body).into_response();
+    }
+    let checked = if view.select == "all" { " checked" } else { "" };
+    let mut body = format!(
+        "<form method=\"post\" action=\"/sysop/held\"><p>{} held. \
+         <button formmethod=\"get\" formaction=\"/sysop/held\" name=\"select\" value=\"all\">Select all</button> \
+         <button formmethod=\"get\" formaction=\"/sysop/held\" name=\"select\" value=\"none\">Select none</button> \
+         Then <button name=\"action\" value=\"release\">Release</button> \
+         <button name=\"action\" value=\"kill\">Kill</button></p>\
+         <div class=\"card flush section\"><div class=\"table-wrap\"><table><tr><th></th><th>Area</th><th>#</th><th>Reason</th><th>From</th><th>To</th><th>Subject</th></tr>",
+        list.len()
+    );
+    for (area, area_id, e) in &list {
+        let _ = write!(
+            body,
+            "<tr><td><input type=\"checkbox\" name=\"pick\" value=\"{area_id}:{}\"{checked}></td><td>{}</td><td><a href=\"/area/{}/{}\">{}</a></td>\
+             <td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            e.uid,
+            esc(area),
+            seg(area),
+            e.uid,
+            e.uid,
+            esc(e.held.as_deref().unwrap_or("")),
+            esc(e.from_addr.as_deref().unwrap_or("")),
+            esc(e.to_addr.as_deref().unwrap_or("")),
+            esc(e.subject.as_deref().unwrap_or(""))
+        );
+    }
+    body.push_str("</table></div></div></form>");
+    let page = Page::new("Hold queue", Nav::Held)
+        .sub("Held for a sysop to release or kill: loops, age, rules, and manual holds.".into());
+    ui::render(&web, Some(&me), &page, &body).into_response()
+}
+
+pub(crate) async fn held_action(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let Some(me) = web.session(&headers).await.filter(|m| m.sysop) else {
+        return Redirect::to("/").into_response();
+    };
+    // A repeated `pick` field doesn't fit a struct; parse the form by hand.
+    let mut action = String::new();
+    let mut picks = Vec::new();
+    // Where to go after: an area (from the message page), if it's a plain
+    // name, one a form sends as it is; the hold queue otherwise.
+    let mut back = None;
+    for pair in body.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let v = v.replace("%3A", ":").replace("%3a", ":");
+        match k {
+            "action" => action = v,
+            "back" => {
+                back = Some(v.to_ascii_lowercase()).filter(|n| {
+                    !n.is_empty()
+                        && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                })
+            }
+            "pick" => {
+                if let Some((a, u)) = v.split_once(':')
+                    && let (Ok(a), Ok(u)) = (a.parse::<i64>(), u.parse::<i64>())
+                {
+                    picks.push((a, u));
+                }
+            }
+            _ => {}
+        }
+    }
+    let kill = match action.as_str() {
+        "kill" => true,
+        "release" => false,
+        _ => return (StatusCode::BAD_REQUEST, "unknown action").into_response(),
+    };
+    // What each pick became: (area id, uid, the release, or None if killed),
+    // and the imported messages a release routed (as at the BBS).
+    let rules = web.mailbox.post_rules();
+    let result = web
+        .store(move |s| {
+            if kill {
+                return s
+                    .transaction(|tx| {
+                        let mut done = Vec::new();
+                        for (a, u) in &picks {
+                            if tx.kill(*a, *u)? {
+                                done.push((*a, *u, None));
+                            }
+                        }
+                        Ok(done)
+                    })
+                    .map(|done| (done, Default::default()));
+            }
+            let mut done = Vec::new();
+            let (_, routed) = ferrite_mailbox::deliver::release_and_route(s, &rules, |tx| {
+                let mut released = Vec::new();
+                for (a, u) in &picks {
+                    if let Some(r) = tx.release(*a, *u)? {
+                        done.push((*a, *u, Some(r)));
+                        released.push(r);
+                    }
+                }
+                Ok(released)
+            })?;
+            Ok((done, routed))
+        })
+        .await;
+    match result {
+        Ok((done, routed)) => {
+            ferrite_mailbox::deliver::log_routed(&routed);
+            // Logged once the transaction has committed: all, or none.
+            for (area_id, uid, released) in done {
+                match released {
+                    None => {
+                        tracing::info!(
+                            event = "web.held_message_killed", user = %me.login, area_id, uid,
+                            "web: held message killed",
+                        )
+                    }
+                    Some(r) => tracing::info!(
+                        event = "web.held_message_released", user = %me.login, area_id,
+                        message_id = r.message_id, was_uid = r.was_uid, uid = r.uid,
+                        "web: held message released",
+                    ),
+                }
+            }
+            match back {
+                Some(area) => Redirect::to(&format!("/area/{}", seg(&area))).into_response(),
+                None => Redirect::to("/sysop/held").into_response(),
+            }
+        }
+        Err(r) => r,
+    }
 }

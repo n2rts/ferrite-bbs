@@ -488,7 +488,9 @@ starts the service again. It then waits up to 30 seconds for `ferrite-bbs
 ready`: every configured listener up, and none failed. If the new binary
 doesn't start, or starts but never becomes ready, the old binary, the old
 unit, and this upgrade's own backup are put back automatically. `ferrite-bbs ready` and `status` (`ready yes`) say
-the same at any time, as does the web's `/health` (`"ready": true`).
+the same at any time, as does the web's `/health` (`"ready": true`). `/health`
+needs no login, so it names each listener and its state but not its
+address, and not the version; `status` has both.
 
 `status` and `ready` talk to whatever daemon is running, which may be
 another version (a build in `target/release`, or a binary replaced but not
