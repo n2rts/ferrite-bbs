@@ -119,6 +119,7 @@ pub(crate) enum Nav {
     Overview,
     Partners,
     Sessions,
+    Logs,
     Areas,
     MyMail,
     Sent,
@@ -214,6 +215,7 @@ fn nav_groups(web: &Web, who: Option<&Login>) -> Vec<(&'static str, Vec<Link>)> 
                 ("Sessions", "/sysop/sessions".to_string(), Nav::Sessions),
                 ("Forward queue", "/sysop/queue".to_string(), Nav::Queue),
                 ("Hold queue", "/sysop/held".to_string(), Nav::Held),
+                ("Logs", "/sysop/logs".to_string(), Nav::Logs),
                 ("Users", "/sysop/users".to_string(), Nav::Users),
             ],
         ));

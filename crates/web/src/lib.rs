@@ -36,6 +36,7 @@ mod account;
 mod charts;
 mod dashboard;
 pub mod insights;
+mod logs;
 mod mail;
 mod station;
 mod sysop;
@@ -167,6 +168,7 @@ impl Web {
             .route("/sysop/partners/{call}", get(dashboard::partner))
             .route("/sysop/partners/{call}/call", post(dashboard::call_now))
             .route("/sysop/sessions", get(dashboard::sessions_page))
+            .route("/sysop/logs", get(logs::logs))
             .route("/sysop/users", get(sysop::users).post(sysop::set_roles))
             .route("/sysop/users/{login}", get(sysop::account).post(sysop::save_account))
             .route("/sysop/queue", get(sysop::queue))

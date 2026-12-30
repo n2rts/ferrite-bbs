@@ -645,8 +645,11 @@ waits and what's held, traffic over 24 hours to a year (per hour, day, or
 week, UTC), each partner's state and latest sessions with a Call now
 button, the warnings and errors since the start, the radio links, and the
 places for connections in use. `/sysop/partners/CALL` is one partner's
-history, and `/sysop/sessions` every forwarding session, called or
-answered, with what it did and why one failed.
+history, `/sysop/sessions` every forwarding session, called or
+answered, with what it did and why one failed, and `/sysop/logs` the
+latest log lines, by level, component, and text: the last 5,000 since
+the daemon started, and the last 1,000 warnings and errors apart, as
+`[log]` filters them; the journal keeps the rest.
 
 `/station` is the station page: traffic, the partners and how they're
 doing, and the node's neighbors. Logged-in users see it; with `[web]

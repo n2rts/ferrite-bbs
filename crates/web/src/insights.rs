@@ -16,6 +16,52 @@ pub trait Insights: Send + Sync + 'static {
     /// Asks the scheduler to call `partner` (or every partner) now, as
     /// `ferrite-bbs forward kick` does. Why not, if it can't.
     fn kick(&self, partner: Option<&str>) -> Result<(), String>;
+
+    /// The latest log lines matching `q`, newest first, and whether older
+    /// ones match too. None, unless the daemon keeps them.
+    fn logs(&self, q: &LogQuery) -> (Vec<LogLine>, bool) {
+        let _ = q;
+        (Vec::new(), false)
+    }
+}
+
+/// A log line's level, worst first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LogLevel {
+    Error,
+    Warn,
+    Info,
+    Debug,
+}
+
+/// Which log lines to give.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogQuery {
+    /// The least severe level wanted.
+    pub level: Option<LogLevel>,
+    /// Lines whose event starts with this.
+    pub event: Option<String>,
+    /// Lines with this in their message, fields, or spans, any case.
+    pub text: Option<String>,
+    /// Lines before this one: the next page back.
+    pub before: Option<u64>,
+    pub limit: usize,
+}
+
+/// One log line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogLine {
+    /// Its place in the log: later lines, larger numbers.
+    pub seq: u64,
+    /// Unix milliseconds.
+    pub at_ms: i64,
+    pub level: LogLevel,
+    pub event: String,
+    pub message: String,
+    pub fields: Vec<(String, String)>,
+    /// The fields of the spans it's in (the connection, the forwarding
+    /// session), outermost first.
+    pub spans: Vec<(String, String)>,
 }
 
 /// The station as of one moment. Times are Unix seconds.

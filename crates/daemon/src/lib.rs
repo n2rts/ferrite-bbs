@@ -23,6 +23,7 @@ pub mod history;
 pub mod jnos_config;
 pub mod listen;
 pub mod logging;
+pub mod logring;
 pub mod node;
 pub mod registry;
 pub mod reload;

@@ -5,8 +5,10 @@
 use std::sync::Arc;
 
 use ferrite_web::insights::{
-    EventCount, Insights, Link, Listener, Session, Snapshot, StoppedWorker, StoreWorker, Uplink,
+    EventCount, Insights, Link, Listener, LogLevel, LogLine, LogQuery, Session, Snapshot,
+    StoppedWorker, StoreWorker, Uplink,
 };
+use tracing::Level;
 
 use crate::registry::{ListenerState, Registry};
 
@@ -114,6 +116,41 @@ impl Insights for WebInsights {
     fn kick(&self, partner: Option<&str>) -> Result<(), String> {
         self.0.kick(partner.map(str::to_string))
     }
+
+    fn logs(&self, q: &LogQuery) -> (Vec<LogLine>, bool) {
+        let level = q.level.map(|l| match l {
+            LogLevel::Error => Level::ERROR,
+            LogLevel::Warn => Level::WARN,
+            LogLevel::Info => Level::INFO,
+            LogLevel::Debug => Level::DEBUG,
+        });
+        let (lines, more) = crate::logring::query(&crate::logring::Query {
+            level,
+            event: q.event.clone(),
+            text: q.text.clone(),
+            before: q.before,
+            after: None,
+            limit: q.limit,
+        });
+        let lines = lines
+            .into_iter()
+            .map(|l| LogLine {
+                seq: l.seq,
+                at_ms: l.at_ms,
+                level: match l.level {
+                    Level::ERROR => LogLevel::Error,
+                    Level::WARN => LogLevel::Warn,
+                    Level::INFO => LogLevel::Info,
+                    _ => LogLevel::Debug,
+                },
+                event: l.event,
+                message: l.message,
+                fields: l.fields,
+                spans: l.spans,
+            })
+            .collect();
+        (lines, more)
+    }
 }
 
 #[cfg(test)]
@@ -165,6 +202,30 @@ mod tests {
         // The partner asked for is the registry's to check.
         let unknown = WebInsights(registry.clone()).kick(Some("Q9ZZZ")).unwrap_err();
         assert!(unknown.contains("no forwarding partner Q9ZZZ"), "{unknown}");
+        // The kept log lines, with their levels, through the web's types.
+        let subscriber = tracing_subscriber::layer::SubscriberExt::with(
+            tracing_subscriber::registry(),
+            crate::logring::Layer,
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(event = "insights_test.info", "test: info");
+            tracing::warn!(event = "insights_test.warn", "test: warn");
+        });
+        let mine = |level| {
+            let q = LogQuery {
+                level,
+                event: Some("insights_test.".into()),
+                limit: 10,
+                ..Default::default()
+            };
+            WebInsights(registry.clone()).logs(&q).0
+        };
+        let all = mine(None);
+        assert_eq!(
+            all.iter().map(|l| (l.event.as_str(), l.level)).collect::<Vec<_>>(),
+            [("insights_test.warn", LogLevel::Warn), ("insights_test.info", LogLevel::Info)]
+        );
+        assert_eq!(mine(Some(LogLevel::Warn)).len(), 1, "warnings alone");
         let refused = WebInsights(registry).kick(Some("Q2XYZ")).unwrap_err();
         assert!(refused.contains("forwarding isn't running"), "{refused}");
     }

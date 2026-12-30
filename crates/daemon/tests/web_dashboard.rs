@@ -10,7 +10,9 @@ use ferrite_routing::{Routes, Station};
 use ferrite_store::{
     Direction, NewMessage, Outcome, SessionCounts, SessionEnd, Store, StoreHandle, UserRecord,
 };
-use ferrite_web::insights::{EventCount, Insights, Link, Listener, Snapshot};
+use ferrite_web::insights::{
+    EventCount, Insights, Link, Listener, LogLevel, LogLine, LogQuery, Snapshot,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -22,6 +24,8 @@ struct Fake {
     refuse: Mutex<Option<String>>,
     /// A listener failed: not ready.
     broken: std::sync::atomic::AtomicBool,
+    /// The last log query asked of it.
+    asked: Mutex<Option<LogQuery>>,
 }
 
 impl Insights for Fake {
@@ -62,6 +66,34 @@ impl Insights for Fake {
         }
         self.kicks.lock().unwrap().push(partner.map(String::from));
         Ok(())
+    }
+
+    fn logs(&self, q: &LogQuery) -> (Vec<LogLine>, bool) {
+        *self.asked.lock().unwrap() = Some(q.clone());
+        let line = |seq, level, event: &str, message: &str| LogLine {
+            seq,
+            at_ms: now() * 1000,
+            level,
+            event: event.into(),
+            message: message.into(),
+            fields: Vec::new(),
+            spans: Vec::new(),
+        };
+        let mut warn = line(
+            42,
+            LogLevel::Warn,
+            "forwarding.connect_failed",
+            "forwarding: can't connect; trying the next",
+        );
+        warn.fields = vec![
+            ("error".into(), "<script>alert(1)</script>".into()),
+            ("peer".into(), "192.0.2.1:4000".into()),
+        ];
+        warn.spans = vec![("peer".into(), "192.0.2.1:4000".into())];
+        (
+            vec![warn, line(41, LogLevel::Info, "forwarding.connected", "forwarding: connected")],
+            true,
+        )
     }
 }
 
@@ -315,4 +347,30 @@ async fn call_now_asks_the_daemon_and_says_so() {
     let (status, r) = request(addr, "POST", "/sysop/partners/q3def/call", &op, "").await;
     assert_eq!(status, 409, "{r}");
     assert!(r.contains("Can't call Q3DEF now: this station is isolated"), "{r}");
+}
+
+/// The log page asks the daemon for what the form says, shows each line
+/// escaped with its span fields, and pages back by place in the log; the
+/// overview's warnings link to their lines.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_log_page_shows_the_kept_lines() {
+    let (addr, _store, fake) = server().await;
+    let op = login(addr, "Q1ABC").await;
+    let (status, r) =
+        request(addr, "GET", "/sysop/logs?level=warn&event=forwarding.&q=Q2XYZ", &op, "").await;
+    assert_eq!(status, 200, "{r}");
+    let asked = fake.asked.lock().unwrap().clone().expect("the daemon was asked");
+    assert_eq!(asked.level, Some(LogLevel::Warn));
+    assert_eq!(asked.event.as_deref(), Some("forwarding."));
+    assert_eq!((asked.text.as_deref(), asked.before, asked.limit), (Some("Q2XYZ"), None, 200));
+    assert!(r.contains("forwarding.connect_failed") && r.contains("can&#39;t connect"), "{r}");
+    assert!(r.contains("&lt;script&gt;") && !r.contains("<script>"), "escaped: {r}");
+    assert_eq!(r.matches("<b>peer</b>=192.0.2.1:4000").count(), 1, "the span's, once: {r}");
+    assert!(r.contains("before=41\" rel=\"next\">Older"), "{r}");
+    let (_, _) = request(addr, "GET", "/sysop/logs?before=41", &op, "").await;
+    assert_eq!(fake.asked.lock().unwrap().clone().unwrap().before, Some(41));
+    let (_, r) = request(addr, "GET", "/sysop", &op, "").await;
+    assert!(r.contains("href=\"/sysop/logs?event=forwarding.connect_failed\""), "{r}");
+    let user = login(addr, "Q4GHI").await;
+    assert_eq!(request(addr, "GET", "/sysop/logs", &user, "").await.0, 303);
 }

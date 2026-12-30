@@ -43,17 +43,32 @@ pub fn init(log: &Log) -> anyhow::Result<String> {
         .map_err(|e| anyhow::anyhow!("invalid log filter {filter:?} from {source}: {e}"))?;
     // Color only on a terminal; the journal and log files get plain text.
     let ansi = std::io::stderr().is_terminal();
-    let fmt = tracing_subscriber::fmt::layer().with_writer(std::io::stderr).with_ansi(ansi);
-    let fmt = match log.format {
-        LogFormat::Text => fmt.boxed(),
-        LogFormat::Json => fmt.json().boxed(),
-    };
-    // The counts see what the log does, as `[log]` (or RUST_LOG) filters it.
-    tracing_subscriber::registry()
-        .with(fmt.and_then(crate::events::Layer).with_filter(env_filter))
+    subscriber(log.format, env_filter, std::io::stderr, ansi)
         .try_init()
         .map_err(|e| anyhow::anyhow!("installing the log subscriber: {e}"))?;
     Ok(format!("{filter} (from {source})"))
+}
+
+/// The log to `writer`, in `format`, through `filter`; and under the same
+/// filter, the warning counts and the kept lines, which see what the log
+/// does.
+fn subscriber<W>(
+    format: LogFormat,
+    filter: EnvFilter,
+    writer: W,
+    ansi: bool,
+) -> impl tracing::Subscriber + Send + Sync + 'static
+where
+    W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static,
+{
+    let fmt = tracing_subscriber::fmt::layer().with_writer(writer).with_ansi(ansi);
+    let fmt = match format {
+        LogFormat::Text => fmt.boxed(),
+        LogFormat::Json => fmt.json().boxed(),
+    };
+    tracing_subscriber::registry().with(
+        fmt.and_then(crate::events::Layer).and_then(crate::logring::Layer).with_filter(filter),
+    )
 }
 
 #[cfg(test)]
@@ -67,5 +82,24 @@ mod tests {
                 .unwrap();
         assert_eq!(directives(&log), "warn,rustls=error,ferrite_aprs=trace,ferrite_fwd=debug");
         EnvFilter::try_new(directives(&log)).unwrap();
+    }
+
+    /// The lines kept for the web are the log's: what `[log]` filters out
+    /// isn't kept either.
+    #[test]
+    fn the_kept_lines_are_what_the_log_shows() {
+        let log: Log = toml::from_str("level = 'warn'").unwrap();
+        let filter = EnvFilter::try_new(directives(&log)).unwrap();
+        let sub = subscriber(LogFormat::Text, filter, std::io::sink, false);
+        tracing::subscriber::with_default(sub, || {
+            tracing::info!(event = "logging_test.filtered", "test: filtered");
+            tracing::warn!(event = "logging_test.kept", "test: kept");
+        });
+        let kept = |e: &str| {
+            let q = crate::logring::Query { event: Some(e.into()), limit: 5, ..Default::default() };
+            crate::logring::query(&q).0.len()
+        };
+        assert_eq!(kept("logging_test.kept"), 1);
+        assert_eq!(kept("logging_test.filtered"), 0, "the filter applies to them too");
     }
 }

@@ -480,15 +480,21 @@ fn events_card(snap: &Snapshot, now: i64) -> String {
     );
     for e in events.iter().take(10) {
         let kind = if e.level == "error" { "critical" } else { "warning" };
+        // Each event links to its lines in the log.
         let _ = write!(
             t,
-            "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"nowrap\">{}</td></tr>",
+            "<tr><td><a href=\"/sysop/logs?event={}\">{}</a></td><td class=\"num\">{}</td>\
+             <td class=\"nowrap\">{}</td></tr>",
+            seg(&e.event),
             ui::status(kind, &e.event),
             ui::count(e.count as i64),
             ui::when(e.last_at, now)
         );
     }
     t.push_str("</tbody></table></div>");
+    t.push_str(
+        "<p class=\"small\"><a href=\"/sysop/logs?level=warn\">Their lines in the log</a></p>",
+    );
     ui::card("Warnings and errors", "since the start, latest first", &t)
 }
 
