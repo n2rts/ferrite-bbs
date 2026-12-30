@@ -1,0 +1,171 @@
+//! What the web's station pages learn from the daemon: its registry, as
+//! `ferrite_web::insights` types (the web is a front end and never sees
+//! the daemon's own), and Call now, the registry's kick.
+
+use std::sync::Arc;
+
+use ferrite_web::insights::{
+    EventCount, Insights, Link, Listener, Session, Snapshot, StoppedWorker, StoreWorker, Uplink,
+};
+
+use crate::registry::{ListenerState, Registry};
+
+/// The registry, seen by the web.
+#[derive(Debug)]
+pub struct WebInsights(pub Arc<Registry>);
+
+fn secs(t: jiff::Timestamp) -> i64 {
+    t.as_second()
+}
+
+impl Insights for WebInsights {
+    fn snapshot(&self) -> Snapshot {
+        let s = self.0.status_brief();
+        Snapshot {
+            version: s.version,
+            build: s.build,
+            started_at: secs(s.started_at),
+            ready: s.ready,
+            config_generation: s.config_generation,
+            reloaded_at: s.reloaded_at.map(secs),
+            pending_restart: s.pending_restart,
+            listeners: s
+                .listeners
+                .into_iter()
+                .map(|l| {
+                    let (state, error) = match l.state {
+                        ListenerState::Starting => ("starting", None),
+                        ListenerState::Listening => ("listening", None),
+                        ListenerState::Stopped => ("stopped", None),
+                        ListenerState::Failed { error } => ("failed", Some(error)),
+                        ListenerState::Unknown => ("unknown", None),
+                    };
+                    Listener {
+                        name: l.name,
+                        transport: l.transport,
+                        address: l.address,
+                        state: state.into(),
+                        error,
+                    }
+                })
+                .collect(),
+            in_session: s
+                .partners
+                .iter()
+                .filter(|p| p.in_session)
+                .map(|p| p.call.clone())
+                .collect(),
+            sessions: s
+                .sessions
+                .into_iter()
+                .map(|x| Session { service: x.service, peer: x.peer, since: secs(x.since) })
+                .collect(),
+            capacity: s.capacity,
+            store: s.store.map(|q| StoreWorker {
+                capacity: q.capacity,
+                queued: q.queued,
+                running_ms: q.running_ms,
+                max_wait_ms: q.max_wait_ms,
+            }),
+            stopped_workers: s
+                .stopped_workers
+                .into_iter()
+                .map(|w| StoppedWorker { name: w.name, how: w.how, at: secs(w.at) })
+                .collect(),
+            events: s
+                .events
+                .into_iter()
+                .map(|e| EventCount {
+                    event: e.event,
+                    level: e.level,
+                    count: e.count,
+                    last_at: secs(e.last_at),
+                })
+                .collect(),
+            links: s
+                .links
+                .into_iter()
+                .map(|l| Link {
+                    port: l.port,
+                    neighbor: l.neighbor,
+                    state: l.state,
+                    backlog: l.backlog,
+                    last_heard: l.last_heard.map(secs),
+                    last_nodes: l.last_nodes.map(secs),
+                    down: l.down,
+                    address: l.address,
+                })
+                .collect(),
+            convers: s.convers.map(|c| Uplink {
+                target: c.target,
+                up: c.up,
+                since: c.since.map(secs),
+                detail: if c.up { c.peer } else { c.reason },
+            }),
+            aprs: s.aprs.map(|a| Uplink {
+                target: a.server,
+                up: a.connected,
+                since: a.since.map(secs),
+                detail: a.error,
+            }),
+        }
+    }
+
+    fn kick(&self, partner: Option<&str>) -> Result<(), String> {
+        self.0.kick(partner.map(str::to_string))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::{ListenerInfo, ListenerState};
+
+    /// The registry as the web sees it: listeners with their state (and a
+    /// failure's error, for the sysop), the partners in session, and no
+    /// copy of the configuration on the way.
+    #[test]
+    fn the_snapshot_is_the_registry() {
+        let config: ferrite_config::Config =
+            toml::from_str("[station]\ncallsign = 'Q1ABC'").unwrap();
+        let registry = Arc::new(Registry::new("t".into(), &config));
+        registry.set_listener(ListenerInfo {
+            name: "telnet".into(),
+            transport: "tcp".into(),
+            address: "192.0.2.10:23".into(),
+            state: ListenerState::Failed { error: "address in use".into() },
+        });
+        registry.set_listener(ListenerInfo {
+            name: "web".into(),
+            transport: "http".into(),
+            address: "192.0.2.10:80".into(),
+            state: ListenerState::Listening,
+        });
+        let sessions = ferrite_fwd::Sessions::default();
+        registry.set_forward_sessions(sessions.clone());
+        registry.update_partner("Q2XYZ", |_| {});
+        registry.update_partner("Q3DEF", |_| {});
+        let _held = sessions.begin("Q3DEF").unwrap();
+        let snap = WebInsights(registry.clone()).snapshot();
+        let telnet = snap.listeners.iter().find(|l| l.name == "telnet").unwrap();
+        assert_eq!(
+            (telnet.state.as_str(), telnet.error.as_deref()),
+            ("failed", Some("address in use"))
+        );
+        assert_eq!(telnet.address, "192.0.2.10:23");
+        let web = snap.listeners.iter().find(|l| l.name == "web").unwrap();
+        assert_eq!((web.state.as_str(), web.error.as_deref()), ("listening", None));
+        assert_eq!(snap.in_session, ["Q3DEF"]);
+        assert!(!snap.ready, "a listener failed");
+        assert!(snap.started_at > 0 && !snap.capacity.is_empty());
+        // The brief status leaves the configuration out; the full one has it.
+        assert!(registry.status_brief().config.is_null());
+        assert!(!registry.status().config.is_null());
+        // Call now is the registry's kick: without a scheduler, it says so.
+        // The partner asked for is the registry's to check.
+        let unknown = WebInsights(registry.clone()).kick(Some("Q9ZZZ")).unwrap_err();
+        assert!(unknown.contains("no forwarding partner Q9ZZZ"), "{unknown}");
+        let refused = WebInsights(registry).kick(Some("Q2XYZ")).unwrap_err();
+        assert!(refused.contains("forwarding isn't running"), "{refused}");
+    }
+}

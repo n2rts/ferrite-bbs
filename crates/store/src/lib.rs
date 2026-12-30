@@ -14,6 +14,7 @@ mod handle;
 mod history;
 mod mailbox;
 mod schema;
+mod stats;
 mod totp;
 
 pub use handle::{DEFAULT_CAPACITY, StoreBusy, StoreGone, StoreHandle, StoreStats};
@@ -25,6 +26,7 @@ pub use mailbox::{
     QueueListing, QueuedMessage, Refiled, Released, Requeue, Requeued, StorageReport, Unresolved,
     Unrouted, User, Withdrawn,
 };
+pub use stats::{Buckets, Forwarded, PartnerTotals, Received, Source};
 pub use totp::{LOCKOUT_SECONDS, MAX_FAILURES, Totp};
 
 use std::path::Path;

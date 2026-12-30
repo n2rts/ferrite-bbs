@@ -687,6 +687,17 @@ impl Registry {
     }
 
     pub fn status(&self) -> StatusReport {
+        self.report(true)
+    }
+
+    /// The status without the configuration (`config` null, no
+    /// `proposed`): what the web's station pages need, without copying the
+    /// whole configuration each time.
+    pub fn status_brief(&self) -> StatusReport {
+        self.report(false)
+    }
+
+    fn report(&self, with_config: bool) -> StatusReport {
         let listeners = self.listeners.read().unwrap_or_else(|e| e.into_inner()).clone();
         let mut capacity = vec![self.connections.stats()];
         capacity.extend(
@@ -712,8 +723,8 @@ impl Registry {
             started_at: self.started_at,
             uptime_seconds: self.started.elapsed().as_secs(),
             config_path: self.config_path.clone(),
-            config: config.effective,
-            proposed: config.proposed,
+            config: if with_config { config.effective } else { serde_json::Value::Null },
+            proposed: config.proposed.filter(|_| with_config),
             ready: self.ready(),
             reloaded_at: config.reloaded_at,
             pending_restart: config.pending_restart,

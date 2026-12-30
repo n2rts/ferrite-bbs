@@ -394,8 +394,8 @@ dl.roles dd { margin: 0 0 0.5rem 0; color: var(--ink-2); }
 figure.chart { margin: 0; min-width: 0; }
 figure.chart figcaption { display: flex; justify-content: space-between; align-items: baseline; gap: 0.75rem; flex-wrap: wrap; margin-bottom: 0.5rem; }
 figure.chart figcaption h2, figure.chart figcaption h3 { margin: 0; }
-.chart svg { display: block; width: 100%; height: auto; overflow: visible; }
-.chart text { fill: var(--muted); font-family: var(--sans); font-size: 11px; font-variant-numeric: tabular-nums; }
+.chart svg { display: block; width: 100%; max-width: 40rem; height: auto; overflow: visible; }
+.chart text { fill: var(--muted); font-family: var(--sans); font-size: 12px; font-variant-numeric: tabular-nums; }
 .chart text.label { fill: var(--ink-2); }
 .chart text.value { fill: var(--ink); font-weight: 600; }
 .chart .grid-line { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges; }
@@ -413,7 +413,7 @@ figure.chart figcaption h2, figure.chart figcaption h3 { margin: 0; }
 .chart details.table-view { margin-top: 0.5rem; font-size: 0.85rem; }
 .chart details.table-view summary { cursor: pointer; color: var(--link); width: max-content; }
 .chart details.table-view .table-wrap { max-height: 20rem; overflow-y: auto; margin-top: 0.5rem; border: 1px solid var(--border); }
-.chart-empty { color: var(--ink-2); font-size: 0.9rem; padding: 2rem 0; text-align: center; border: 1px dashed var(--border-strong); border-radius: var(--radius); }
+.chart-empty { color: var(--ink-2); font-size: 0.9rem; padding: 2rem 0; text-align: center; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2); }
 
 .fill-s1, .key.s1 { fill: var(--s1); background: var(--s1); }
 .fill-s2, .key.s2 { fill: var(--s2); background: var(--s2); }
@@ -493,3 +493,10 @@ figure.chart figcaption h2, figure.chart figcaption h3 { margin: 0; }
   .card, .tile { border-color: #999; }
 }
 details > summary { cursor: pointer; color: var(--link); width: max-content; }
+
+/* Small charts inside table cells and tiles. */
+svg.spark, svg.strip { display: inline-block; vertical-align: middle; overflow: visible; }
+svg.spark .line { fill: none; stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; }
+.seg svg.segmented { display: block; width: 100%; height: 8px; border-radius: 999px; overflow: hidden; }
+.tile .value .status { font-size: 1rem; font-weight: 600; }
+.health .actions { gap: 0.5rem 1.25rem; }

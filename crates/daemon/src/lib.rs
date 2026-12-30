@@ -29,6 +29,7 @@ pub mod reload;
 pub mod route_cmd;
 pub mod telnet;
 pub mod user_cmd;
+pub mod web_insights;
 pub mod workers;
 
 use std::sync::Arc;
@@ -605,7 +606,8 @@ pub async fn run_until(
             })
         })
         .with_permit(web_permit)
-        .with_places(registry.admission("web"), registry.handshakes());
+        .with_places(registry.admission("web"), registry.handshakes())
+        .with_insights(Arc::new(web_insights::WebInsights(registry.clone())));
         let registry = registry.clone();
         let record = {
             let (registry, https) = (registry.clone(), tls.is_some());

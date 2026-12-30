@@ -115,6 +115,9 @@ pub(crate) const THEME_COOKIE: &str = "ferrite_theme";
 /// Where a page belongs in the navigation, to mark it current.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Nav {
+    Overview,
+    Partners,
+    Sessions,
     Areas,
     MyMail,
     Sent,
@@ -202,6 +205,9 @@ fn nav_groups(who: Option<&Login>) -> Vec<(&'static str, Vec<Link>)> {
         groups.push((
             "Sysop",
             vec![
+                ("Overview", "/sysop".to_string(), Nav::Overview),
+                ("Partners", "/sysop/partners".to_string(), Nav::Partners),
+                ("Sessions", "/sysop/sessions".to_string(), Nav::Sessions),
                 ("Forward queue", "/sysop/queue".to_string(), Nav::Queue),
                 ("Hold queue", "/sysop/held".to_string(), Nav::Held),
                 ("Users", "/sysop/users".to_string(), Nav::Users),
@@ -357,6 +363,29 @@ pub(crate) fn login(web: &Web, message: &str) -> Html<String> {
     ))
 }
 
+/// A card, with a heading and whatever goes beside it.
+pub(crate) fn card(title: &str, aside: &str, body: &str) -> String {
+    let aside = if aside.is_empty() {
+        String::new()
+    } else {
+        format!("<span class=\"muted\">{aside}</span>")
+    };
+    format!(
+        "<section class=\"card\"><header><h2>{}</h2>{aside}</header>{body}</section>",
+        esc(title)
+    )
+}
+
+/// A stat tile: a label, a value (HTML), and a note (HTML) under it.
+pub(crate) fn tile(label: &str, value: &str, note: &str) -> String {
+    let note =
+        if note.is_empty() { String::new() } else { format!("<span class=\"note\">{note}</span>") };
+    format!(
+        "<div class=\"tile\"><span class=\"label\">{}</span><span class=\"value\">{value}</span>{note}</div>",
+        esc(label)
+    )
+}
+
 /// A state with its shape and word: `good`, `warning`, `serious`,
 /// `critical`, `idle`, or `active`.
 pub(crate) fn status(kind: &str, text: &str) -> String {
@@ -414,6 +443,25 @@ pub(crate) fn utc(t: i64) -> String {
         .unwrap_or_default()
 }
 
+/// How long ago `t` was, from `now`, in a word or two: `just now`, `5 min
+/// ago`, `3 h ago`, `2 days ago`.
+pub(crate) fn ago(t: i64, now: i64) -> String {
+    let d = now - t;
+    match d {
+        i64::MIN..60 => "just now".into(),
+        60..3600 => format!("{} min ago", d / 60),
+        3600..86_400 => format!("{} h ago", d / 3600),
+        86_400..172_800 => "yesterday".into(),
+        _ => format!("{} days ago", d / 86_400),
+    }
+}
+
+/// A `<time>` element: the UTC time, with how long ago as its title.
+pub(crate) fn when(t: i64, now: i64) -> String {
+    let iso = jiff::Timestamp::from_second(t).map(|t| t.to_string()).unwrap_or_default();
+    format!("<time datetime=\"{iso}\" title=\"{}\">{}</time>", ago(t, now), utc(t))
+}
+
 /// A count in full under ten thousand, compact above: `9,999`, `12.9K`.
 pub(crate) fn count(n: i64) -> String {
     match n.unsigned_abs() {
@@ -462,6 +510,11 @@ mod tests {
         assert_eq!(count(4_200_000), "4.2M");
         assert_eq!(count(-1_500), "-1,500");
         assert_eq!(utc(1_798_567_020), "2026-12-29 17:57Z");
+        assert_eq!(ago(100, 130), "just now");
+        assert_eq!(ago(0, 300), "5 min ago");
+        assert_eq!(ago(0, 3 * 3600), "3 h ago");
+        assert_eq!(ago(0, 90_000), "yesterday");
+        assert_eq!(ago(0, 3 * 86_400), "3 days ago");
     }
 
     #[test]

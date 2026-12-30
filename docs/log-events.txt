@@ -247,6 +247,7 @@ tls.certificate_loaded
 tls.certificate_reloaded
 tls.reload_failed
 web.account_changed
+web.forward_kicked
 web.forward_withdrawn
 web.held_message_killed
 web.held_message_released

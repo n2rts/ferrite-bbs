@@ -1,7 +1,9 @@
 //! The web interface: log in; list, filter, and page through areas; search
 //! everything; read with previous/next, reply, and kill (as the BBS allows);
 //! send; mark an area read; settings (registration, password, SSH keys). For
-//! sysops: the hold queue, accounts and roles, and the forward queue. Plus
+//! sysops: the station's overview, partners, and forwarding sessions
+//! (`dashboard.rs`, charts drawn as SVG in `charts.rs`), the hold queue,
+//! accounts and roles, and the forward queue. Plus
 //! `/health` for monitoring, and an Atom feed per area at `/feed/{area}`.
 //!
 //! Server-rendered HTML, one stylesheet of its own (`static/app.css`), and
@@ -31,8 +33,12 @@ use ferrite_store::{AreaKind, ListEntry};
 use serde::Deserialize;
 
 mod account;
+mod charts;
+mod dashboard;
+pub mod insights;
 mod mail;
 mod sysop;
+mod traffic;
 mod ui;
 
 const SESSION_COOKIE: &str = "ferrite_session";
@@ -59,6 +65,9 @@ pub struct Web {
     /// Places for connections, and for HTTPS handshakes in progress (F124).
     connections: Arc<Admission>,
     handshakes: Arc<Admission>,
+    /// What only the daemon knows, for the station pages; none in tests
+    /// that don't need it.
+    insights: Option<Arc<dyn insights::Insights>>,
 }
 
 use ferrite_core::admission::{Admission, Ticket};
@@ -88,6 +97,7 @@ impl Web {
             health: Arc::new(health),
             connections: Admission::new("web", DEFAULT_CONNECTIONS),
             handshakes: Admission::new("https handshakes", DEFAULT_HANDSHAKES),
+            insights: None,
         }
     }
 
@@ -105,6 +115,13 @@ impl Web {
     /// (the daemon, on a config reload).
     pub fn with_permit(mut self, permit: ferrite_core::Live<Vec<Cidr>>) -> Self {
         self.permit = permit;
+        self
+    }
+
+    /// Where the station pages learn what only the running daemon knows,
+    /// and ask it for a forwarding call.
+    pub fn with_insights(mut self, insights: Arc<dyn insights::Insights>) -> Self {
+        self.insights = Some(insights);
         self
     }
 
@@ -130,6 +147,11 @@ impl Web {
             .route("/settings/totp/new", post(account::totp_new))
             .route("/settings/totp/confirm", post(account::totp_confirm))
             .route("/settings/totp/remove", post(account::totp_remove))
+            .route("/sysop", get(dashboard::overview))
+            .route("/sysop/partners", get(dashboard::partners_page))
+            .route("/sysop/partners/{call}", get(dashboard::partner))
+            .route("/sysop/partners/{call}/call", post(dashboard::call_now))
+            .route("/sysop/sessions", get(dashboard::sessions_page))
             .route("/sysop/users", get(sysop::users).post(sysop::set_roles))
             .route("/sysop/users/{login}", get(sysop::account).post(sysop::save_account))
             .route("/sysop/queue", get(sysop::queue))

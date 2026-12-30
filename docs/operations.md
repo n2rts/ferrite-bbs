@@ -639,6 +639,15 @@ each link's neighbor was last heard, how long the oldest mail has waited,
 the convers link and APRS-IS, and the errors logged since the start. The
 check and the daemon should be the same build.
 
+The web's sysop pages show it at a glance: `/sysop` has the health (ready,
+listeners, the store worker, a pending restart), today's numbers, what
+waits and what's held, traffic over 24 hours to a year (per hour, day, or
+week, UTC), each partner's state and latest sessions with a Call now
+button, the warnings and errors since the start, the radio links, and the
+places for connections in use. `/sysop/partners/CALL` is one partner's
+history, and `/sysop/sessions` every forwarding session, called or
+answered, with what it did and why one failed.
+
 The checks ask the daemon over the admin socket, which only its group may
 use, and that group also reads the database and the config. So NRPE runs
 them as the `ferrite` user through one sudo rule rather than joining the

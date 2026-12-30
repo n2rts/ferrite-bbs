@@ -1,0 +1,318 @@
+//! The sysop's station pages: the overview (health, numbers, traffic,
+//! partners), the partners and one partner's history, every session, and
+//! Call now. A fake daemon stands behind them. Fake calls throughout.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use ferrite_mailbox::Context;
+use ferrite_routing::{Routes, Station};
+use ferrite_store::{
+    Direction, NewMessage, Outcome, SessionCounts, SessionEnd, Store, StoreHandle, UserRecord,
+};
+use ferrite_web::insights::{EventCount, Insights, Link, Listener, Snapshot};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+/// The daemon, as far as the pages need one: a snapshot, and the calls
+/// asked for.
+#[derive(Default)]
+struct Fake {
+    kicks: Mutex<Vec<Option<String>>>,
+    refuse: Mutex<Option<String>>,
+    /// A listener failed: not ready.
+    broken: std::sync::atomic::AtomicBool,
+}
+
+impl Insights for Fake {
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            version: "0.1.0".into(),
+            build: "ferrite-bbs 0.1.0 (test)".into(),
+            started_at: now() - 3 * 86_400,
+            ready: !self.broken.load(std::sync::atomic::Ordering::Relaxed),
+            listeners: vec![Listener {
+                name: "telnet".into(),
+                transport: "tcp".into(),
+                address: "192.0.2.10:23".into(),
+                state: "listening".into(),
+                error: None,
+            }],
+            in_session: vec!["Q3DEF".into()],
+            events: vec![EventCount {
+                event: "forwarding.connect_failed".into(),
+                level: "warn".into(),
+                count: 4,
+                last_at: now() - 600,
+            }],
+            links: vec![Link {
+                port: "AXIP-1".into(),
+                neighbor: "Q2XYZ-9".into(),
+                state: "connected".into(),
+                last_heard: Some(now() - 120),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn kick(&self, partner: Option<&str>) -> Result<(), String> {
+        if let Some(why) = self.refuse.lock().unwrap().clone() {
+            return Err(why);
+        }
+        self.kicks.lock().unwrap().push(partner.map(String::from));
+        Ok(())
+    }
+}
+
+fn now() -> i64 {
+    jiff::Timestamp::now().as_second()
+}
+
+const ROUTES: &str = "[[partner]]\ncall = 'Q2XYZ'\nconnect = 'telnet q2xyz.example.org:23'\nareas = ['tech']\n\n\
+                      [[partner]]\ncall = 'Q3DEF'\nconnect = 'netrom Q3DEF-9'\nareas = ['tech']\n";
+
+async fn server() -> (SocketAddr, StoreHandle, Arc<Fake>) {
+    let mut store = Store::open_in_memory().unwrap();
+    let t = now();
+    store
+        .transaction(|tx| {
+            for (login, roles) in [("Q4GHI", "user"), ("Q1ABC", "user,sysop")] {
+                let id =
+                    tx.upsert_user(&UserRecord { login: login.into(), ..Default::default() })?;
+                tx.set_roles(id, roles)?;
+                tx.set_password_hash(id, &ferrite_store::auth::hash_password("web-pass").unwrap())?;
+            }
+            for (origin, kind) in [("fwd:Q2XYZ", 'B'), ("fwd:Q2XYZ", 'B'), ("web:Q4GHI", 'P')] {
+                let m = tx.insert_message(&NewMessage {
+                    kind: Some(kind),
+                    received_at: Some(t),
+                    raw: b"Subject: x\r\n\r\nx\r\n".to_vec(),
+                    origin: origin.into(),
+                    ..Default::default()
+                })?;
+                tx.queue_forward(m, "Q3DEF")?;
+            }
+            // Internet mail waiting: email's queue, not a partner's.
+            let mail = tx.insert_message(&NewMessage {
+                kind: Some('P'),
+                received_at: Some(t - 2 * 86_400),
+                raw: b"Subject: y\r\n\r\ny\r\n".to_vec(),
+                origin: "web:Q4GHI".into(),
+                ..Default::default()
+            })?;
+            tx.queue_forward(mail, ferrite_routing::SMTP_QUEUE)?;
+            Ok(())
+        })
+        .unwrap();
+    let session =
+        |s: &Store, p: &str, way, at: i64, outcome, connected, error: Option<&str>, sent| {
+            let id = s
+                .session_started(
+                    p,
+                    way,
+                    if way == Direction::Answer { "telnet" } else { "" },
+                    false,
+                    at,
+                )
+                .unwrap();
+            s.session_ended(
+                id,
+                &SessionEnd {
+                    ended_at: at + 30,
+                    duration_ms: 30_000,
+                    outcome,
+                    connected,
+                    via: connected.then(|| "telnet q2xyz.example.org:23".to_string()),
+                    error: error.map(String::from),
+                    counts: SessionCounts { sent, received: 1, ..Default::default() },
+                },
+            )
+            .unwrap();
+        };
+    session(&store, "Q2XYZ", Direction::Call, t - 7200, Outcome::Ok, true, None, 5);
+    session(
+        &store,
+        "Q2XYZ",
+        Direction::Call,
+        t - 3600,
+        Outcome::Failed,
+        false,
+        Some("connection refused"),
+        0,
+    );
+    session(
+        &store,
+        "Q2XYZ",
+        Direction::Call,
+        t - 1800,
+        Outcome::Failed,
+        false,
+        Some("connection refused"),
+        0,
+    );
+    session(&store, "Q3DEF", Direction::Answer, t - 900, Outcome::Ok, true, None, 2);
+    let handle = StoreHandle::spawn(store);
+    let cx = Arc::new(Context::new(
+        handle.clone(),
+        Arc::new(Routes::parse("t", ROUTES).unwrap()),
+        Station { callsign: "Q1ABC".parse().unwrap(), hosts: vec!["q1abc.example.org".into()] },
+        None,
+        Default::default(),
+    ));
+    let fake = Arc::new(Fake::default());
+    let web = ferrite_web::Web::new(
+        cx,
+        vec!["127.0.0.0/8".parse().unwrap()],
+        || serde_json::json!({ "status": "ok" }),
+    )
+    .with_insights(fake.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(web.serve(listener));
+    (addr, handle, fake)
+}
+
+/// (status, whole response).
+async fn request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    cookie: &str,
+    form: &str,
+) -> (u16, String) {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+    if !cookie.is_empty() {
+        req.push_str(&format!("Cookie: {cookie}\r\n"));
+    }
+    if method == "POST" {
+        req.push_str(&format!(
+            "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n",
+            form.len()
+        ));
+    }
+    req.push_str("\r\n");
+    req.push_str(form);
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).await.unwrap();
+    (out.get(9..12).and_then(|c| c.parse().ok()).unwrap_or(0), out)
+}
+
+async fn login(addr: SocketAddr, who: &str) -> String {
+    let (status, r) =
+        request(addr, "POST", "/login", "", &format!("login={who}&password=web-pass")).await;
+    assert_eq!(status, 303, "{r}");
+    r.lines()
+        .find_map(|l| l.strip_prefix("set-cookie: ").or_else(|| l.strip_prefix("Set-Cookie: ")))
+        .and_then(|c| c.split(';').next())
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_overview_shows_health_numbers_traffic_and_partners() {
+    let (addr, _store, _fake) = server().await;
+    let op = login(addr, "Q1ABC").await;
+    let (status, r) = request(addr, "GET", "/sysop", &op, "").await;
+    assert_eq!(status, 200, "{r}");
+    // Health, from the daemon.
+    assert!(r.contains("<span class=\"status good\">Ready</span>"), "{r}");
+    assert!(r.contains("1 of 1 listeners up"), "{r}");
+    // Today's numbers, from the store.
+    assert!(
+        r.contains("<span class=\"label\">Received today</span><span class=\"value\">3</span>"),
+        "{r}"
+    );
+    assert!(r.contains("href=\"/sysop/queue\">3</a>"), "three waiting for Q3DEF: {r}");
+    assert!(
+        r.contains("<span class=\"label\">Email waiting</span><span class=\"value\">1</span>"),
+        "the email apart: {r}"
+    );
+    // Traffic charts, each with its table.
+    assert!(
+        r.contains("<h3>Messages received</h3>") && r.contains("<h3>Sent to partners</h3>"),
+        "{r}"
+    );
+    assert!(r.contains("<th class=\"num\">From partners</th>"), "{r}");
+    // Partners: their state in words, from the history and the daemon.
+    assert!(r.contains("<span class=\"status warning\">2 failed in a row</span>"), "{r}");
+    assert!(r.contains("<span class=\"status active\">In session</span>"), "{r}");
+    assert!(r.contains("action=\"/sysop/partners/q2xyz/call\""), "{r}");
+    // What went wrong, and the radio.
+    assert!(r.contains("forwarding.connect_failed") && r.contains("Q2XYZ-9"), "{r}");
+    // Not for users.
+    let user = login(addr, "Q4GHI").await;
+    assert_eq!(request(addr, "GET", "/sysop", &user, "").await.0, 303);
+    assert_eq!(request(addr, "GET", "/sysop/partners", &user, "").await.0, 303);
+    assert_eq!(request(addr, "GET", "/sysop/sessions", &user, "").await.0, 303);
+    // A daemon that isn't ready says so.
+    _fake.broken.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (_, r) = request(addr, "GET", "/sysop", &op, "").await;
+    assert!(r.contains("<span class=\"status critical\">Not ready</span>"), "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partners_page_has_its_history() {
+    let (addr, _store, _fake) = server().await;
+    let op = login(addr, "Q1ABC").await;
+    let (_, r) = request(addr, "GET", "/sysop/partners", &op, "").await;
+    assert!(
+        r.contains("href=\"/sysop/partners/q2xyz\"")
+            && r.contains("href=\"/sysop/partners/q3def\""),
+        "{r}"
+    );
+    assert!(r.contains("telnet q2xyz.example.org:23"), "connect lines, for the sysop: {r}");
+    let (status, r) = request(addr, "GET", "/sysop/partners/q2xyz?range=7d", &op, "").await;
+    assert_eq!(status, 200, "{r}");
+    assert!(r.contains("<h1>Q2XYZ</h1>"), "{r}");
+    assert!(r.contains("href=\"/sysop/partners/q2xyz?range=7d\" aria-current=\"page\""), "{r}");
+    assert_eq!(r.matches("Didn&#39;t connect").count(), 2, "{r}");
+    assert!(r.contains("connection refused"), "the error, for the sysop: {r}");
+    assert!(r.contains("<h3>When sessions start</h3>"), "{r}");
+    assert!(r.contains("<span class=\"label\">Sent</span><span class=\"value\">5</span>"), "{r}");
+    assert_eq!(request(addr, "GET", "/sysop/partners/q9zzz", &op, "").await.0, 404);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sessions_are_filtered_and_paged() {
+    let (addr, _store, _fake) = server().await;
+    let op = login(addr, "Q1ABC").await;
+    let (_, r) = request(addr, "GET", "/sysop/sessions", &op, "").await;
+    assert!(r.contains("4 sessions."), "{r}");
+    let (_, r) = request(addr, "GET", "/sysop/sessions?outcome=failed", &op, "").await;
+    assert!(r.contains("2 sessions.") && !r.contains("<td>Answered"), "{r}");
+    let (_, r) = request(addr, "GET", "/sysop/sessions?partner=q3def&way=answer", &op, "").await;
+    assert!(r.contains("1 sessions.") && r.contains("<td>Answered</td>"), "{r}");
+    assert!(r.contains("<option value=\"Q3DEF\" selected>"), "{r}");
+    let (_, r) = request(addr, "GET", "/sysop/sessions?way=call", &op, "").await;
+    assert!(r.contains("3 sessions.") && !r.contains("<td>Answered"), "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn call_now_asks_the_daemon_and_says_so() {
+    let (addr, _store, fake) = server().await;
+    let op = login(addr, "Q1ABC").await;
+    let (status, r) =
+        request(addr, "POST", "/sysop/partners/q2xyz/call", &op, "back=%2Fsysop%2Fpartners").await;
+    assert_eq!(status, 303, "{r}");
+    assert!(r.to_ascii_lowercase().contains("location: /sysop/partners?called=q2xyz"), "{r}");
+    assert_eq!(*fake.kicks.lock().unwrap(), [Some("Q2XYZ".to_string())]);
+    let (_, r) = request(addr, "GET", "/sysop/partners?called=Q2XYZ", &op, "").await;
+    assert!(r.contains("Calling Q2XYZ now."), "{r}");
+    // Back only to a page here.
+    let (_, r) =
+        request(addr, "POST", "/sysop/partners/q2xyz/call", &op, "back=%2F%2Fevil.example.org")
+            .await;
+    assert!(r.to_ascii_lowercase().contains("location: /?called=q2xyz"), "{r}");
+    // A partner the rules don't name; a user; the daemon saying no.
+    assert_eq!(request(addr, "POST", "/sysop/partners/q9zzz/call", &op, "").await.0, 404);
+    let user = login(addr, "Q4GHI").await;
+    assert_eq!(request(addr, "POST", "/sysop/partners/q2xyz/call", &user, "").await.0, 303);
+    assert_eq!(fake.kicks.lock().unwrap().len(), 2, "the user's call wasn't asked");
+    *fake.refuse.lock().unwrap() = Some("this station is isolated".into());
+    let (status, r) = request(addr, "POST", "/sysop/partners/q3def/call", &op, "").await;
+    assert_eq!(status, 409, "{r}");
+    assert!(r.contains("Can't call Q3DEF now: this station is isolated"), "{r}");
+}
