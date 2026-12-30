@@ -10,6 +10,9 @@ use ferrite_store::{Store, StoreHandle};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+/// The one-time-code QR image on a page (other SVG may be there too).
+const QR: &str = "class=\"totp-qr\"";
+
 #[tokio::test(flavor = "multi_thread")]
 async fn https_health_despite_a_stalled_handshake() {
     let dir = tempfile::tempdir().unwrap();
@@ -188,7 +191,7 @@ async fn one_time_codes_are_set_up_over_https() {
     let op_http = login("q1abc", http, h).await;
     let (_, r) = request(http, h, "GET", "/settings", &op_http, "").await;
     assert!(
-        r.contains("One-time codes") && r.contains("only over HTTPS") && !r.contains("<svg"),
+        r.contains("One-time codes") && r.contains("only over HTTPS") && !r.contains(QR),
         "{r}"
     );
     let (_, r) = request(http, h, "POST", "/settings/totp/new", &op_http, "").await;
@@ -199,13 +202,10 @@ async fn one_time_codes_are_set_up_over_https() {
     let (_, r) = request(https, s, "POST", "/settings/totp/new", &op, "").await;
     assert!(r.contains("done=totp-started"), "{r}");
     let (_, r) = request(https, s, "GET", "/settings", &op, "").await;
-    assert!(
-        r.contains("<svg") && r.contains("Key: <code>") && r.contains("Finish setting up"),
-        "{r}"
-    );
+    assert!(r.contains(QR) && r.contains("Key: <code>") && r.contains("Finish setting up"), "{r}");
     // The plain page never shows a pending secret either.
     let (_, r) = request(http, h, "GET", "/settings", &op_http, "").await;
-    assert!(!r.contains("<svg") && !r.contains("Key: <code>"), "{r}");
+    assert!(!r.contains(QR) && !r.contains("Key: <code>"), "{r}");
     let id = store.call(|s| s.user_by_login("Q1ABC")).await.unwrap().unwrap().unwrap().id;
     let pending = store.call(move |s| s.totp(id)).await.unwrap().unwrap().unwrap().pending.unwrap();
     let now = jiff::Timestamp::now().as_second();
@@ -219,7 +219,7 @@ async fn one_time_codes_are_set_up_over_https() {
     assert_eq!(store.call(|s| s.totp_users()).await.unwrap().unwrap(), [id]);
     let (_, r) = request(https, s, "GET", "/settings", &op, "").await;
     assert!(
-        r.contains("Set up 20") && r.contains("Replace with a new one") && !r.contains("<svg"),
+        r.contains("Set up 20") && r.contains("Replace with a new one") && !r.contains(QR),
         "{r}"
     );
 

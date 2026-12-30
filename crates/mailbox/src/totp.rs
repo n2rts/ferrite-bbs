@@ -128,7 +128,7 @@ pub fn qr_svg(text: &str) -> Option<String> {
         let _ = write!(path, "M{} {}h1v1h-1z", i % w + quiet, i / w + quiet);
     }
     Some(format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {size} {size}\" width=\"{px}\" \
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" class=\"totp-qr\" viewBox=\"0 0 {size} {size}\" width=\"{px}\" \
          height=\"{px}\" shape-rendering=\"crispEdges\" role=\"img\" aria-label=\"QR code\">\
          <rect width=\"{size}\" height=\"{size}\" fill=\"#fff\"/><path fill=\"#000\" d=\"{path}\"/></svg>",
         px = size * 5
@@ -349,6 +349,8 @@ mod tests {
         );
         let svg = qr_svg(&u).unwrap();
         assert!(svg.starts_with("<svg") && svg.contains("<path fill=\"#000\" d=\"M"), "{svg}");
+        // The web's tests find the code on a page by this.
+        assert!(svg.contains("class=\"totp-qr\""), "{svg}");
         let text = qr_text(&u).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         let width = lines[0].chars().count();

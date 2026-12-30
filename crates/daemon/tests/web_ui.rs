@@ -116,6 +116,32 @@ impl Http {
     }
 }
 
+/// The element that starts at `open` (a `<div ...>` tag), up to its own
+/// `</div>`, nested divs and all.
+fn div<'a>(html: &'a str, open: &str) -> &'a str {
+    let start = html.find(open).unwrap_or_else(|| panic!("no {open} in {html}"));
+    let mut depth = 0;
+    let mut i = start;
+    loop {
+        let rest = &html[i..];
+        let (next_open, next_close) = (rest.find("<div"), rest.find("</div>"));
+        match (next_open, next_close) {
+            (Some(o), Some(c)) if o < c => {
+                depth += 1;
+                i += o + 4;
+            }
+            (_, Some(c)) => {
+                depth -= 1;
+                i += c + 6;
+                if depth == 0 {
+                    return &html[start..i];
+                }
+            }
+            _ => panic!("{open} isn't closed in {html}"),
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn user_and_sysop_pages() {
     let (addr, store) = server().await;
@@ -142,8 +168,8 @@ async fn user_and_sysop_pages() {
         "{r}"
     );
     // Every action is a button: no links among them.
-    let actions = &r[r.find("<div class=\"actions\">").unwrap()..];
-    let actions = &actions[..actions.find("</div>").unwrap()];
+    let actions = div(&r, "<div class=\"actions\">");
+    assert!(actions.contains("Previous") && actions.contains("Kill"), "{actions}");
     assert!(!actions.contains("<a "), "{actions}");
     assert!(r.contains("/area/tech/2/kill"), "own message: {r}");
     let (_, r) = me.get("/area/tech/1").await;
