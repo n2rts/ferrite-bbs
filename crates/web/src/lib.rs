@@ -6,8 +6,9 @@
 //! accounts and roles, and the forward queue. Plus
 //! `/health` for monitoring, and an Atom feed per area at `/feed/{area}`.
 //!
-//! Server-rendered HTML, one stylesheet of its own (`static/app.css`), and
-//! no inline styles or scripts: every response carries a Content-Security-
+//! Server-rendered HTML, one stylesheet and one script of its own
+//! (`static/app.css`, and `static/app.js`, which only adds to pages that
+//! work without it), and no inline styles or scripts: every response carries a Content-Security-
 //! Policy that allows neither (`ui.rs`). Everything shown is escaped.
 //! Sessions are a random token in an `HttpOnly`, `SameSite=Strict` cookie;
 //! the viewer's theme is a cookie of its own. Accounts and passwords are

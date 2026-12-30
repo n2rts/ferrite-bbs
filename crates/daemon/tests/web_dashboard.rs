@@ -251,6 +251,10 @@ async fn the_overview_shows_health_numbers_traffic_and_partners() {
     assert_eq!(status, 200, "{r}");
     // Health, from the daemon.
     assert!(r.contains("<span class=\"status good\">Ready</span>"), "{r}");
+    // The parts that change by the minute refresh themselves (app.js).
+    for part in ["health", "kpis", "partners"] {
+        assert!(r.contains(&format!("id=\"{part}\" data-live=\"30\"")), "{part}: {r}");
+    }
     assert!(r.contains("1 of 1 listeners up"), "{r}");
     // Today's numbers, from the store.
     assert!(
@@ -367,6 +371,9 @@ async fn the_log_page_shows_the_kept_lines() {
     assert!(r.contains("&lt;script&gt;") && !r.contains("<script>"), "escaped: {r}");
     assert_eq!(r.matches("<b>peer</b>=192.0.2.1:4000").count(), 1, "the span's, once: {r}");
     assert!(r.contains("before=41\" rel=\"next\">Older"), "{r}");
+    assert!(r.contains("id=\"log\" data-live=\"30\""), "the newest page follows the log: {r}");
+    let (_, older) = request(addr, "GET", "/sysop/logs?before=41", &op, "").await;
+    assert!(older.contains("id=\"log\">"), "an older page stays: {older}");
     let (_, _) = request(addr, "GET", "/sysop/logs?before=41", &op, "").await;
     assert_eq!(fake.asked.lock().unwrap().clone().unwrap().before, Some(41));
     let (_, r) = request(addr, "GET", "/sysop", &op, "").await;

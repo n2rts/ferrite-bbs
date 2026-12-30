@@ -88,8 +88,11 @@ pub(crate) async fn logs(
             "<div class=\"card section\"><p class=\"empty\">No lines kept match.</p></div>",
         );
     } else {
-        body.push_str(
-            "<div class=\"card flush section\"><div class=\"table-wrap\"><table class=\"log\"><thead><tr><th>Time (UTC)</th>\
+        // The newest page follows the log as it grows; an older one stays.
+        let live = if q.before.is_none() { " data-live=\"30\"" } else { "" };
+        let _ = write!(
+            body,
+            "<div class=\"card flush section\" id=\"log\"{live}><div class=\"table-wrap\"><table class=\"log\"><thead><tr><th>Time (UTC)</th>\
              <th>Level</th><th>Event</th><th>What</th></tr></thead><tbody>",
         );
         for l in &lines {

@@ -12,8 +12,10 @@ use axum::response::{Html, IntoResponse, Response};
 
 use crate::{Login, Web, esc, seg};
 
-/// The stylesheet, and the station's icon.
+/// The stylesheet, the script (enhancements only: every page works
+/// without it), and the station's icon.
 pub(crate) const CSS: &str = include_str!("../static/app.css");
+pub(crate) const JS: &str = include_str!("../static/app.js");
 pub(crate) const ICON: &str = include_str!("../static/icon.svg");
 
 /// A short hash of an asset, for its URL: a new build's file gets a new
@@ -29,6 +31,7 @@ fn version(bytes: &str) -> String {
 }
 
 static CSS_VERSION: LazyLock<String> = LazyLock::new(|| version(CSS));
+static JS_VERSION: LazyLock<String> = LazyLock::new(|| version(JS));
 static ICON_VERSION: LazyLock<String> = LazyLock::new(|| version(ICON));
 
 /// The policy every response carries: this server's own stylesheet,
@@ -46,11 +49,12 @@ pub(crate) fn security_headers(headers: &mut HeaderMap) {
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
 }
 
-/// A static asset: the stylesheet or the icon, cached for a year (its URL
-/// changes with it).
+/// A static asset: the stylesheet, the script, or the icon, cached for a
+/// year (its URL changes with it).
 pub(crate) fn asset(name: &str) -> Response {
     let (body, kind) = match name {
         "app.css" => (CSS, "text/css; charset=utf-8"),
+        "app.js" => (JS, "text/javascript; charset=utf-8"),
         "icon.svg" => (ICON, "image/svg+xml"),
         _ => return (StatusCode::NOT_FOUND, "no such file").into_response(),
     };
@@ -319,7 +323,7 @@ pub(crate) fn render(web: &Web, who: Option<&Login>, p: &Page<'_>, body: &str) -
          <meta name=\"color-scheme\" content=\"light dark\">\
          <title>{title} - {own_e}</title>\
          <link rel=\"stylesheet\" href=\"/static/app.css?v={css}\">\
-         <link rel=\"icon\" href=\"/static/icon.svg?v={icon}\" type=\"image/svg+xml\"></head>\
+         <link rel=\"icon\" href=\"/static/icon.svg?v={icon}\" type=\"image/svg+xml\"><script src=\"/static/app.js?v={js}\" defer></script></head>\
          <body><div class=\"frame\">\
          <aside class=\"side\">{brand}<nav aria-label=\"Main\">{nav}</nav><div class=\"side-foot\">{account}</div></aside>\
          <header class=\"topbar\"><div class=\"topbar-row\">{brand}<details><summary>Menu</summary>\
@@ -329,6 +333,7 @@ pub(crate) fn render(web: &Web, who: Option<&Login>, p: &Page<'_>, body: &str) -
         title = esc(p.title),
         own_e = esc(&own),
         css = *CSS_VERSION,
+        js = *JS_VERSION,
         icon = *ICON_VERSION,
         narrow = if p.narrow { " narrow" } else { "" },
     ))
@@ -352,7 +357,7 @@ pub(crate) fn login(web: &Web, message: &str) -> Html<String> {
          <meta name=\"color-scheme\" content=\"light dark\">\
          <title>Log in - {own}</title>\
          <link rel=\"stylesheet\" href=\"/static/app.css?v={css}\">\
-         <link rel=\"icon\" href=\"/static/icon.svg?v={icon}\" type=\"image/svg+xml\"></head>\
+         <link rel=\"icon\" href=\"/static/icon.svg?v={icon}\" type=\"image/svg+xml\"><script src=\"/static/app.js?v={js}\" defer></script></head>\
          <body><main class=\"login-wrap\"><div class=\"card login-card\">\
          <a class=\"brand\" href=\"/\">{MARK}<span>{own} <small>BBS</small></span></a>\
          <h1 class=\"visually-hidden\">Log in</h1>{message}\
@@ -364,6 +369,7 @@ pub(crate) fn login(web: &Web, message: &str) -> Html<String> {
          <button class=\"primary\">Log in</button></form>{station}</div>{theme}</main></body></html>",
         own = esc(&own),
         css = *CSS_VERSION,
+        js = *JS_VERSION,
         icon = *ICON_VERSION,
         theme = theme_form(),
         station = if *web.public_station.get() {

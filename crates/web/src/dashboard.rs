@@ -238,7 +238,7 @@ pub(crate) async fn overview(
         .collect();
     let held_note = charts::segmented("Held by reason", &held_parts);
     let problems: u64 = snap.events.iter().map(|e| e.count).sum();
-    body.push_str("<div class=\"kpis section\">");
+    body.push_str("<div class=\"kpis section\" id=\"kpis\" data-live=\"30\">");
     body.push_str(&ui::tile("Received today", &ui::count(received_today), "since 00:00 UTC"));
     body.push_str(&ui::tile(
         "Sent to partners today",
@@ -405,7 +405,7 @@ fn health(snap: &Snapshot, now: i64) -> String {
         format!("<span class=\"muted small\">{}</span>", esc(&snap.build))
     };
     format!(
-        "<section class=\"card\"><header><h2>Health</h2>{build}</header><div class=\"actions\">{}</div></section>",
+        "<section class=\"card\" id=\"health\" data-live=\"30\"><header><h2>Health</h2>{build}</header><div class=\"actions\">{}</div></section>",
         items.join("")
     )
 }
@@ -434,7 +434,7 @@ fn partner_overview(
         return "<section class=\"card section\"><h2>Partners</h2><p class=\"empty\">No forwarding partners in the routing rules.</p></section>".into();
     }
     let mut t = String::from(
-        "<section class=\"card flush section\"><header><h2>Partners</h2>\
+        "<section class=\"card flush section\" id=\"partners\" data-live=\"30\"><header><h2>Partners</h2>\
          <a class=\"small\" href=\"/sysop/partners\">All partners</a></header><div class=\"table-wrap\"><table><thead><tr>\
          <th>Partner</th><th>State</th><th>Last contact</th><th class=\"num\">Waiting</th><th>14 days</th>\
          <th>Latest sessions</th><th></th></tr></thead><tbody>",

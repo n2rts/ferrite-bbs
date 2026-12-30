@@ -823,9 +823,17 @@ async fn every_page_carries_the_policy_and_nothing_inline() {
             assert!(lower.contains(h), "{path}: no {h}: {r}");
         }
         if lower.contains("content-type: text/html") {
-            for inline in [" style=", "<style", "<script"] {
+            for inline in [" style=", "<style"] {
                 assert!(!lower.contains(inline), "{path}: {inline}: {r}");
             }
+            // One script, the server's own file, and nothing inline.
+            let tag = "<script src=\"/static/app.js?v=";
+            assert_eq!(lower.matches(tag).count(), 1, "{path}: {r}");
+            let at = lower.find(tag).unwrap() + tag.len();
+            let (v, after) = lower[at..].split_at(12);
+            assert!(v.bytes().all(|b| b.is_ascii_hexdigit()), "{path}: {v}");
+            assert!(after.starts_with("\" defer></script>"), "{path}: {after}");
+            assert_eq!(lower.matches("<script").count(), 1, "{path}: inline script: {r}");
         }
     }
     // Refused by the access list: the headers all the same.
@@ -862,6 +870,12 @@ async fn assets_are_served_and_linked_by_content() {
     assert_eq!(status, 200);
     assert!(icon.to_ascii_lowercase().contains("content-type: image/svg+xml"), "{icon}");
     assert_eq!(anon.get("/static/secret.toml").await.0, 404);
+    let (status, js) = anon.get("/static/app.js").await;
+    assert_eq!(status, 200);
+    let lower = js.to_ascii_lowercase();
+    assert!(lower.contains("content-type: text/javascript; charset=utf-8"), "{js}");
+    assert!(lower.contains("cache-control: public, max-age=31536000, immutable"), "{js}");
+    assert!(js.contains("\"use strict\";"), "the script itself");
     let (_, page) = anon.get("/").await;
     let at = page.find("/static/app.css?v=").expect("the stylesheet's link") + 18;
     let v = &page[at..at + 12];
