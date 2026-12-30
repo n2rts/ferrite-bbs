@@ -8,9 +8,12 @@ mail and chat over the protocols people already use: telnet, SSH, SMTP,
 POP3, IMAP, NNTP, a web interface, and IRC. It forwards with the BBSes
 already on the network, JNOS, LinBPQ, and FBB among them, unmodified.
 
-> **Status:** pre-release. Everything below works and is tested, including
-> against stock JNOS 2.0r-rc, LinBPQ 6.0.26.1, and LinFBB 7.0.15 in an
-> isolated test network. It has **not yet run on the air**.
+> **Pre-release.** Ferrite is in production at one station, forwarding mail
+> over NET/ROM via AXIP. Direct RF operation through a modem or TNC is
+> not yet supported.
+>
+> Forwarding interoperability has been tested in an isolated network with
+> stock JNOS 2.0r-rc, LinBPQ 6.0.26.1, and LinFBB 7.0.15.
 
 ## What it does
 
