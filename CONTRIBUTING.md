@@ -55,6 +55,7 @@ cargo fmt --all
 cargo clippy --all-targets -- -D warnings   # must be warning-free
 cargo test --all-targets
 cargo deny check                            # dependency licenses, advisories, sources
+node --test crates/web/tests/app.test.cjs   # the web's script (Node 20 or later; nothing installed)
 ```
 
 CI runs all of these, on Linux, Windows, and macOS. Unix-only code (the admin
