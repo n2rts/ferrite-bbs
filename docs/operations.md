@@ -631,10 +631,13 @@ read each forwarding round (`[forward] interval_minutes`), so they can be
 that far behind. An idle AXIP link shows
 `disconnected` in `status`, so `links` goes by when the neighbor was last
 heard (NODES broadcasts at least). Each partner's last session, called
-or answered, and how many have failed in a row come from the forwarding
-session history in the database: every session either way, with what it
-did as far as it got and how it ended, kept 400 days (one cut off by a
-stop is marked interrupted at the next start). `status` shows the same things: when
+or answered, and how many have failed in a row (said when it's more than
+one) come from the forwarding session history in the database: every
+session either way, with what it did as far as it got and how it ended,
+kept 400 days (one cut off by a stop is marked interrupted at the next
+start). Sessions count in the order they ended: a partner that calls in
+while being called is answered as the call goes on, and whichever of the
+two ends last is its last session. `status` shows the same things: when
 each link's neighbor was last heard, how long the oldest mail has waited,
 the convers link and APRS-IS, and the errors logged since the start. The
 check and the daemon should be the same build.
@@ -650,19 +653,29 @@ answered, with what it did and why one failed. `/sysop/node` is the
 node: each AXIP port's link, neighbor, and frames and bytes in and out,
 and over the last day, week, or month the traffic on each port, how much
 of the time each link was up, and the NET/ROM nodes known, from numbers
-the daemon samples every 5 minutes and keeps 35 days; then the node table
-and who's been heard. `/sysop/logs` has the latest log lines, by level,
-component, and text: the last 5,000 since
-the daemon started, and the last 1,000 warnings and errors apart, as
-`[log]` filters them; the journal keeps the rest.
+the daemon samples every 5 minutes and keeps 35 days (a time with no
+sample, such as while the daemon was stopped, is a gap and says "no
+sample", never a link down); then the node table and who's been heard.
+`/sysop/logs` has the latest log lines, by level, component, and text:
+the last 5,000 since the daemon started, and the last 1,000 warnings and
+errors apart, as `[log]` filters them; the journal keeps the rest.
+
+With scripts on, the live parts of these pages refresh every 30 seconds.
+A refresh that fails or takes over 25 seconds leaves them as they were,
+with a notice above them saying since when, until one works. Signed out
+in the meantime, the page is loaded again, which goes to the login.
 
 `/station` is the station page: traffic, the partners and how they're
 doing, and the node's neighbors. Logged-in users see it; with `[web]
 public_station = true` (a reload applies it) so does anyone `permit` lets
 in, without logging in, and the login page links to it. That public view
-is counts by the day only: no logins, subjects, addresses, connect lines,
-error text, or version, and it's drawn at most once a minute however
-often it's asked for.
+shows traffic counted by the day, each partner's call, its state now (in
+session, OK, or how many failed in a row) and the day it was last in
+contact, and each radio neighbor's call, its link now, and the day it was
+last heard. Never logins, subjects, addresses, connect lines, error
+text, or the version, and no time finer than a day. It's drawn at most
+once a minute however often it's asked for, and visitors who come while
+it's being drawn share that drawing.
 
 The checks ask the daemon over the admin socket, which only its group may
 use, and that group also reads the database and the config. So NRPE runs

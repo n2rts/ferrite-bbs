@@ -192,6 +192,18 @@ async fn the_public_page_shows_counts_and_nothing_else() {
     // The node's neighbors, but not its table of nodes; Station marked.
     assert!(r.contains("<strong>Q2XYZ-9</strong>") && !r.contains("Q3DEF-2"), "{r}");
     assert!(r.contains("href=\"/station\" aria-current=\"page\""), "{r}");
+    // When the partner was last in contact (10 minutes ago) and the
+    // neighbor last heard (one), to the day only.
+    let day = |t: i64| {
+        jiff::Timestamp::from_second(t.div_euclid(86_400) * 86_400)
+            .unwrap()
+            .strftime("%Y-%m-%d")
+            .to_string()
+    };
+    for t in [now() - 600, now() - 60] {
+        assert!(r.contains(&format!("<time datetime=\"{}\">", day(t))), "{r}");
+    }
+    assert!(!r.contains(" min ago") && !r.contains("just now"), "{r}");
 
     // Drawn at most once a minute: a new message isn't on it yet, while a
     // logged-in user (never cached) sees it at once.
@@ -236,6 +248,7 @@ async fn a_user_sees_more() {
     assert!(r.contains("href=\"/station?range=24h\" aria-current=\"page\""), "{r}");
     // Still no connect lines or errors: those are the sysop's.
     assert!(!r.contains("q2xyz.example.org") && !r.contains("connection refused by far"), "{r}");
-    // The NET/ROM node table too.
+    // The NET/ROM node table too, and when each was last in touch.
     assert!(r.contains("NET/ROM nodes</h2>") && r.contains("<strong>Q3DEF-2</strong>"), "{r}");
+    assert!(r.contains(">10 min ago<") && r.contains(">1 min ago<"), "{r}");
 }

@@ -60,15 +60,20 @@ pub(crate) async fn station(
         Some(h) => esc(h),
         None => String::new(),
     });
-    if me.is_none()
-        && let Some(body) = web
-            .public_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&range.key())
-            .filter(|(at, _)| at.elapsed() < CACHE_FOR)
-            .map(|(_, b)| b.clone())
+    // For anyone without a login, the range's page as drawn in the last
+    // minute; visitors who come while it's being drawn wait for it, so the
+    // store is asked once for them all.
+    let mut cached = match me {
+        None => Some(web.public_cache[range as usize].lock().await),
+        Some(_) => None,
+    };
+    if let Some(body) = cached
+        .as_ref()
+        .and_then(|c| c.as_ref())
+        .filter(|(at, _)| at.elapsed() < CACHE_FOR)
+        .map(|(_, b)| b.clone())
     {
+        drop(cached);
         return ui::render(&web, None, &page, &body).into_response();
     }
     let now = jiff::Timestamp::now().as_second();
@@ -95,12 +100,10 @@ pub(crate) async fn station(
         Err(r) => return r,
     };
     let body = body(&web, &numbers, range, start, b.step, n, spark_start, now, logged_in);
-    if me.is_none() {
-        web.public_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(range.key(), (Instant::now(), body.clone()));
+    if let Some(c) = cached.as_mut() {
+        **c = Some((Instant::now(), body.clone()));
     }
+    drop(cached);
     ui::render(&web, me.as_ref(), &page, &body).into_response()
 }
 
@@ -206,6 +209,10 @@ fn body(
     }
     out.push_str("</div></div>");
 
+    // When each partner and neighbor was last in touch: how long ago for a
+    // logged-in user; without a login, the day, as the rest of it is.
+    let last = |t: i64| if logged_in { ui::ago(t, now) } else { ui::day(t, now) };
+
     // Partners: their state, never their addresses or errors.
     if !calls.is_empty() {
         out.push_str(
@@ -223,9 +230,7 @@ fn body(
                  <td class=\"num\">{}</td><td>{}</td></tr>",
                 esc(call),
                 ui::status(kind, &word),
-                h.and_then(|h| h.last_contact)
-                    .map(|t| ui::ago(t, now))
-                    .unwrap_or_else(|| "never".into()),
+                h.and_then(|h| h.last_contact).map(last).unwrap_or_else(|| "never".into()),
                 ui::count(t.sent),
                 ui::count(t.received),
                 charts::sparkline(
@@ -254,7 +259,7 @@ fn body(
                 "<tr><td><strong>{}</strong></td><td>{}</td><td class=\"nowrap\">{}</td></tr>",
                 esc(&p.neighbor),
                 ui::status(kind, &p.link),
-                p.heard.map(|t| ui::ago(t, now)).unwrap_or_else(|| "never".into()),
+                p.heard.map(last).unwrap_or_else(|| "never".into()),
             );
         }
         out.push_str("</tbody></table></div></section>");
@@ -283,4 +288,65 @@ fn body(
         out.push_str("</tbody></table></div></section>");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::insights::{Insights, Snapshot};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Counts the page's drawings: each asks for one snapshot.
+    #[derive(Default)]
+    struct Drawings(AtomicUsize);
+
+    impl Insights for Drawings {
+        fn snapshot(&self) -> Snapshot {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Snapshot::default()
+        }
+        fn kick(&self, _: Option<&str>) -> Result<(), String> {
+            Err("not here".into())
+        }
+    }
+
+    /// Visitors without a login who come while the page is being drawn
+    /// wait for that drawing, rather than each asking the store; another
+    /// range is drawn apart, and a logged-in user never waits on them.
+    #[tokio::test]
+    async fn visitors_at_once_share_one_drawing() {
+        let store =
+            ferrite_store::StoreHandle::spawn(ferrite_store::Store::open_in_memory().unwrap());
+        let cx = ferrite_mailbox::Context::new(
+            store.clone(),
+            Arc::new(ferrite_routing::Routes::default()),
+            ferrite_routing::Station { callsign: "Q1ABC".parse().unwrap(), hosts: vec![] },
+            None,
+            Default::default(),
+        );
+        let drawings = Arc::new(Drawings::default());
+        let web = Web::new(Arc::new(cx), vec![], || serde_json::json!({}))
+            .with_public_station(ferrite_core::Live::new(true))
+            .with_insights(drawings.clone());
+        let read = |range: &str| {
+            let q = StationQuery { range: Some(range.into()) };
+            station(State(web.clone()), HeaderMap::new(), Query(q))
+        };
+        // The store is held until both visitors have asked: the first is
+        // drawing (waiting on the store), the second waiting on the first.
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        store.call_later(move |_| {
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+        });
+        let (a, b, ()) = tokio::join!(biased; read("30d"), read("30d"), async {
+            go.send(()).unwrap();
+        });
+        assert_eq!((a.status().as_u16(), b.status().as_u16()), (200, 200));
+        assert_eq!(drawings.0.load(Ordering::Relaxed), 1, "one drawing for both");
+        assert_eq!(read("30d").await.status(), 200);
+        assert_eq!(drawings.0.load(Ordering::Relaxed), 1, "and the minute's for the next");
+        assert_eq!(read("7d").await.status(), 200);
+        assert_eq!(drawings.0.load(Ordering::Relaxed), 2, "another range, its own");
+    }
 }

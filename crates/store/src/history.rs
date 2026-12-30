@@ -129,14 +129,17 @@ pub struct SessionFilter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartnerHistory {
     pub partner: String,
-    /// The latest session, finished or not.
+    /// The latest session, finished or not: the one that ended last, one
+    /// not ended counted at its start. A partner that calls in while it's
+    /// being called is answered as the call goes on, so the session that
+    /// began last needn't be the one that ended last.
     pub last: SessionRecord,
     /// When the latest session that ended well ended.
     pub last_ok: Option<i64>,
     /// When the latest session that reached the partner began.
     pub last_contact: Option<i64>,
-    /// Sessions that failed since the latest that ended well (interrupted
-    /// ones aren't counted either way).
+    /// Sessions that ended in failure after the latest that ended well
+    /// (interrupted ones aren't counted either way).
     pub failures_in_a_row: i64,
 }
 
@@ -295,36 +298,42 @@ impl Store {
     }
 
     /// Each partner's sessions summed up: the latest, the latest that ended
-    /// well, the latest contact, and the failures since.
+    /// well, the latest contact, and the failures since. Sessions go in the
+    /// order they ended (one not ended, at its start), then by id, since a
+    /// second is as fine as the times are kept.
     pub fn partner_histories(&self) -> Result<Vec<PartnerHistory>> {
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT {COLUMNS} FROM forward_sessions WHERE id IN \
-             (SELECT MAX(id) FROM forward_sessions GROUP BY partner) ORDER BY partner"
+        let partners = self
+            .conn
+            .prepare("SELECT DISTINCT partner FROM forward_sessions ORDER BY partner")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut latest = self.conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM forward_sessions WHERE partner = ?1 \
+             ORDER BY COALESCE(ended_at, started_at) DESC, id DESC LIMIT 1"
         ))?;
-        let latest = stmt
-            .query_map([], record)?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-            .into_iter()
-            .map(finish)
-            .collect::<Result<Vec<_>>>()?;
-        let mut out = Vec::with_capacity(latest.len());
-        for last in latest {
-            let (last_ok, last_contact, failures_in_a_row) = self.conn.query_row(
-                "SELECT \
-                   (SELECT MAX(COALESCE(ended_at, started_at)) FROM forward_sessions \
-                    WHERE partner = ?1 AND outcome = 'ok'), \
-                   (SELECT MAX(started_at) FROM forward_sessions \
-                    WHERE partner = ?1 AND connected), \
-                   (SELECT COUNT(*) FROM forward_sessions WHERE partner = ?1 \
-                    AND outcome = 'failed' AND id > COALESCE((SELECT MAX(id) \
-                    FROM forward_sessions WHERE partner = ?1 AND outcome = 'ok'), 0))",
-                params![last.partner],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
+        let mut latest_ok = self.conn.prepare(
+            "SELECT COALESCE(ended_at, started_at) AS t, id FROM forward_sessions \
+             WHERE partner = ?1 AND outcome = 'ok' ORDER BY t DESC, id DESC LIMIT 1",
+        )?;
+        let mut since = self.conn.prepare(
+            "SELECT \
+               (SELECT MAX(started_at) FROM forward_sessions \
+                WHERE partner = ?1 AND connected), \
+               (SELECT COUNT(*) FROM forward_sessions WHERE partner = ?1 \
+                AND outcome = 'failed' AND (COALESCE(ended_at, started_at), id) > (?2, ?3))",
+        )?;
+        let mut out = Vec::with_capacity(partners.len());
+        for partner in partners {
+            let last = finish(latest.query_row(params![partner], record)?)?;
+            let ok: Option<(i64, i64)> =
+                latest_ok.query_row(params![partner], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let (ok_at, ok_id) = ok.unwrap_or((i64::MIN, i64::MIN));
+            let (last_contact, failures_in_a_row) =
+                since.query_row(params![partner, ok_at, ok_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
             out.push(PartnerHistory {
-                partner: last.partner.clone(),
+                partner,
                 last,
-                last_ok,
+                last_ok: ok.map(|(t, _)| t),
                 last_contact,
                 failures_in_a_row,
             });
@@ -467,5 +476,29 @@ mod tests {
         assert_eq!(h[0].last_contact, Some(300), "the failed session at 300 did reach it");
         assert_eq!(h[0].failures_in_a_row, 2, "300 and 500, since 200; 400 was interrupted");
         assert_eq!((h[1].last_ok, h[1].last_contact, h[1].failures_in_a_row), (None, None, 1));
+    }
+
+    /// The partner calls in while being called: its call, answered
+    /// receive-only, begins after ours and ends before it. Ours ended last,
+    /// so ours is the latest, whichever way each went; in the same second,
+    /// the one begun later.
+    #[test]
+    fn crossed_sessions_are_summed_up_by_when_they_ended() {
+        let crossed = |ours: Outcome, theirs: Outcome, theirs_ended: i64| {
+            let s = Store::open_in_memory().unwrap();
+            let call = s.session_started("Q2XYZ", Direction::Call, "", false, 100).unwrap();
+            let answer =
+                s.session_started("Q2XYZ", Direction::Answer, "netrom", true, 110).unwrap();
+            s.session_ended(answer, &end(theirs, theirs_ended, 0)).unwrap();
+            s.session_ended(call, &end(ours, 130, 0)).unwrap();
+            let h = s.partner_histories().unwrap().pop().unwrap();
+            let last = if h.last.id == call { "call" } else { "answer" };
+            (last, h.last.outcome, h.last_ok, h.failures_in_a_row)
+        };
+        let (ok, failed) = (Outcome::Ok, Outcome::Failed);
+        assert_eq!(crossed(ok, failed, 120), ("call", ok, Some(130), 0));
+        assert_eq!(crossed(failed, ok, 120), ("call", failed, Some(120), 1));
+        assert_eq!(crossed(failed, ok, 130), ("answer", ok, Some(130), 0));
+        assert_eq!(crossed(ok, ok, 120).2, Some(130), "the success that ended last");
     }
 }

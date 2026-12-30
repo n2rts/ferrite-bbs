@@ -278,6 +278,10 @@ mod tests {
         assert_eq!(Range::parse(Some("7d")), Range::Week);
         assert_eq!(Range::parse(Some("1000d")), Range::Month, "anything else is the default");
         assert_eq!(Range::parse(None), Range::Month);
+        // The public page's cache has a place for each, by its number.
+        for (i, r) in Range::ALL.into_iter().enumerate() {
+            assert_eq!(r as usize, i, "{r:?}");
+        }
         let now = 1_798_567_020; // Tue 2026-12-29 17:57Z
         assert_eq!(Range::Week.start(now), 1_798_502_400 - 6 * 86_400);
         assert_eq!(Range::Day.start(now), 1_798_563_600 - 23 * 3600);

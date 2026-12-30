@@ -211,6 +211,9 @@ fn partners(r: &StatusReport, now: jiff::Timestamp, warn: u64, crit: u64) -> Out
         }
         if let Some(res) = p.last_result.as_deref().filter(|r| r.starts_with("failed")) {
             let _ = write!(s, ", last session {res}");
+            if p.failures_in_a_row > 1 {
+                let _ = write!(s, " ({} failed in a row)", p.failures_in_a_row);
+            }
         }
         parts.push(s);
         if let Some(w) = waited {
@@ -478,6 +481,13 @@ mod tests {
             o.text
         );
         assert!(o.perf.contains(&"'Q2XYZ_waiting'=10800s".to_string()), "{:?}", o.perf);
+        // A failure that's one of several says how many, as status does.
+        r.partners[0].failures_in_a_row = 3;
+        let o = run(Mode::Partners, &r);
+        assert!(o.text.contains("last session failed: no route (3 failed in a row)"), "{}", o.text);
+        assert_eq!(o.code, Code::Warning, "judged by the wait still");
+        r.partners[0].failures_in_a_row = 1;
+        assert!(!run(Mode::Partners, &r).text.contains("in a row"));
         r.partners[0].waiting_since = Some(ago(7 * 3600));
         assert_eq!(run(Mode::Partners, &r).code, Code::Critical);
         let tight = Limits { warn: Some(10), crit: Some(20), window: None };

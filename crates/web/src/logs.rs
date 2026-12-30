@@ -83,16 +83,18 @@ pub(crate) async fn logs(
         esc(&q.event),
         esc(&q.q),
     );
+    // The newest page follows the log as it grows, an older one stays: the
+    // lines and the link to older ones change together, and a filter that
+    // matches nothing yet shows what comes to match it.
+    let live = if q.before.is_none() { " data-live=\"30\"" } else { "" };
+    let _ = write!(body, "<div id=\"log\"{live}>");
     if lines.is_empty() {
         body.push_str(
             "<div class=\"card section\"><p class=\"empty\">No lines kept match.</p></div>",
         );
     } else {
-        // The newest page follows the log as it grows; an older one stays.
-        let live = if q.before.is_none() { " data-live=\"30\"" } else { "" };
-        let _ = write!(
-            body,
-            "<div class=\"card flush section\" id=\"log\"{live}><div class=\"table-wrap\"><table class=\"log\"><thead><tr><th>Time (UTC)</th>\
+        body.push_str(
+            "<div class=\"card flush section\"><div class=\"table-wrap\"><table class=\"log\"><thead><tr><th>Time (UTC)</th>\
              <th>Level</th><th>Event</th><th>What</th></tr></thead><tbody>",
         );
         for l in &lines {
@@ -110,6 +112,7 @@ pub(crate) async fn logs(
             oldest.seq
         );
     }
+    body.push_str("</div>");
     let page = Page::new("Logs", Nav::Logs)
         .sub("The latest lines the daemon kept since it started; the journal has the rest.".into());
     ui::render(&web, Some(&me), &page, &body).into_response()

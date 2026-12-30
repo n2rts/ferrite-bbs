@@ -475,6 +475,21 @@ pub(crate) fn ago(t: i64, now: i64) -> String {
     }
 }
 
+/// A `<time>` element for the UTC day `t` fell on, from `now`: `today`,
+/// `yesterday`, or the date. No finer, for the page without a login.
+pub(crate) fn day(t: i64, now: i64) -> String {
+    let (d, today) = (t.div_euclid(86_400), now.div_euclid(86_400));
+    let date = jiff::Timestamp::from_second(d * 86_400)
+        .map(|t| t.strftime("%Y-%m-%d").to_string())
+        .unwrap_or_default();
+    let word = match today - d {
+        0 => "today",
+        1 => "yesterday",
+        _ => &date,
+    };
+    format!("<time datetime=\"{date}\">{word}</time>")
+}
+
 /// A `<time>` element: the UTC time, with how long ago as its title.
 pub(crate) fn when(t: i64, now: i64) -> String {
     let iso = jiff::Timestamp::from_second(t).map(|t| t.to_string()).unwrap_or_default();
@@ -534,6 +549,14 @@ mod tests {
         assert_eq!(ago(0, 3 * 3600), "3 h ago");
         assert_eq!(ago(0, 90_000), "yesterday");
         assert_eq!(ago(0, 3 * 86_400), "3 days ago");
+        // By the UTC day: 1_798_502_400 is 2026-12-29 00:00Z.
+        let midnight = 1_798_502_400;
+        assert_eq!(day(midnight, midnight + 86_399), "<time datetime=\"2026-12-29\">today</time>");
+        assert_eq!(day(midnight - 1, midnight), "<time datetime=\"2026-12-28\">yesterday</time>");
+        assert_eq!(
+            day(midnight - 86_401, midnight),
+            "<time datetime=\"2026-12-27\">2026-12-27</time>"
+        );
     }
 
     #[test]

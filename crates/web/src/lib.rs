@@ -59,6 +59,9 @@ struct Login {
     expires: Instant,
 }
 
+/// The public station page as last drawn for one range: when, and its body.
+type Drawn = tokio::sync::Mutex<Option<(Instant, String)>>;
+
 /// Shared state for the web server.
 #[derive(Clone)]
 pub struct Web {
@@ -74,8 +77,10 @@ pub struct Web {
     insights: Option<Arc<dyn insights::Insights>>,
     /// `[web] public_station`: the station page without a login.
     public_station: ferrite_core::Live<bool>,
-    /// The public station page's body, by range, and when it was drawn.
-    public_cache: Arc<Mutex<HashMap<&'static str, (Instant, String)>>>,
+    /// The public station page's body for each range (in `Range::ALL`'s
+    /// order), and when it was drawn; each locked while it's drawn, so
+    /// visitors at once share one drawing.
+    public_cache: Arc<[Drawn; traffic::Range::ALL.len()]>,
 }
 
 use ferrite_core::admission::{Admission, Ticket};

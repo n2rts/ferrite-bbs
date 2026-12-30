@@ -768,6 +768,22 @@ async fn sent_shows_where_mail_went_and_stops_it() {
     assert!(queued.is_empty(), "{queued:?}");
 }
 
+/// A section that refreshes itself is on its page whatever it holds, so
+/// each refresh finds it: with no partners and no node, the overview's
+/// partners and the node page's ports are still there.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_sections_are_there_when_empty() {
+    let (addr, _store) = server().await;
+    let op = Http::login(addr, "q1abc").await;
+    let (_, r) = op.get("/sysop").await;
+    assert!(
+        r.contains("id=\"partners\" data-live=\"30\"><h2>Partners</h2><p class=\"empty\">"),
+        "{r}"
+    );
+    let (_, r) = op.get("/sysop/node").await;
+    assert!(r.contains("id=\"ports\" data-live=\"30\"><p class=\"empty\">No AXIP ports"), "{r}");
+}
+
 /// Every page carries the security headers, and none has an inline style
 /// or script, which the policy would block: anonymous, a user, a sysop.
 #[tokio::test(flavor = "multi_thread")]

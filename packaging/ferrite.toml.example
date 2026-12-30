@@ -211,7 +211,8 @@ guest_login = true
 # listen_tls = ["0.0.0.0:443"]
 # The station page (/station) for anyone `permit` lets in, without logging in:
 # traffic counted by day, the partners and how they're doing, the node's
-# neighbors. Never users, messages, or addresses. A reload applies it.
+# neighbors, each with the day it was last in touch. Never users, messages,
+# addresses, or a time finer than a day. A reload applies it.
 # public_station = false
 
 [finger]

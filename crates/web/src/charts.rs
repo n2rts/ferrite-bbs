@@ -172,9 +172,9 @@ fn table_view(head: &[String], rows: &[Vec<String>]) -> String {
 /// What a tooltip says of one bucket, for `app.js`: a heading, then rows of
 /// name, value, and color slot, tab-separated, one per line. An attribute
 /// value, escaped like any other.
-fn tip(head: &str, rows: &[(&str, i64, Slot)]) -> String {
+fn tip(head: &str, rows: &[(&str, String, Slot)]) -> String {
     let rows: Vec<String> =
-        rows.iter().map(|(n, v, s)| format!("{n}\t{}\t{}", count(*v), s.class())).collect();
+        rows.iter().map(|(n, v, s)| format!("{n}\t{v}\t{}", s.class())).collect();
     format!(" data-tip-head=\"{}\" data-tip-rows=\"{}\"", esc(head), esc(&rows.join("\n")))
 }
 
@@ -228,23 +228,39 @@ fn column_path(x: f64, y: f64, w: f64, h: f64, round: bool) -> String {
     )
 }
 
-fn time_table(c: &TimeChart<'_>) -> String {
+/// Said where a series of readings has none in a bucket.
+const NO_SAMPLE: &str = "no sample";
+
+/// Whether series `j` has a value in bucket `i`: always for counts; for
+/// readings, where `seen` says one was taken.
+fn has(seen: Option<&[Vec<bool>]>, j: usize, i: usize) -> bool {
+    seen.is_none_or(|seen| seen.get(j).and_then(|s| s.get(i)).copied().unwrap_or(false))
+}
+
+/// The table of a chart over time. Counts get a total for each period;
+/// readings (shares, levels) don't add up, so they get none.
+fn time_table(c: &TimeChart<'_>, seen: Option<&[Vec<bool>]>) -> String {
     let n = c.series.first().map_or(0, |s| s.values.len());
+    let totals = seen.is_none() && c.series.len() > 1;
     let mut head = vec!["Period".to_string()];
     head.extend(c.series.iter().map(|s| s.name.clone()));
-    if c.series.len() > 1 {
+    if totals {
         head.push("Total".into());
     }
     let rows: Vec<Vec<String>> = (0..n)
         .map(|i| {
             let mut r = vec![bucket_names(c.start + i as i64 * c.step, c.step).1];
             let mut total = 0;
-            for s in &c.series {
+            for (j, s) in c.series.iter().enumerate() {
+                if !has(seen, j, i) {
+                    r.push(NO_SAMPLE.into());
+                    continue;
+                }
                 let v = s.values.get(i).copied().unwrap_or(0);
                 total += v;
                 r.push(count(v));
             }
-            if c.series.len() > 1 {
+            if totals {
                 r.push(count(total));
             }
             r
@@ -309,10 +325,10 @@ pub(crate) fn columns(c: &TimeChart<'_>) -> String {
             base -= full;
         }
         let (_, long) = bucket_names(c.start + i as i64 * c.step, c.step);
-        let rows: Vec<(&str, i64, Slot)> = c
+        let rows: Vec<(&str, String, Slot)> = c
             .series
             .iter()
-            .map(|s| (s.name.as_str(), s.values.get(i).copied().unwrap_or(0), s.slot))
+            .map(|s| (s.name.as_str(), count(s.values.get(i).copied().unwrap_or(0)), s.slot))
             .collect();
         let _ = write!(
             out,
@@ -329,18 +345,48 @@ pub(crate) fn columns(c: &TimeChart<'_>) -> String {
     x_axis(&mut out, n, x_of, |i| bucket_names(c.start + i as i64 * c.step, c.step).0);
     out.push_str("</svg>");
     let names: Vec<(&str, Slot)> = c.series.iter().map(|s| (s.name.as_str(), s.slot)).collect();
-    let inner = format!("{out}{}{}", legend(&names, false), time_table(c));
+    let inner = format!("{out}{}{}", legend(&names, false), time_table(c, None));
     figure(c.id, c.title, c.note, &inner)
 }
 
 /// Lines over time, one per series; a single series gets a soft area and
 /// its last value at the end.
 pub(crate) fn lines(c: &TimeChart<'_>) -> String {
-    if let Some(e) = empty(c) {
-        return e;
-    }
+    draw_lines(c, None)
+}
+
+/// Readings over time (a share of the time up, how many nodes were known),
+/// drawn as [`lines`] are, but only where they were taken: `seen[j][i]`
+/// says whether series `j` has one in bucket `i`. A bucket without is a gap
+/// in its line, and "no sample" in its tooltip and table, never a zero; a
+/// reading of zero is drawn like any other. Readings don't add up, so the
+/// table has no total.
+pub(crate) fn readings(c: &TimeChart<'_>, seen: &[Vec<bool>]) -> String {
+    draw_lines(c, Some(seen))
+}
+
+fn draw_lines(c: &TimeChart<'_>, seen: Option<&[Vec<bool>]>) -> String {
     let n = c.series.first().map_or(0, |s| s.values.len());
-    let max = c.series.iter().flat_map(|s| s.values.iter().copied()).max().unwrap_or(0);
+    let nothing = match seen {
+        None => c.series.iter().all(|s| s.values.iter().all(|v| *v == 0)),
+        Some(_) => !(0..c.series.len()).any(|j| (0..n).any(|i| has(seen, j, i))),
+    };
+    if nothing {
+        return figure(
+            c.id,
+            c.title,
+            c.note,
+            &format!("<div class=\"chart-empty\">{}</div>", esc(c.empty)),
+        );
+    }
+    let max = c
+        .series
+        .iter()
+        .enumerate()
+        .flat_map(|(j, s)| s.values.iter().enumerate().filter(move |(i, _)| has(seen, j, *i)))
+        .map(|(_, v)| *v)
+        .max()
+        .unwrap_or(0);
     let ticks = ticks(max);
     let top = *ticks.last().unwrap_or(&1) as f64;
     let (pw, ph) = (W - LEFT - RIGHT - 28.0, H - TOP - BOTTOM);
@@ -352,53 +398,93 @@ pub(crate) fn lines(c: &TimeChart<'_>) -> String {
     let mut out = svg_open(c.id, c.title, &desc, W, H);
     y_axis(&mut out, &ticks, ph);
     let single = c.series.len() == 1;
-    for s in &c.series {
-        let pts: Vec<(f64, f64)> =
-            s.values.iter().enumerate().map(|(i, v)| (x_of(i), y_of(*v))).collect();
+    for (j, s) in c.series.iter().enumerate() {
+        // Each run of buckets with a value: one stretch of line (of counts,
+        // the whole series is one run).
+        let mut runs: Vec<Vec<(f64, f64)>> = Vec::new();
+        let mut last = None;
+        for (i, v) in s.values.iter().enumerate() {
+            if !has(seen, j, i) {
+                continue;
+            }
+            match runs.last_mut() {
+                Some(run) if i > 0 && has(seen, j, i - 1) => run.push((x_of(i), y_of(*v))),
+                _ => runs.push(vec![(x_of(i), y_of(*v))]),
+            }
+            last = Some(*v);
+        }
+        let (Some(end), Some(last)) = (runs.last().and_then(|r| r.last()).copied(), last) else {
+            continue;
+        };
         let mut d = String::new();
-        for (i, (x, y)) in pts.iter().enumerate() {
-            let _ = write!(d, "{}{x:.1} {y:.1}", if i == 0 { "M" } else { "L" });
+        for run in &runs {
+            for (k, (x, y)) in run.iter().enumerate() {
+                let _ = write!(d, "{}{x:.1} {y:.1}", if k == 0 { "M" } else { "L" });
+            }
         }
-        if single && pts.len() > 1 {
-            let _ = write!(
-                out,
-                "<path class=\"area fill-{}\" d=\"{d}L{:.1} {b:.1}L{:.1} {b:.1}Z\"/>",
-                s.slot.class(),
-                pts[pts.len() - 1].0,
-                pts[0].0,
-                b = TOP + ph
-            );
-        }
-        let _ = write!(out, "<path class=\"line stroke-{}\" d=\"{d}\"/>", s.slot.class());
-        if let (Some((x, y)), Some(last)) = (pts.last(), s.values.last()) {
-            let _ = write!(
-                out,
-                "<circle class=\"dot fill-{}\" cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"4\"><title>{}: {}</title></circle>",
-                s.slot.class(),
-                esc(&s.name),
-                count(*last)
-            );
-            if single {
+        if single {
+            for run in runs.iter().filter(|r| r.len() > 1) {
+                let mut area = String::new();
+                for (k, (x, y)) in run.iter().enumerate() {
+                    let _ = write!(area, "{}{x:.1} {y:.1}", if k == 0 { "M" } else { "L" });
+                }
                 let _ = write!(
                     out,
-                    "<text class=\"value\" x=\"{:.1}\" y=\"{:.1}\">{}</text>",
-                    x + 8.0,
-                    y + 4.0,
-                    count(*last)
+                    "<path class=\"area fill-{}\" d=\"{area}L{:.1} {b:.1}L{:.1} {b:.1}Z\"/>",
+                    s.slot.class(),
+                    run[run.len() - 1].0,
+                    run[0].0,
+                    b = TOP + ph
                 );
             }
+        }
+        let _ = write!(out, "<path class=\"line stroke-{}\" d=\"{d}\"/>", s.slot.class());
+        // A reading alone between gaps has no line to be seen on: a dot
+        // (the last has its own, below).
+        for run in runs[..runs.len() - 1].iter().filter(|r| r.len() == 1) {
+            let _ = write!(
+                out,
+                "<circle class=\"dot fill-{}\" cx=\"{:.1}\" cy=\"{:.1}\" r=\"3\"/>",
+                s.slot.class(),
+                run[0].0,
+                run[0].1
+            );
+        }
+        let (x, y) = end;
+        let _ = write!(
+            out,
+            "<circle class=\"dot fill-{}\" cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"4\"><title>{}: {}</title></circle>",
+            s.slot.class(),
+            esc(&s.name),
+            count(last)
+        );
+        if single {
+            let _ = write!(
+                out,
+                "<text class=\"value\" x=\"{:.1}\" y=\"{:.1}\">{}</text>",
+                x + 8.0,
+                y + 4.0,
+                count(last)
+            );
         }
     }
     let band = if n > 1 { pw / (n - 1) as f64 } else { pw };
     for i in 0..n {
         let (_, long) = bucket_names(c.start + i as i64 * c.step, c.step);
-        let rows: Vec<(&str, i64, Slot)> = c
+        let rows: Vec<(&str, String, Slot)> = c
             .series
             .iter()
-            .map(|s| (s.name.as_str(), s.values.get(i).copied().unwrap_or(0), s.slot))
+            .enumerate()
+            .map(|(j, s)| {
+                let v = if has(seen, j, i) {
+                    count(s.values.get(i).copied().unwrap_or(0))
+                } else {
+                    NO_SAMPLE.into()
+                };
+                (s.name.as_str(), v, s.slot)
+            })
             .collect();
-        let summary: Vec<String> =
-            rows.iter().map(|(name, v, _)| format!("{name} {}", count(*v))).collect();
+        let summary: Vec<String> = rows.iter().map(|(name, v, _)| format!("{name} {v}")).collect();
         let _ = write!(
             out,
             "<rect class=\"hit\" data-x=\"{:.1}\" x=\"{:.1}\" y=\"{TOP}\" width=\"{band:.1}\" height=\"{ph}\"{}{}>\
@@ -414,7 +500,7 @@ pub(crate) fn lines(c: &TimeChart<'_>) -> String {
     x_axis(&mut out, n, x_of, |i| bucket_names(c.start + i as i64 * c.step, c.step).0);
     out.push_str("</svg>");
     let names: Vec<(&str, Slot)> = c.series.iter().map(|s| (s.name.as_str(), s.slot)).collect();
-    let inner = format!("{out}{}{}", legend(&names, true), time_table(c));
+    let inner = format!("{out}{}{}", legend(&names, true), time_table(c, seen));
     figure(c.id, c.title, c.note, &inner)
 }
 
@@ -822,6 +908,48 @@ mod tests {
         assert!(svg.contains("<circle class=\"dot fill-s1\""), "{svg}");
         let svg = columns(&chart(vec![series("Received", 0, &[4])]));
         assert!(svg.contains("class=\"mark fill-s1\""), "{svg}");
+    }
+
+    /// Readings: a bucket with none is a gap, a zero is a zero, and the
+    /// table doesn't add shares up.
+    #[test]
+    fn readings_leave_gaps_and_keep_zeros() {
+        let c = chart(vec![series("AXIP-1", 0, &[100, 0, 0, 50, 0]), series("AXIP-2", 1, &[0; 5])]);
+        let seen = [vec![true, false, true, true, false], vec![true; 5]];
+        let svg = readings(&c, &seen);
+        // AXIP-1's line starts again after its gap, and ends where it was
+        // last read; AXIP-2, down all the time, is drawn at zero.
+        let line = |slot: &str| {
+            let at = format!("<path class=\"line stroke-{slot}\" d=\"");
+            let d = &svg[svg.find(&at).unwrap() + at.len()..];
+            d[..d.find('"').unwrap()].to_string()
+        };
+        assert_eq!(line("s1").matches('M').count(), 2, "{svg}");
+        assert_eq!(line("s1").matches('L').count(), 1, "{svg}");
+        assert_eq!(line("s2").matches('L').count(), 4, "{svg}");
+        assert!(svg.contains("<title>AXIP-1: 50</title>"), "the last reading: {svg}");
+        assert!(svg.contains("data-tip-rows=\"AXIP-1\tno sample\ts1\nAXIP-2\t0\ts2\""), "{svg}");
+        let table = &svg[svg.find("<details").unwrap()..];
+        assert!(table.contains("<td class=\"num\">no sample</td>"), "{table}");
+        assert!(table.contains("<td class=\"num\">0</td>"), "{table}");
+        assert!(!table.contains("Total"), "{table}");
+        // Every reading zero is still something to show; none at all isn't.
+        let zeros = chart(vec![series("AXIP-1", 0, &[0, 0])]);
+        assert!(!readings(&zeros, &[vec![true, true]]).contains("chart-empty"));
+        assert!(readings(&zeros, &[vec![false, false]]).contains("chart-empty"));
+        assert!(lines(&zeros).contains("chart-empty"), "counts of zero are nothing");
+    }
+
+    /// One series of readings: its area stops at the gaps too, and a
+    /// reading alone between them is a dot.
+    #[test]
+    fn a_reading_between_gaps_is_a_dot() {
+        let c = chart(vec![series("Nodes known", 0, &[4, 0, 6, 0, 7, 8])]);
+        let svg = readings(&c, &[vec![true, false, true, false, true, true]]);
+        assert_eq!(svg.matches("class=\"area fill-s1\"").count(), 1, "the one run of two: {svg}");
+        assert_eq!(svg.matches("r=\"3\"/>").count(), 2, "4 and 6, alone: {svg}");
+        assert!(svg.contains("<text class=\"value\""), "{svg}");
+        assert!(svg.contains(">8</text>"), "{svg}");
     }
 
     #[test]

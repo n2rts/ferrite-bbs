@@ -431,7 +431,7 @@ fn partner_overview(
     now: i64,
 ) -> String {
     if calls.is_empty() {
-        return "<section class=\"card section\"><h2>Partners</h2><p class=\"empty\">No forwarding partners in the routing rules.</p></section>".into();
+        return "<section class=\"card section\" id=\"partners\" data-live=\"30\"><h2>Partners</h2><p class=\"empty\">No forwarding partners in the routing rules.</p></section>".into();
     }
     let mut t = String::from(
         "<section class=\"card flush section\" id=\"partners\" data-live=\"30\"><header><h2>Partners</h2>\

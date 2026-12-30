@@ -39,13 +39,15 @@
       row.append(key, value, name);
       tip.appendChild(row);
     });
+    // Shown before it's measured: hidden, it has no size, and a tip near
+    // the right edge would be placed past it. Nothing is drawn in between.
+    tip.hidden = false;
     var pad = 14;
     var w = tip.offsetWidth, hgt = tip.offsetHeight;
     var left = Math.min(x + pad, window.innerWidth - w - 8);
     var top = y + pad + hgt > window.innerHeight ? y - hgt - pad : y + pad;
     tip.style.left = Math.max(8, left) + "px";
     tip.style.top = Math.max(8, top) + "px";
-    tip.hidden = false;
     crosshair(target);
   }
 
@@ -95,29 +97,64 @@
   // Sections marked data-live refresh themselves: the page is fetched
   // again and each such section replaced by its new self, at most every
   // 30 seconds, and not while the tab is hidden. The old one stays, dimmed,
-  // until the new one is in.
+  // until the new one is in. A refresh that fails, takes too long, or
+  // comes back without every section leaves them all as they were, and
+  // says so above them until one works; signed out (the server sends the
+  // fetch elsewhere), the page is loaded again, and the server says where
+  // to go. Every live section is on its page whatever it holds, so one
+  // missing means the page isn't what it was: reload it to see it now.
   var live = document.querySelectorAll("[data-live][id]");
   if (live.length) {
     var every = Math.max(30, Number(live[0].getAttribute("data-live")) || 30) * 1000;
     var busy = false;
+    var shownAt = new Date();
+    var stale = document.createElement("p");
+    stale.className = "alert warn";
+    stale.setAttribute("role", "status");
+    stale.hidden = true;
+    live[0].before(stale);
+    var utc = function (d) { return d.toISOString().slice(11, 16) + " UTC"; };
     window.setInterval(function () {
       if (busy || document.hidden) return;
       busy = true;
+      var abort = new AbortController();
+      var timer = window.setTimeout(function () { abort.abort(); }, every - 5000);
       live.forEach(function (el) { el.classList.add("loading"); });
-      fetch(window.location.href, { credentials: "same-origin", headers: { "X-Requested-With": "fetch" } })
-        .then(function (r) { return r.ok ? r.text() : Promise.reject(r.status); })
+      fetch(window.location.href, {
+        credentials: "same-origin",
+        headers: { "X-Requested-With": "fetch" },
+        signal: abort.signal
+      })
+        .then(function (r) {
+          if (r.redirected || r.status === 401 || r.status === 403) {
+            window.location.reload();
+            return null;
+          }
+          if (!r.ok) throw new Error("status " + r.status);
+          return r.text();
+        })
         .then(function (html) {
+          if (html === null) return;
           var doc = new DOMParser().parseFromString(html, "text/html");
-          live = Array.prototype.map.call(live, function (el) {
-            var fresh = doc.getElementById(el.id);
-            if (!fresh) return el;
-            var node = document.importNode(fresh, true);
-            el.replaceWith(node);
+          var fresh = Array.prototype.map.call(live, function (el) { return doc.getElementById(el.id); });
+          if (fresh.some(function (f) { return !f; })) throw new Error("changed");
+          live = fresh.map(function (f, i) {
+            var node = document.importNode(f, true);
+            live[i].replaceWith(node);
             return node;
           });
+          shownAt = new Date();
+          stale.hidden = true;
         })
-        .catch(function () {})
+        .catch(function (e) {
+          stale.textContent = e && e.message === "changed"
+            ? "This page has changed since " + utc(shownAt) + ": reload it to see it as it is now."
+            : "Not up to date: this is the page as of " + utc(shownAt) + ". Trying again every " +
+              every / 1000 + " seconds.";
+          stale.hidden = false;
+        })
         .finally(function () {
+          window.clearTimeout(timer);
           live.forEach(function (el) { el.classList.remove("loading"); });
           busy = false;
         });

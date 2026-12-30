@@ -74,6 +74,9 @@ impl Insights for Fake {
 
     fn logs(&self, q: &LogQuery) -> (Vec<LogLine>, bool) {
         *self.asked.lock().unwrap() = Some(q.clone());
+        if q.text.as_deref() == Some("nothing yet") {
+            return (Vec::new(), false);
+        }
         let line = |seq, level, event: &str, message: &str| LogLine {
             seq,
             at_ms: now() * 1000,
@@ -103,6 +106,30 @@ impl Insights for Fake {
 
 fn now() -> i64 {
     jiff::Timestamp::now().as_second()
+}
+
+/// The `<div>` with `id`, from its start to its end.
+fn div<'a>(page: &'a str, id: &str) -> &'a str {
+    let start = page.find(&format!("<div id=\"{id}\"")).expect(id);
+    let mut depth = 0;
+    let mut at = start;
+    loop {
+        let open = page[at..].find("<div").map(|i| at + i);
+        let close = page[at..].find("</div>").map(|i| at + i).expect("closed");
+        match open {
+            Some(o) if o < close => {
+                depth += 1;
+                at = o + 4;
+            }
+            _ => {
+                depth -= 1;
+                at = close + 6;
+                if depth == 0 {
+                    return &page[start..at];
+                }
+            }
+        }
+    }
 }
 
 const ROUTES: &str = "[[partner]]\ncall = 'Q2XYZ'\nconnect = 'telnet q2xyz.example.org:23'\nareas = ['tech']\n\n\
@@ -402,6 +429,27 @@ async fn the_log_page_shows_the_kept_lines() {
     assert_eq!(request(addr, "GET", "/sysop/logs", &user, "").await.0, 303);
 }
 
+/// What refreshes on the newest page is the lines and the link to older
+/// ones together, so the link always follows the lines shown; and a filter
+/// that matches nothing yet refreshes too, to show what comes to match it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_newest_log_page_refreshes_with_its_link_and_when_empty() {
+    let (addr, _store, _fake) = server().await;
+    let op = login(addr, "Q1ABC").await;
+    let (_, r) = request(addr, "GET", "/sysop/logs", &op, "").await;
+    assert_eq!(r.matches("<div").count(), r.matches("</div>").count(), "each closed: {r}");
+    let live = div(&r, "log");
+    assert!(live.starts_with("<div id=\"log\" data-live=\"30\">"), "{live}");
+    assert!(live.contains("forwarding.connected"), "{live}");
+    assert!(live.ends_with("before=41\" rel=\"next\">Older &rarr;</a></nav></div>"), "{live}");
+    let (_, r) = request(addr, "GET", "/sysop/logs?q=nothing+yet", &op, "").await;
+    let live = div(&r, "log");
+    assert!(live.starts_with("<div id=\"log\" data-live=\"30\">"), "{r}");
+    assert!(live.contains("No lines kept match."), "{live}");
+    let (_, r) = request(addr, "GET", "/sysop/logs?q=nothing+yet&before=41", &op, "").await;
+    assert!(div(&r, "log").contains("No lines kept match.") && !r.contains("data-live"), "{r}");
+}
+
 /// The node page: each port with its link and its frames now, and over
 /// time from the samples: traffic, links up, and nodes known.
 #[tokio::test(flavor = "multi_thread")]
@@ -445,4 +493,38 @@ async fn the_node_page_shows_the_ports_and_their_history() {
     assert!(!r.contains("href=\"/sysop/node?range=1y\""), "not offered: {r}");
     let user = login(addr, "Q4GHI").await;
     assert_eq!(request(addr, "GET", "/sysop/node", &user, "").await.0, 303);
+}
+
+/// Links up and nodes known are what the samples saw: an hour nobody
+/// sampled (the last was 90 minutes ago) is no sample, not a link down;
+/// and a link seen down every time is drawn at 0%, not taken for nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_node_page_tells_no_sample_from_down() {
+    let (addr, store, _fake) = server().await;
+    let op = login(addr, "Q1ABC").await;
+    let table = |r: &str, id: &str| {
+        let c = &r[r.find(&format!("id=\"{id}\"")).unwrap()..];
+        c[c.find("<tbody>").unwrap()..c.find("</tbody>").unwrap()].to_string()
+    };
+    let (_, r) = request(addr, "GET", "/sysop/node?range=24h", &op, "").await;
+    for id in ["link-up", "nodes-known"] {
+        let t = table(&r, id);
+        let now = t.rsplit("<tr>").next().unwrap();
+        assert!(now.contains(">no sample<") && !now.contains(">0<"), "{id}, this hour: {t}");
+        assert!(t.contains(">100<") || t.contains(">12<"), "{id}: {t}");
+    }
+    store
+        .call(|s| {
+            for up in s.samples("up:", 0)? {
+                s.record_samples(up.at, &[(up.metric, 0)])?;
+            }
+            Ok::<_, ferrite_store::StoreError>(())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, r) = request(addr, "GET", "/sysop/node?range=24h", &op, "").await;
+    assert!(!r.contains("No links sampled in this time."), "{r}");
+    let t = table(&r, "link-up");
+    assert!(t.contains("<td class=\"num\">0</td>") && !t.contains(">100<"), "{t}");
 }

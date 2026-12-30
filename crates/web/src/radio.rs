@@ -53,14 +53,15 @@ pub(crate) fn counted(samples: &[&Sample], start: i64, step: i64, n: usize) -> V
 }
 
 /// The average of the samples in each bucket, as a whole number, scaled by
-/// `scale` (100 for a share of the time up).
+/// `scale` (100 for a share of the time up); none in a bucket with none, a
+/// time nobody looked, which isn't a zero (a link down all the time).
 pub(crate) fn averaged(
     samples: &[&Sample],
     start: i64,
     step: i64,
     n: usize,
     scale: i64,
-) -> Vec<i64> {
+) -> Vec<Option<i64>> {
     let (mut sum, mut count) = (vec![0i64; n], vec![0i64; n]);
     for s in samples {
         if let Some(i) = index(s.at, start, step, n) {
@@ -68,7 +69,7 @@ pub(crate) fn averaged(
             count[i] += 1;
         }
     }
-    sum.iter().zip(&count).map(|(s, c)| if *c > 0 { (s + c / 2) / c } else { 0 }).collect()
+    sum.iter().zip(&count).map(|(s, c)| (*c > 0).then(|| (s + c / 2) / c)).collect()
 }
 
 pub(crate) async fn node(
@@ -111,7 +112,7 @@ pub(crate) async fn node(
 
     // The ports, now.
     if snap.links.is_empty() {
-        body.push_str("<div class=\"card\"><p class=\"empty\">No AXIP ports: the node isn't running.</p></div>");
+        body.push_str("<div class=\"card\" id=\"ports\" data-live=\"30\"><p class=\"empty\">No AXIP ports: the node isn't running.</p></div>");
     } else {
         body.push_str(
             "<div class=\"card flush\" id=\"ports\" data-live=\"30\"><div class=\"table-wrap\"><table><thead><tr>\
@@ -164,20 +165,14 @@ pub(crate) async fn node(
             Series { name: p.clone(), slot: Slot::nth(i), values }
         })
         .collect();
-    let uptime: Vec<Series> = ports
+    let uptime: Vec<(String, Vec<Option<i64>>)> = ports
         .iter()
-        .enumerate()
-        .map(|(i, p)| Series {
-            name: p.clone(),
-            slot: Slot::nth(i),
-            values: averaged(&of(&up, "up:", p), start, b.step, n, 100),
-        })
+        .map(|p| (p.clone(), averaged(&of(&up, "up:", p), start, b.step, n, 100)))
         .collect();
-    let known = vec![Series {
-        name: "Nodes known".into(),
-        slot: Slot::nth(0),
-        values: averaged(&nodes_known.iter().collect::<Vec<_>>(), start, b.step, n, 1),
-    }];
+    let known = vec![(
+        "Nodes known".to_string(),
+        averaged(&nodes_known.iter().collect::<Vec<_>>(), start, b.step, n, 1),
+    )];
     // From the first bucket sampled: before it there's nothing to say, not
     // nothing happening (a link "up 0%" when nobody was looking).
     let first = rx
@@ -192,13 +187,31 @@ pub(crate) async fn node(
     let trim = |series: Vec<Series>| -> Vec<Series> {
         series.into_iter().map(|s| Series { values: s.values[skip..].to_vec(), ..s }).collect()
     };
+    // What was sampled, as series, and in which buckets each was, so a
+    // bucket with no sample is a gap, never a zero.
+    let readings = |named: Vec<(String, Vec<Option<i64>>)>| -> (Vec<Series>, Vec<Vec<bool>>) {
+        named
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, r))| {
+                let r = &r[skip..];
+                let values = r.iter().map(|v| v.unwrap_or(0)).collect();
+                (
+                    Series { name, slot: Slot::nth(i), values },
+                    r.iter().map(Option::is_some).collect(),
+                )
+            })
+            .unzip()
+    };
+    let (uptime, uptime_seen) = readings(uptime);
+    let (known, known_seen) = readings(known);
     let chart = |id, title, series, unit, empty| TimeChart {
         id,
         title,
         note: range.note(),
         start: start + skip as i64 * b.step,
         step: b.step,
-        series: trim(series),
+        series,
         unit,
         empty,
     };
@@ -209,24 +222,30 @@ pub(crate) async fn node(
         charts::columns(&chart(
             "port-frames",
             "Frames through each port",
-            traffic,
+            trim(traffic),
             "frames",
             "No frames sampled in this time."
         )),
-        charts::lines(&chart(
-            "link-up",
-            "Links up, % of the time",
-            uptime,
-            "% up",
-            "No links sampled in this time."
-        )),
-        charts::lines(&chart(
-            "nodes-known",
-            "NET/ROM nodes known",
-            known,
-            "nodes",
-            "No nodes sampled in this time."
-        )),
+        charts::readings(
+            &chart(
+                "link-up",
+                "Links up, % of the time",
+                uptime,
+                "% up",
+                "No links sampled in this time."
+            ),
+            &uptime_seen
+        ),
+        charts::readings(
+            &chart(
+                "nodes-known",
+                "NET/ROM nodes known",
+                known,
+                "nodes",
+                "No nodes sampled in this time."
+            ),
+            &known_seen
+        ),
         radio_card(&snap),
     );
 
@@ -323,7 +342,9 @@ mod tests {
     fn averages_scale_and_round() {
         let samples = [s(100, 1), s(150, 0), s(160, 1), s(250, 1)];
         let refs: Vec<&Sample> = samples.iter().collect();
-        assert_eq!(averaged(&refs, 100, 100, 3, 100), [67, 100, 0]);
-        assert_eq!(averaged(&refs, 100, 100, 3, 1), [1, 1, 0]);
+        assert_eq!(averaged(&refs, 100, 100, 4, 100), [Some(67), Some(100), None, None]);
+        assert_eq!(averaged(&refs, 100, 100, 3, 1), [Some(1), Some(1), None]);
+        // Sampled at 0, it's 0: down, seen.
+        assert_eq!(averaged(&[&s(120, 0)], 100, 100, 2, 100), [Some(0), None]);
     }
 }
