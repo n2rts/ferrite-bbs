@@ -646,8 +646,13 @@ week, UTC), each partner's state and latest sessions with a Call now
 button, the warnings and errors since the start, the radio links, and the
 places for connections in use. `/sysop/partners/CALL` is one partner's
 history, `/sysop/sessions` every forwarding session, called or
-answered, with what it did and why one failed, and `/sysop/logs` the
-latest log lines, by level, component, and text: the last 5,000 since
+answered, with what it did and why one failed. `/sysop/node` is the
+node: each AXIP port's link, neighbor, and frames and bytes in and out,
+and over the last day, week, or month the traffic on each port, how much
+of the time each link was up, and the NET/ROM nodes known, from numbers
+the daemon samples every 5 minutes and keeps 35 days; then the node table
+and who's been heard. `/sysop/logs` has the latest log lines, by level,
+component, and text: the last 5,000 since
 the daemon started, and the last 1,000 warnings and errors apart, as
 `[log]` filters them; the journal keeps the rest.
 

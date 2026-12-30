@@ -28,6 +28,7 @@ pub mod node;
 pub mod registry;
 pub mod reload;
 pub mod route_cmd;
+pub mod sampler;
 pub mod telnet;
 pub mod user_cmd;
 pub mod web_insights;
@@ -290,6 +291,10 @@ pub async fn run_until(
     workers
         .spawn("expiry", forward::expiry(mailbox.store.clone(), expire.clone(), stop_rx.clone()));
     workers.spawn("history", history::prune(mailbox.store.clone(), stop_rx.clone()));
+    workers.spawn(
+        "samples",
+        sampler::sample(mailbox.store.clone(), registry.clone(), mailbox.clone(), stop_rx.clone()),
+    );
 
     if config.aprs.server.is_some() && !isolated {
         let call =

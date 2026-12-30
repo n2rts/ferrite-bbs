@@ -88,6 +88,8 @@ pub struct Snapshot {
     /// Warnings and errors since the start, by event.
     pub events: Vec<EventCount>,
     pub links: Vec<Link>,
+    /// The radio's output, when the node is running.
+    pub radio: Option<Radio>,
     pub convers: Option<Uplink>,
     pub aprs: Option<Uplink>,
 }
@@ -149,6 +151,26 @@ pub struct Link {
     pub down: bool,
     /// Where its frames go, or `unresolved`.
     pub address: Option<String>,
+    /// Frames through its port since the start, and their payload bytes.
+    pub frames_in: u64,
+    pub frames_out: u64,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+}
+
+/// What the radio holds to send, all told.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Radio {
+    /// Sessions with a terminal, and what they've written that the far end
+    /// hasn't acknowledged, in bytes; each session's most.
+    pub sessions: usize,
+    pub held: usize,
+    pub allowance: usize,
+    /// Links and circuits whose sessions ended, still sending their last
+    /// words; what those hold, and their most all told.
+    pub ended: usize,
+    pub kept: usize,
+    pub budget: usize,
 }
 
 /// A link out to a service: the convers hub, APRS-IS.

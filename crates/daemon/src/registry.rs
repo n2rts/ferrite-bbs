@@ -251,6 +251,16 @@ pub struct LinkInfo {
     /// found), or `unresolved`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
+    /// Frames through its port since the start, in and out, and their
+    /// payload bytes (an older daemon's answer has none: 0).
+    #[serde(default)]
+    pub frames_in: u64,
+    #[serde(default)]
+    pub frames_out: u64,
+    #[serde(default)]
+    pub bytes_in: u64,
+    #[serde(default)]
+    pub bytes_out: u64,
 }
 
 /// A forwarding partner.

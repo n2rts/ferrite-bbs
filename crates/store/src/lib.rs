@@ -13,6 +13,7 @@ mod folders;
 mod handle;
 mod history;
 mod mailbox;
+mod samples;
 mod schema;
 mod stats;
 mod totp;
@@ -26,6 +27,7 @@ pub use mailbox::{
     QueueListing, QueuedMessage, Refiled, Released, Requeue, Requeued, StorageReport, Unresolved,
     Unrouted, User, Withdrawn,
 };
+pub use samples::Sample;
 pub use stats::{Buckets, Forwarded, PartnerTotals, Received, Source};
 pub use totp::{LOCKOUT_SECONDS, MAX_FAILURES, Totp};
 

@@ -405,4 +405,14 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     CREATE INDEX forward_sessions_started ON forward_sessions (started_at);
     CREATE INDEX messages_received ON messages (received_at, origin, kind);
     "#,
+    // 20: numbers sampled every few minutes, for the charts over time.
+    r#"
+    CREATE TABLE stat_samples (
+        metric TEXT NOT NULL,
+        at     INTEGER NOT NULL,
+        value  INTEGER NOT NULL,
+        PRIMARY KEY (metric, at)
+    ) WITHOUT ROWID;
+    CREATE INDEX stat_samples_at ON stat_samples (at);
+    "#,
 ];

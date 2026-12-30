@@ -104,8 +104,9 @@ pub fn describe(outcome: Outcome, counts: &SessionCounts, error: Option<&str>) -
     }
 }
 
-/// Prunes session rows older than [`HISTORY_DAYS`], once a UTC day, until
-/// `stop`. A prune that fails is tried again at the next tick.
+/// Prunes session rows older than [`HISTORY_DAYS`], and samples older than
+/// [`crate::sampler::SAMPLES_DAYS`], once a UTC day, until `stop`. A prune
+/// that fails is tried again at the next tick.
 pub async fn prune(store: StoreHandle, mut stop: watch::Receiver<bool>) {
     let mut last_run: Option<jiff::civil::Date> = None;
     let mut tick = tokio::time::interval(PRUNE_TICK);
@@ -121,8 +122,17 @@ pub async fn prune(store: StoreHandle, mut stop: watch::Receiver<bool>) {
             continue;
         }
         let cutoff = now.as_second() - HISTORY_DAYS * 86_400;
-        let error = match store.call(move |s| s.prune_sessions(cutoff)).await {
-            Ok(Ok(n)) => {
+        let samples_cutoff = now.as_second() - crate::sampler::SAMPLES_DAYS * 86_400;
+        let pruned = store
+            .call(move |s| {
+                Ok::<_, ferrite_store::StoreError>((
+                    s.prune_sessions(cutoff)?,
+                    s.prune_samples(samples_cutoff)?,
+                ))
+            })
+            .await;
+        let error = match pruned {
+            Ok(Ok((n, samples))) => {
                 last_run = Some(today);
                 if n > 0 {
                     tracing::info!(
@@ -130,6 +140,14 @@ pub async fn prune(store: StoreHandle, mut stop: watch::Receiver<bool>) {
                         sessions = n,
                         days = HISTORY_DAYS,
                         "expiry: old forwarding sessions pruned from the history",
+                    );
+                }
+                if samples > 0 {
+                    tracing::info!(
+                        event = "expiry.samples_pruned",
+                        entries = samples,
+                        days = crate::sampler::SAMPLES_DAYS,
+                        "expiry: old samples pruned from the charts",
                     );
                 }
                 continue;
@@ -149,7 +167,7 @@ mod tests {
     use super::*;
 
     /// The task prunes at its first tick: rows past the limit go, and
-    /// newer ones and running ones stay.
+    /// newer ones and running ones stay; samples past theirs go too.
     #[tokio::test]
     async fn prune_removes_sessions_past_the_limit() {
         let store = StoreHandle::spawn(ferrite_store::Store::open_in_memory().unwrap());
@@ -178,6 +196,10 @@ mod tests {
                     }
                     ids.push(id);
                 }
+                // Samples too, past their own limit and within it.
+                let samples = crate::sampler::SAMPLES_DAYS;
+                s.record_samples(now - (samples + 1) * day, &[("held".into(), 1)])?;
+                s.record_samples(now - (samples - 1) * day, &[("held".into(), 2)])?;
                 Ok::<_, ferrite_store::StoreError>(ids)
             })
             .await
@@ -197,6 +219,8 @@ mod tests {
         assert!(pruned.await.is_ok(), "the old session was pruned");
         assert!(!gone(ids[1]).await, "a newer one stays");
         assert!(!gone(ids[2]).await, "and a running one");
+        let samples = store.read(|s| s.samples("held", 0)).await.unwrap().unwrap();
+        assert_eq!(samples.iter().map(|s| s.value).collect::<Vec<_>>(), [2], "the old sample went");
         stop_tx.send(true).unwrap();
         tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
     }

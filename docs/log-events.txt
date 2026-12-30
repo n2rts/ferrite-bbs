@@ -80,6 +80,7 @@ daemon.listening
 daemon.logging_configured
 daemon.no_sighup
 daemon.no_sigterm
+daemon.samples_not_recorded
 daemon.shutdown_overdue
 daemon.shutting_down
 daemon.sighup
@@ -91,6 +92,7 @@ expiry.history_not_pruned
 expiry.killed_messages_purged
 expiry.old_bulletins_killed
 expiry.purge_failed
+expiry.samples_pruned
 expiry.session_history_pruned
 forwarding.answered
 forwarding.answering

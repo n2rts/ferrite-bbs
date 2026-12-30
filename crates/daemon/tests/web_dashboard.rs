@@ -54,6 +54,10 @@ impl Insights for Fake {
                 neighbor: "Q2XYZ-9".into(),
                 state: "connected".into(),
                 last_heard: Some(now() - 120),
+                frames_in: 1234,
+                frames_out: 987,
+                bytes_in: 56_789,
+                bytes_out: 43_210,
                 ..Default::default()
             }],
             ..Default::default()
@@ -184,6 +188,22 @@ async fn server() -> (SocketAddr, StoreHandle, Arc<Fake>) {
         0,
     );
     session(&store, "Q3DEF", Direction::Answer, t - 900, Outcome::Ok, true, None, 2);
+    // Samples, as the sampler takes them: a port's counters rising, its
+    // link up, and the nodes known.
+    for (i, (rx, up)) in [(100, 1), (160, 1), (220, 0), (300, 1)].into_iter().enumerate() {
+        let at = (t - 3 * 3600 + i as i64 * 1800) / 300 * 300;
+        store
+            .record_samples(
+                at,
+                &[
+                    ("rx:AXIP-1".to_string(), rx),
+                    ("tx:AXIP-1".to_string(), rx / 2),
+                    ("up:AXIP-1".to_string(), up),
+                    ("nodes".to_string(), 12),
+                ],
+            )
+            .unwrap();
+    }
     let handle = StoreHandle::spawn(store);
     let cx = Arc::new(Context::new(
         handle.clone(),
@@ -380,4 +400,49 @@ async fn the_log_page_shows_the_kept_lines() {
     assert!(r.contains("href=\"/sysop/logs?event=forwarding.connect_failed\""), "{r}");
     let user = login(addr, "Q4GHI").await;
     assert_eq!(request(addr, "GET", "/sysop/logs", &user, "").await.0, 303);
+}
+
+/// The node page: each port with its link and its frames now, and over
+/// time from the samples: traffic, links up, and nodes known.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_node_page_shows_the_ports_and_their_history() {
+    let (addr, _store, _fake) = server().await;
+    let op = login(addr, "Q1ABC").await;
+    let (status, r) = request(addr, "GET", "/sysop/node?range=24h", &op, "").await;
+    assert_eq!(status, 200, "{r}");
+    assert!(r.contains("<strong>AXIP-1</strong>") && r.contains("Q2XYZ-9"), "{r}");
+    assert!(r.contains("<td class=\"num\">1,234</td><td class=\"num\">987</td>"), "frames: {r}");
+    assert!(r.contains("<td class=\"num\">56.8K</td><td class=\"num\">43.2K</td>"), "bytes: {r}");
+    assert!(r.contains("id=\"ports\" data-live=\"30\""), "{r}");
+    // Over time: the counters' rises (60 + 60 + 80 in, half that out).
+    assert!(r.contains("<h3>Frames through each port</h3>"), "{r}");
+    let table = &r[r.find("id=\"port-frames\"").unwrap()..];
+    let table = &table[table.find("<details").unwrap()..table.find("</details>").unwrap()];
+    let total: i64 = table
+        .split("<td class=\"num\">")
+        .skip(1)
+        .filter_map(|c| c.split('<').next())
+        .filter_map(|v| v.replace(',', "").parse::<i64>().ok())
+        .sum();
+    assert_eq!(total, 300, "{table}");
+    assert!(
+        r.contains("<h3>Links up, % of the time</h3>")
+            && r.contains("<h3>NET/ROM nodes known</h3>"),
+        "{r}"
+    );
+    assert!(r.contains("href=\"/sysop/node\" aria-current=\"page\""), "{r}");
+    // From the first sample (three hours back), not the whole day.
+    let up = &r[r.find("id=\"link-up\"").unwrap()..];
+    let up = &up[up.find("<tbody>").unwrap()..up.find("</tbody>").unwrap()];
+    let rows = up.matches("<tr>").count();
+    assert!((3..=5).contains(&rows), "{rows} rows: {up}");
+    // The week, unless asked.
+    let (_, r) = request(addr, "GET", "/sysop/node", &op, "").await;
+    assert!(r.contains("href=\"/sysop/node?range=7d\" aria-current=\"page\""), "{r}");
+    // A range the samples don't cover is the week.
+    let (_, r) = request(addr, "GET", "/sysop/node?range=1y", &op, "").await;
+    assert!(r.contains("href=\"/sysop/node?range=7d\" aria-current=\"page\""), "{r}");
+    assert!(!r.contains("href=\"/sysop/node?range=1y\""), "not offered: {r}");
+    let user = login(addr, "Q4GHI").await;
+    assert_eq!(request(addr, "GET", "/sysop/node", &user, "").await.0, 303);
 }

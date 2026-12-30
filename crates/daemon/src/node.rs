@@ -482,6 +482,15 @@ impl Terminal for RadioTerminal {
     }
 }
 
+/// Frames through one port since the start, and their payload bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PortCount {
+    frames_in: u64,
+    frames_out: u64,
+    bytes_in: u64,
+    bytes_out: u64,
+}
+
 struct Driver {
     node: Node,
     neighbors: Vec<(Address, String)>,
@@ -539,6 +548,9 @@ struct Driver {
     fwd: Arc<Forwarder>,
     registry: Arc<crate::registry::Registry>,
     port_names: Vec<String>,
+    /// Frames through each port, by port: published with the links, and
+    /// sampled for the web's charts.
+    counters: std::sync::Mutex<Vec<PortCount>>,
     /// When a NODES poll was last answered, to answer at most once a minute.
     poll_answered: Option<tokio::time::Instant>,
     /// When each configured neighbor was last heard: any frame, and NODES.
@@ -999,6 +1011,7 @@ async fn start_with(
         fwd,
         registry: registry.clone(),
         port_names: Vec::new(),
+        counters: Default::default(),
         poll_answered: None,
         heard: HashMap::new(),
         queued: Arc::new(AtomicUsize::new(0)),
@@ -1551,9 +1564,39 @@ impl Driver {
     async fn transmit_on(&self, idx: usize, neighbor: &Address, frame: &Frame) {
         // A peer whose name hasn't resolved yet: nowhere to send.
         let Some(Port { transport, peer: Some(peer), .. }) = self.ports.get(idx) else { return };
-        if let Err(e) = transport.send_to(frame, *peer).await {
-            tracing::warn!(event = "axip.send_failed", %neighbor, error = %e, "axip: send failed");
+        match transport.send_to(frame, *peer).await {
+            Ok(_) => self.count_out(idx, frame),
+            Err(e) => {
+                tracing::warn!(event = "axip.send_failed", %neighbor, error = %e, "axip: send failed")
+            }
         }
+    }
+
+    /// Port `idx`'s counts, changed by `f`.
+    fn count(&self, idx: usize, f: impl FnOnce(&mut PortCount)) {
+        let mut counts = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+        if counts.len() <= idx {
+            counts.resize(idx + 1, PortCount::default());
+        }
+        f(&mut counts[idx]);
+    }
+
+    /// A frame sent on port `idx`.
+    fn count_out(&self, idx: usize, frame: &Frame) {
+        self.count(idx, |c| {
+            c.frames_out += 1;
+            c.bytes_out += frame.info.len() as u64;
+        });
+    }
+
+    /// Port `idx`'s counts so far.
+    fn counts(&self, idx: usize) -> PortCount {
+        self.counters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(idx)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// The settings for a link on port `idx`.
@@ -1688,6 +1731,7 @@ impl Driver {
             .iter()
             .map(|(n, _)| {
                 let link = self.links.get(&(self.node.call.clone(), n.clone()));
+                let counts = self.port_of.get(n).map(|&i| self.counts(i)).unwrap_or_default();
                 crate::registry::LinkInfo {
                     port: self
                         .port_of
@@ -1711,6 +1755,10 @@ impl Driver {
                             (None, _) => "unresolved".into(),
                         }
                     }),
+                    frames_in: counts.frames_in,
+                    frames_out: counts.frames_out,
+                    bytes_in: counts.bytes_in,
+                    bytes_out: counts.bytes_out,
                 }
             })
             .collect::<Vec<_>>();
@@ -1898,11 +1946,12 @@ impl Driver {
                     pid: Some(PID_NONE),
                     info: text.into_bytes(),
                 };
-                if let Err(e) = transport.send_to(&frame, *peer).await {
-                    tracing::warn!(
+                match transport.send_to(&frame, *peer).await {
+                    Ok(_) => self.count_out(port, &frame),
+                    Err(e) => tracing::warn!(
                         event = "axip.send_failed", port = %self.port_names[port], error = %e,
                         "axip: send failed",
-                    );
+                    ),
                 }
             }
             tracing::debug!(
@@ -1962,6 +2011,10 @@ impl Driver {
     }
 
     async fn on_frame(&mut self, port: usize, f: Frame) {
+        self.count(port, |c| {
+            c.frames_in += 1;
+            c.bytes_in += f.info.len() as u64;
+        });
         self.note_heard(port, &f.source);
         // A neighbor's call counts only on its own port (its config's, or
         // where its NODES first came): anyone on another port could send
@@ -3135,6 +3188,7 @@ mod tests {
             fwd,
             registry,
             port_names: Vec::new(),
+            counters: Default::default(),
             poll_answered: None,
             heard: HashMap::new(),
             queued: Arc::new(AtomicUsize::new(0)),
@@ -3203,6 +3257,48 @@ mod tests {
         d.publish_links();
         let link = d.registry.status().links.remove(0);
         assert!(link.last_heard.is_some() && link.last_nodes.is_some(), "{link:?}");
+    }
+
+    /// The frames through a neighbor's port, in and out, and their payload
+    /// bytes, are published with its link (and sampled for the charts).
+    #[tokio::test]
+    async fn status_counts_the_frames_through_a_port() {
+        use ferrite_netrom::Nodes;
+        let (mut d, _cmds) = driver();
+        let neighbor = Address::parse("Q2XYZ-7").unwrap();
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = Transport::udp("127.0.0.1:0".parse().unwrap(), vec![peer.local_addr().unwrap()])
+            .await
+            .unwrap();
+        d.ports.push(Port::fixed(Arc::new(port), peer.local_addr().unwrap()));
+        d.port_names.push("AXIP".into());
+        d.neighbors.push((neighbor.clone(), "AXIP".into()));
+        d.port_of.insert(neighbor.clone(), 0);
+        let info = Nodes { alias: "QXYZ".into(), entries: vec![] }.encode();
+        let frame = Frame {
+            dest: Address::parse("NODES").unwrap(),
+            source: neighbor.clone(),
+            digis: vec![],
+            command: true,
+            control: Control::U { kind: Unnumbered::Ui, pf: false },
+            pid: Some(PID_NETROM),
+            info: info.clone(),
+        };
+        d.on_frame(0, frame.clone()).await;
+        d.on_frame(0, frame.clone()).await;
+        d.transmit(&neighbor, &frame).await;
+        d.publish_links();
+        let link = d.registry.status().links.remove(0);
+        let bytes = info.len() as u64;
+        assert_eq!((link.frames_in, link.bytes_in), (2, 2 * bytes), "{link:?}");
+        assert_eq!((link.frames_out, link.bytes_out), (1, bytes), "{link:?}");
+        // A send that can't go isn't counted: no peer yet.
+        let lost = Address::parse("Q3DEF-7").unwrap();
+        d.ports.push(Port::fixed(d.ports[0].transport.clone(), peer.local_addr().unwrap()));
+        d.ports[1].peer = None;
+        d.port_of.insert(lost.clone(), 1);
+        d.transmit(&lost, &frame).await;
+        assert_eq!(d.counts(1), PortCount::default());
     }
 
     /// F76: a session that outlives its circuit (closed by the peer) can't
@@ -3460,6 +3556,9 @@ mod tests {
         assert!(matches!(f.control, Control::U { kind: Unnumbered::Ui, .. }));
         assert_eq!(f.pid, Some(PID_NONE));
         assert_eq!(f.info, b"Mail for: q3def q4ghi");
+        // Counted through its port, as any frame sent.
+        let c = d.counts(0);
+        assert_eq!((c.frames_out, c.bytes_out), (1, f.info.len() as u64));
     }
 
     /// A UI frame to NODES from `source`, with no entries.

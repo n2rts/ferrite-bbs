@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use ferrite_web::insights::{
-    EventCount, Insights, Link, Listener, LogLevel, LogLine, LogQuery, Session, Snapshot,
+    EventCount, Insights, Link, Listener, LogLevel, LogLine, LogQuery, Radio, Session, Snapshot,
     StoppedWorker, StoreWorker, Uplink,
 };
 use tracing::Level;
@@ -96,8 +96,20 @@ impl Insights for WebInsights {
                     last_nodes: l.last_nodes.map(secs),
                     down: l.down,
                     address: l.address,
+                    frames_in: l.frames_in,
+                    frames_out: l.frames_out,
+                    bytes_in: l.bytes_in,
+                    bytes_out: l.bytes_out,
                 })
                 .collect(),
+            radio: s.radio_output.map(|r| Radio {
+                sessions: r.sessions,
+                held: r.held,
+                allowance: r.allowance,
+                ended: r.ended,
+                kept: r.kept,
+                budget: r.budget,
+            }),
             convers: s.convers.map(|c| Uplink {
                 target: c.target,
                 up: c.up,
@@ -193,6 +205,31 @@ mod tests {
         let web = snap.listeners.iter().find(|l| l.name == "web").unwrap();
         assert_eq!((web.state.as_str(), web.error.as_deref()), ("listening", None));
         assert_eq!(snap.in_session, ["Q3DEF"]);
+        // A link's frames and the radio's room, as the node published them.
+        registry.set_links(vec![crate::registry::LinkInfo {
+            port: "AXIP-1".into(),
+            frames_in: 5,
+            frames_out: 4,
+            bytes_in: 300,
+            bytes_out: 200,
+            ..Default::default()
+        }]);
+        registry.set_radio_output(crate::registry::RadioOutput {
+            sessions: 2,
+            held: 100,
+            allowance: 4096,
+            ended: 1,
+            kept: 50,
+            budget: 65_536,
+        });
+        let snap = WebInsights(registry.clone()).snapshot();
+        let l = &snap.links[0];
+        assert_eq!((l.frames_in, l.frames_out, l.bytes_in, l.bytes_out), (5, 4, 300, 200));
+        let r = snap.radio.as_ref().unwrap();
+        assert_eq!(
+            (r.sessions, r.held, r.allowance, r.ended, r.kept, r.budget),
+            (2, 100, 4096, 1, 50, 65_536)
+        );
         assert!(!snap.ready, "a listener failed");
         assert!(snap.started_at > 0 && !snap.capacity.is_empty());
         // The brief status leaves the configuration out; the full one has it.
