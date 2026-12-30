@@ -14,15 +14,27 @@ use ferrite_telnet::TelnetTerminal;
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
-/// A partner logged in over telnet and sent its SID. Only BBS accounts may
-/// forward.
-pub async fn answer<T: Terminal>(t: &mut T, fwd: &Forwarder, login: &str, sid: &str) {
+/// A partner logged in and sent its SID, on `service` (`telnet`, `tcp`,
+/// `netrom`, `ax25`). Only BBS accounts may forward.
+pub async fn answer<T: Terminal>(
+    t: &mut T,
+    fwd: &Forwarder,
+    login: &str,
+    sid: &str,
+    service: &str,
+) {
     use tracing::Instrument;
     let span = ferrite_fwd::session_span(login, "answer");
-    answer_in_session(t, fwd, login, sid).instrument(span).await
+    answer_in_session(t, fwd, login, sid, service).instrument(span).await
 }
 
-async fn answer_in_session<T: Terminal>(t: &mut T, fwd: &Forwarder, login: &str, sid: &str) {
+async fn answer_in_session<T: Terminal>(
+    t: &mut T,
+    fwd: &Forwarder,
+    login: &str,
+    sid: &str,
+    service: &str,
+) {
     let started = std::time::Instant::now();
     let l = login.to_string();
     let is_bbs = matches!(
@@ -51,13 +63,22 @@ async fn answer_in_session<T: Terminal>(t: &mut T, fwd: &Forwarder, login: &str,
             "forwarding: called while calling it; taking its mail, offering none",
         );
     }
+    let recording = crate::history::begin(
+        &fwd.store,
+        login,
+        ferrite_store::Direction::Answer,
+        service,
+        in_session.is_none(),
+    )
+    .await;
     // As long as a call may take: while it lasts, the partner isn't called.
     let limit = *fwd.session_limit.get();
+    let mut summary = ferrite_fwd::Summary::default();
     let session = async {
         if in_session.is_some() {
-            fwd.answer(t, login, &sid).await
+            fwd.answer_counting(t, login, &sid, &mut summary).await
         } else {
-            fwd.answer_receive_only(t, login, &sid).await
+            fwd.answer_receive_only_counting(t, login, &sid, &mut summary).await
         }
     };
     let result = match tokio::time::timeout(limit, session).await {
@@ -67,18 +88,22 @@ async fn answer_in_session<T: Terminal>(t: &mut T, fwd: &Forwarder, login: &str,
             format!("the session went past {}", span(limit)),
         )),
     };
-    log_session_end(login, &result, started);
+    drop(in_session);
+    log_session_end(login, &result, &summary, started);
+    recording.end(&result, &summary, None, true).await;
 }
 
-/// A forwarding session's last line: what it did, and how long it took.
+/// A forwarding session's last line: what it did (as far as it got, if it
+/// failed), and how long it took.
 fn log_session_end(
     partner: &str,
-    result: &std::io::Result<ferrite_fwd::Summary>,
+    result: &std::io::Result<()>,
+    s: &ferrite_fwd::Summary,
     started: std::time::Instant,
 ) {
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     match result {
-        Ok(s) => tracing::info!(
+        Ok(()) => tracing::info!(
             event = "forwarding.session_ended", %partner, outcome = "ok", sent = s.sent,
             received = s.received, declined_by_partner = s.declined_by_partner,
             declined_by_us = s.declined_by_us, received_held = s.held, duration_ms,
@@ -86,7 +111,9 @@ fn log_session_end(
         ),
         Err(e) => tracing::warn!(
             event = "forwarding.session_ended", %partner, outcome = "failed", error = %e,
-            duration_ms, "forwarding: session ended",
+            sent = s.sent, received = s.received, declined_by_partner = s.declined_by_partner,
+            declined_by_us = s.declined_by_us, received_held = s.held, duration_ms,
+            "forwarding: session ended",
         ),
     }
 }
@@ -250,11 +277,23 @@ impl CallOne {
                 // The session's span covers the time limit and the summary
                 // too, so they're logged with its session number.
                 let session_span = ferrite_fwd::session_span(&call, "call");
+                let recording = crate::history::begin(
+                    &self.fwd.store,
+                    &call,
+                    ferrite_store::Direction::Call,
+                    "",
+                    false,
+                )
+                .instrument(session_span.clone())
+                .await;
+                let (mut summary, mut via) = (ferrite_fwd::Summary::default(), None);
                 let session = call_partner_in_session(
                     &self.fwd,
                     self.node.as_ref(),
                     &self.partner,
                     &self.logins,
+                    &mut summary,
+                    &mut via,
                 );
                 let result = match tokio::time::timeout(limit, session)
                     .instrument(session_span.clone())
@@ -267,17 +306,21 @@ impl CallOne {
                     )),
                 };
                 drop(in_session);
-                Some((result, session_span, started))
+                session_span.in_scope(|| log_session_end(&call, &result, &summary, started));
+                Some((result, summary, via, recording, session_span))
             }
         };
         drop(slot);
         lock(&self.calling).remove(&call);
-        let Some((result, session_span, started)) = result else { return };
-        session_span.in_scope(|| log_session_end(&call, &result, started));
+        let Some((result, summary, via, recording, session_span)) = result else { return };
+        // Recorded once the partner and the slot are free: a slow store
+        // holds up neither.
+        let connected = via.is_some();
+        recording.end(&result, &summary, via, connected).instrument(session_span).await;
         self.registry.update_partner(&call, |info| {
             info.last_session = Some(jiff::Timestamp::now());
             info.last_result = Some(match &result {
-                Ok(s) => format!("sent {}, received {}", s.sent, s.received),
+                Ok(()) => format!("sent {}, received {}", summary.sent, summary.received),
                 Err(e) => format!("failed: {e}"),
             });
         });
@@ -346,8 +389,14 @@ async fn publish(
     registry: &crate::registry::Registry,
 ) -> Result<(), String> {
     registry.reconcile_partners(partners);
-    let (counts, held) = match store
-        .read(|s| Ok::<_, ferrite_store::StoreError>((s.forward_waiting()?, s.held_summary()?)))
+    let (counts, held, histories) = match store
+        .read(|s| {
+            Ok::<_, ferrite_store::StoreError>((
+                s.forward_waiting()?,
+                s.held_summary()?,
+                s.partner_histories()?,
+            ))
+        })
         .await
     {
         Ok(Ok(c)) => c,
@@ -359,10 +408,25 @@ async fn publish(
         let (queued, since) =
             counts.iter().find(|(c, ..)| *c == call).map_or((0, None), |(_, n, t)| (*n, *t));
         let connect = connect_summary(p);
+        let history = histories.iter().find(|h| h.partner == call);
+        let at = |t: i64| jiff::Timestamp::from_second(t).ok();
         registry.update_partner(&call, |info| {
             info.queued = queued;
-            info.waiting_since = since.and_then(|t| jiff::Timestamp::from_second(t).ok());
+            info.waiting_since = since.and_then(at);
             info.connect = connect.clone();
+            // Calls and answers alike, and from before a restart. One still
+            // running leaves the last one that ended as it was.
+            if let Some(h) = history {
+                info.last_ok = h.last_ok.and_then(at);
+                info.failures_in_a_row = h.failures_in_a_row;
+                let last = &h.last;
+                if let Some(said) =
+                    crate::history::describe(last.outcome, &last.counts, last.error.as_deref())
+                {
+                    info.last_session = last.ended_at.or(Some(last.started_at)).and_then(at);
+                    info.last_result = Some(said);
+                }
+            }
         });
     }
     let at = |t: Option<i64>| t.and_then(|t| jiff::Timestamp::from_second(t).ok());
@@ -411,15 +475,23 @@ async fn call_partner(
     use tracing::Instrument;
     // One session's lines, from the first connect attempt on, share a span.
     let span = ferrite_fwd::session_span(&p.call, "call");
-    call_partner_in_session(fwd, node, p, round).instrument(span).await
+    let mut summary = ferrite_fwd::Summary::default();
+    call_partner_in_session(fwd, node, p, round, &mut summary, &mut None)
+        .instrument(span)
+        .await
+        .map(|()| summary)
 }
 
+/// Counts into `summary` as it goes, and sets `via` to the connect line
+/// that reached the partner, if one did.
 async fn call_partner_in_session(
     fwd: &Forwarder,
     node: Option<&crate::node::NodeHandle>,
     p: &Partner,
     round: &crate::reload::ForwardSettings,
-) -> std::io::Result<ferrite_fwd::Summary> {
+    summary: &mut ferrite_fwd::Summary,
+    via: &mut Option<String>,
+) -> std::io::Result<()> {
     let connects: Vec<&str> = p.connects().collect();
     let mut failed: Vec<String> = Vec::new();
     let mut kind = std::io::ErrorKind::Other;
@@ -439,7 +511,8 @@ async fn call_partner_in_session(
                     attempt = i + 1, connects = connects.len(), %local, peer = %remote,
                     "forwarding: connected",
                 );
-                return run_link(fwd, p, link).await;
+                *via = Some(c.to_string());
+                return run_link(fwd, p, link, summary).await;
             }
             Err(e) => {
                 if i + 1 < connects.len() {
@@ -518,7 +591,8 @@ async fn run_link(
     fwd: &Forwarder,
     p: &Partner,
     link: Link,
-) -> std::io::Result<ferrite_fwd::Summary> {
+    summary: &mut ferrite_fwd::Summary,
+) -> std::io::Result<()> {
     match link {
         Link::Radio(mut t) => {
             // Reaching a node, not its BBS: its command for the BBS (`BBS`
@@ -526,12 +600,14 @@ async fn run_link(
             for line in &p.after_connect {
                 t.write_text(&format!("{line}\n")).await?;
             }
-            fwd.call(&mut t, &p.call.to_uppercase()).await
+            fwd.call_counting(&mut t, &p.call.to_uppercase(), summary).await
         }
         Link::Tcp { raw: true, stream, addr, login } => {
-            call_raw(fwd, p, stream, &addr, &login).await
+            call_raw(fwd, p, stream, &addr, &login, summary).await
         }
-        Link::Tcp { raw: false, stream, addr, login } => call(fwd, p, stream, &addr, &login).await,
+        Link::Tcp { raw: false, stream, addr, login } => {
+            call(fwd, p, stream, &addr, &login, summary).await
+        }
     }
 }
 
@@ -717,7 +793,8 @@ async fn call(
     stream: TcpStream,
     addr: &str,
     login: &ForwardLogin,
-) -> std::io::Result<ferrite_fwd::Summary> {
+    summary: &mut ferrite_fwd::Summary,
+) -> std::io::Result<()> {
     let mut t = TelnetTerminal::new(stream, format!("forward {addr}"));
     log_in(&mut t, login).await?;
     for line in &p.after_login {
@@ -726,7 +803,7 @@ async fn call(
     if p.b1_over_telnet {
         t.allow_binary();
     }
-    fwd.call(&mut t, &p.call.to_uppercase()).await
+    fwd.call_counting(&mut t, &p.call.to_uppercase(), summary).await
 }
 
 /// Calls `p` over a plain TCP connection: binary-clean, so B1 can run if the
@@ -739,7 +816,8 @@ async fn call_raw(
     stream: TcpStream,
     addr: &str,
     login: &ForwardLogin,
-) -> std::io::Result<ferrite_fwd::Summary> {
+    summary: &mut ferrite_fwd::Summary,
+) -> std::io::Result<()> {
     let mut t = ferrite_telnet::RawTerminal::new(stream, format!("forward tcp {addr}"));
     t.write_text(&format!("{}\n", login.login)).await?;
     if let Some(pw) = &login.password {
@@ -748,7 +826,7 @@ async fn call_raw(
     for line in &p.after_login {
         t.write_text(&format!("{line}\n")).await?;
     }
-    fwd.call(&mut t, &p.call.to_uppercase()).await
+    fwd.call_counting(&mut t, &p.call.to_uppercase(), summary).await
 }
 
 /// Answers the partner's login prompts. JNOS asks `Password [6b2aaf5b] : `,
@@ -1011,6 +1089,64 @@ mod tests {
         }
     }
 
+    /// `status` takes each partner's last session from the history, so an
+    /// answered one shows (the scheduler sees only its own calls), and so
+    /// does one from before a restart; one still running doesn't replace
+    /// the last that ended.
+    #[tokio::test]
+    async fn status_shows_the_last_session_either_way() {
+        use ferrite_store::{Direction, Outcome, SessionCounts, SessionEnd};
+        let fwd = forwarder("Q1ABC", &[("Q2XYZ", "telnet 192.0.2.1:23")]);
+        let config: ferrite_config::Config =
+            toml::from_str("[station]\ncallsign = 'Q1ABC'").unwrap();
+        let registry = crate::registry::Registry::new("t".into(), &config);
+        let partners = fwd.routes.get().partner.clone();
+        let session = |direction, outcome: Option<Outcome>, at: i64| {
+            let store = fwd.store.clone();
+            async move {
+                store
+                    .call(move |s| {
+                        let id = s.session_started("Q2XYZ", direction, "telnet", false, at)?;
+                        if let Some(outcome) = outcome {
+                            s.session_ended(
+                                id,
+                                &SessionEnd {
+                                    ended_at: at + 60,
+                                    duration_ms: 60_000,
+                                    outcome,
+                                    connected: true,
+                                    via: None,
+                                    error: None,
+                                    counts: SessionCounts {
+                                        sent: 2,
+                                        received: 1,
+                                        ..Default::default()
+                                    },
+                                },
+                            )?;
+                        }
+                        Ok::<_, ferrite_store::StoreError>(())
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        let last = |registry: &crate::registry::Registry| {
+            let p = registry.status().partners.into_iter().find(|p| p.call == "Q2XYZ").unwrap();
+            (p.last_session.map(|t| t.as_second()), p.last_result, p.last_ok.map(|t| t.as_second()))
+        };
+        super::publish(&fwd.store, &partners, &registry).await.unwrap();
+        assert_eq!(last(&registry), (None, None, None), "no sessions yet");
+        session(Direction::Answer, Some(Outcome::Ok), 1_000).await;
+        super::publish(&fwd.store, &partners, &registry).await.unwrap();
+        let said = Some("sent 2, received 1".to_string());
+        assert_eq!(last(&registry), (Some(1_060), said.clone(), Some(1_060)));
+        session(Direction::Call, None, 2_000).await;
+        super::publish(&fwd.store, &partners, &registry).await.unwrap();
+        assert_eq!(last(&registry), (Some(1_060), said, Some(1_060)), "a running one waits");
+    }
+
     /// A partner that calls in, gives its SID, and then says nothing more,
     /// with no disconnect (seen at 30% loss in the test network): the
     /// session ends at `max_session_minutes`, as a call does, so the partner
@@ -1044,11 +1180,15 @@ mod tests {
         let mut t = super::TelnetTerminal::new(stream, "test");
         let ended = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            super::answer(&mut t, &fwd, "Q2XYZ", "[JNOS-2.0r-rc-B1FHIM$]"),
+            super::answer(&mut t, &fwd, "Q2XYZ", "[JNOS-2.0r-rc-B1FHIM$]", "telnet"),
         )
         .await;
         assert!(ended.is_ok(), "the answered session ended on its own");
         assert!(!fwd.sessions.contains("Q2XYZ"), "and the partner can be called again");
+        let row = &history(&fwd, "Q2XYZ").await[0];
+        assert_eq!((row.direction, row.via.as_str()), (ferrite_store::Direction::Answer, "telnet"));
+        assert_eq!(row.outcome, ferrite_store::Outcome::Failed);
+        assert!(row.connected && !row.receive_only, "{row:?}");
         partner.abort();
     }
 
@@ -1086,6 +1226,12 @@ mod tests {
         addr
     }
 
+    /// The sessions recorded with `call`, newest first.
+    async fn history(fwd: &super::Forwarder, call: &str) -> Vec<ferrite_store::SessionRecord> {
+        let f = ferrite_store::SessionFilter { partner: Some(call.into()), ..Default::default() };
+        fwd.store.read(move |s| s.sessions(&f, 0, 10)).await.unwrap().unwrap().0
+    }
+
     /// A silent partner (Q2XYZ, listed first) and a working one (Q3DEF),
     /// called by one kick with `max_sessions`: the scheduler, its registry,
     /// the forwarder, and how to stop it.
@@ -1116,10 +1262,17 @@ mod tests {
 
     async fn two_partners(max_sessions: usize, limit_secs: u64) -> Two {
         let (silent, working) = (silent_partner().await, working_partner().await);
-        let fwd = std::sync::Arc::new(forwarder(
-            "Q1ABC",
+        scheduled(
             &[("Q2XYZ", &format!("telnet {silent}")), ("Q3DEF", &format!("telnet {working}"))],
-        ));
+            max_sessions,
+            limit_secs,
+        )
+        .await
+    }
+
+    /// The scheduler over `partners`, kicked once.
+    async fn scheduled(partners: &[(&str, &str)], max_sessions: usize, limit_secs: u64) -> Two {
+        let fwd = std::sync::Arc::new(forwarder("Q1ABC", partners));
         let config: ferrite_config::Config =
             toml::from_str("[station]\ncallsign = 'Q1ABC'").unwrap();
         let login =
@@ -1127,8 +1280,7 @@ mod tests {
         let settings = crate::reload::ForwardSettings {
             generation: 0,
             partners: fwd.routes.get().partner.clone(),
-            logins: [("Q2XYZ".to_string(), login("Q1ABC")), ("Q3DEF".to_string(), login("Q1ABC"))]
-                .into(),
+            logins: partners.iter().map(|(call, _)| (call.to_string(), login("Q1ABC"))).collect(),
             interval: std::time::Duration::from_secs(3600),
             max_sessions,
             session_limit: std::time::Duration::from_secs(limit_secs),
@@ -1144,6 +1296,7 @@ mod tests {
             isolated: false,
         };
         let (kick, kicks) = tokio::sync::mpsc::channel(4);
+        registry.set_kick(kick.clone());
         let (stop_tx, stop) = tokio::sync::watch::channel(false);
         let running = tokio::spawn(super::scheduler(sched, kicks, stop));
         kick.send(None).await.unwrap();
@@ -1248,6 +1401,15 @@ mod tests {
         assert!(two.working_done_within(10).await, "finished while the silent one waited");
         assert_eq!(two.result("Q3DEF").as_deref(), Some("sent 0, received 0"));
         assert_eq!(two.result("Q2XYZ"), None, "the silent one is still waiting");
+        // Both calls are in the history: the working one's has ended, with
+        // the line that reached it; the silent one's is still running.
+        use ferrite_store::{Direction, Outcome};
+        let done = history(&two.fwd, "Q3DEF").await;
+        assert_eq!(done.len(), 1);
+        assert_eq!((done[0].direction, done[0].outcome), (Direction::Call, Outcome::Ok));
+        assert!(done[0].connected && done[0].via.starts_with("telnet 127.0.0.1:"), "{done:?}");
+        assert!(done[0].ended_at.is_some() && done[0].error.is_none());
+        assert_eq!(history(&two.fwd, "Q2XYZ").await[0].outcome, Outcome::Running);
         assert!(two.fwd.sessions.contains("Q2XYZ") && !two.fwd.sessions.contains("Q3DEF"));
         // status says which is in session now.
         let in_session = |call: &str| {
@@ -1258,6 +1420,11 @@ mod tests {
         two.running.await.unwrap();
         assert!(!two.fwd.sessions.contains("Q2XYZ"), "stopping ended the silent call");
         assert!(!in_session("Q2XYZ"), "and status says so");
+        // Cut off by the stop: the next start marks it interrupted.
+        assert_eq!(history(&two.fwd, "Q2XYZ").await[0].outcome, Outcome::Running);
+        let status = two.registry.status();
+        let ok = status.partners.iter().find(|p| p.call == "Q3DEF").unwrap();
+        assert!(ok.last_ok.is_some() && ok.failures_in_a_row == 0, "{ok:?}");
     }
 
     /// A session past its limit is ended and reported, and frees its slot.
@@ -1275,6 +1442,52 @@ mod tests {
         assert_eq!(two.result("Q2XYZ").as_deref(), Some("failed: the session went past 1 second"));
         assert_eq!(two.result("Q3DEF").as_deref(), Some("sent 0, received 0"));
         assert!(two.fwd.sessions.list().is_empty());
+        let cut = &history(&two.fwd, "Q2XYZ").await[0];
+        assert_eq!(cut.outcome, ferrite_store::Outcome::Failed);
+        assert_eq!(cut.error.as_deref(), Some("the session went past 1 second"));
+        assert!(cut.connected, "it got as far as the partner: {cut:?}");
+        two.stop.send(true).unwrap();
+        two.running.await.unwrap();
+    }
+
+    /// A partner nothing reaches: each call is recorded as failed without a
+    /// connection, and status counts the failures in a row, from the
+    /// history.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn calls_that_never_connect_are_failures_in_a_row() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let two = scheduled(&[("Q2XYZ", &format!("telnet {closed}"))], 1, 3600).await;
+        let failures = |two: &Two| {
+            two.registry
+                .status()
+                .partners
+                .iter()
+                .find(|p| p.call == "Q2XYZ")
+                // Not listed until the scheduler's first refresh.
+                .map_or(0, |p| p.failures_in_a_row)
+        };
+        let counted = |n: i64| {
+            let two = &two;
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    while failures(two) != n {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .is_ok()
+            }
+        };
+        assert!(counted(1).await, "the first failure counted");
+        let row = &history(&two.fwd, "Q2XYZ").await[0];
+        assert_eq!(row.outcome, ferrite_store::Outcome::Failed);
+        assert!(!row.connected && row.via.is_empty(), "{row:?}");
+        assert!(row.error.is_some());
+        two.registry.kick(Some("Q2XYZ".into())).unwrap();
+        assert!(counted(2).await, "and the second");
+        let status = two.registry.status();
+        let p = status.partners.iter().find(|p| p.call == "Q2XYZ").unwrap();
+        assert!(p.last_ok.is_none() && p.last_result.as_deref().unwrap().starts_with("failed: "));
         two.stop.send(true).unwrap();
         two.running.await.unwrap();
     }
@@ -1326,7 +1539,8 @@ mod tests {
         let login =
             ferrite_config::ForwardLogin { login: "Q1ABC".into(), password: Some("pw".into()) };
         let stream = super::open(&addr.to_string(), None).await.unwrap();
-        let summary = super::call_raw(&near, &p, stream, &addr.to_string(), &login).await.unwrap();
+        let mut summary = ferrite_fwd::Summary::default();
+        super::call_raw(&near, &p, stream, &addr.to_string(), &login, &mut summary).await.unwrap();
         let (first, their_sid, far_summary) = partner.await.unwrap();
         assert_eq!(first, ["Q1ABC", "pw", "BBS"], "login, password, after_login");
         assert!(super::Sid::parse(&their_sid).unwrap().b1(), "B1 offered: {their_sid}");
@@ -1423,7 +1637,8 @@ mod tests {
         let login =
             ferrite_config::ForwardLogin { login: "Q1ABC".into(), password: Some("pw".into()) };
         let stream = super::open(&addr.to_string(), None).await.unwrap();
-        let summary = super::call_raw(&near, &p, stream, &addr.to_string(), &login).await.unwrap();
+        let mut summary = ferrite_fwd::Summary::default();
+        super::call_raw(&near, &p, stream, &addr.to_string(), &login, &mut summary).await.unwrap();
         assert_eq!(summary.sent, 1);
         answering.await.unwrap();
         let stored = first_in_tech(&far).await;
@@ -1465,7 +1680,8 @@ mod tests {
             ferrite_config::ForwardLogin { login: "Q1ABC".into(), password: Some("pw".into()) };
         // From the loopback address given as [forward] source.
         let stream = super::open(&addr.to_string(), Some([127, 0, 0, 1].into())).await.unwrap();
-        let summary = super::call(&near, &p, stream, &addr.to_string(), &login).await.unwrap();
+        let mut summary = ferrite_fwd::Summary::default();
+        super::call(&near, &p, stream, &addr.to_string(), &login, &mut summary).await.unwrap();
         let (their_sid, far_summary) = partner.await.unwrap();
         assert!(super::Sid::parse(&their_sid).unwrap().b1(), "B1 offered: {their_sid}");
         assert_eq!((summary.sent, far_summary.received), (1, 1));
@@ -1567,7 +1783,8 @@ mod tests {
         let addr = addr.to_string();
         let stream = super::open(&addr, None).await.unwrap();
         // The fake hangs up after our SID; only the login matters here.
-        let call = super::call(&near, &p, stream, &addr, &login);
+        let mut summary = ferrite_fwd::Summary::default();
+        let call = super::call(&near, &p, stream, &addr, &login, &mut summary);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(10), call).await;
         let (user, pw, after, sid) = tokio::time::timeout(std::time::Duration::from_secs(1), bpq)
             .await

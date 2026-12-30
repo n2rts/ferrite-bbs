@@ -21,7 +21,7 @@ pub async fn session(
     t.start().await?;
     match ferrite_mailbox::run(&mut t, &cx, Identity::Password).await? {
         Ended::Forwarding { login, sid } => {
-            crate::forward::answer(&mut t, &fwd, &login, &sid).await
+            crate::forward::answer(&mut t, &fwd, &login, &sid, "telnet").await
         }
         ended => tracing::info!(
             event = "telnet.session_ended", %peer, reason = ended.reason(), "telnet: session ended",
@@ -43,7 +43,7 @@ pub async fn raw_session(
     let mut t = RawTerminal::new(stream, format!("tcp {peer}"));
     match ferrite_mailbox::run(&mut t, &cx, Identity::Password).await? {
         Ended::Forwarding { login, sid } => {
-            crate::forward::answer(&mut t, &fwd, &login, &sid).await
+            crate::forward::answer(&mut t, &fwd, &login, &sid, "tcp").await
         }
         ended => tracing::info!(
             event = "tcp.session_ended", %peer, reason = ended.reason(), "tcp: session ended",

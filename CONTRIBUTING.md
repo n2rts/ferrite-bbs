@@ -13,7 +13,7 @@ A Cargo workspace; each crate is in `crates/`:
 |---|---|
 | `core` | Callsigns, BIDs, message types, the destination address classifier. No I/O. |
 | `net` | Outgoing TCP from a chosen source address. |
-| `store` | SQLite schema and migrations: messages byte for byte, areas, holds and kills, read marks, BID history, White Pages. |
+| `store` | SQLite schema and migrations: messages byte for byte, areas, holds and kills, read marks, BID history, White Pages, forwarding session history. |
 | `tls` | rustls with certificate files reloaded on change. |
 | `ax25` | AX.25 frames and the connected-mode link, sans-IO. |
 | `config` | The `ferrite.toml` schema, strict parsing with file:line:column errors, the secrets file. |

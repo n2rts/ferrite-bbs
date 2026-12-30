@@ -93,11 +93,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Terminal for Pipe<S> {
 pub struct Script {
     input: std::collections::VecDeque<u8>,
     pub written: Vec<u8>,
+    /// Past the input, wait forever rather than end (a partner gone quiet).
+    stall: bool,
 }
 
 impl Script {
     pub fn new(input: &[u8]) -> Self {
-        Self { input: input.iter().copied().collect(), written: Vec::new() }
+        Self { input: input.iter().copied().collect(), written: Vec::new(), stall: false }
+    }
+
+    /// The input, then silence: reads past it never return.
+    pub fn stalling(input: &[u8]) -> Self {
+        Self { stall: true, ..Self::new(input) }
     }
 }
 
@@ -108,6 +115,9 @@ impl Terminal for Script {
 
     async fn read_line_bytes(&mut self) -> io::Result<Option<Vec<u8>>> {
         if self.input.is_empty() {
+            if self.stall {
+                std::future::pending::<()>().await;
+            }
             return Ok(None);
         }
         let mut line = Vec::new();

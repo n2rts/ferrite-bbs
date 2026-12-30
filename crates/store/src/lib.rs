@@ -11,11 +11,15 @@
 pub mod auth;
 mod folders;
 mod handle;
+mod history;
 mod mailbox;
 mod schema;
 mod totp;
 
 pub use handle::{DEFAULT_CAPACITY, StoreBusy, StoreGone, StoreHandle, StoreStats};
+pub use history::{
+    Direction, Outcome, PartnerHistory, SessionCounts, SessionEnd, SessionFilter, SessionRecord,
+};
 pub use mailbox::{
     AreaPage, AreaSummary, DeliveryRow, IMPORT_ORIGIN, ImportRelease, ListEntry, Purge, QueueKey,
     QueueListing, QueuedMessage, Refiled, Released, Requeue, Requeued, StorageReport, Unresolved,

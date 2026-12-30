@@ -210,7 +210,7 @@ fn partners(r: &StatusReport, now: jiff::Timestamp, warn: u64, crit: u64) -> Out
             let _ = write!(s, ", oldest waiting {}", span(w));
         }
         if let Some(res) = p.last_result.as_deref().filter(|r| r.starts_with("failed")) {
-            let _ = write!(s, ", last call {res}");
+            let _ = write!(s, ", last session {res}");
         }
         parts.push(s);
         if let Some(w) = waited {
@@ -455,7 +455,7 @@ mod tests {
     }
 
     /// Mail waiting is judged by how long the oldest has waited, not by the
-    /// last call: a quiet partner with nothing queued is fine.
+    /// last session: a quiet partner with nothing queued is fine.
     #[test]
     fn partners_by_the_oldest_waiting() {
         let mut r = report();
@@ -473,7 +473,7 @@ mod tests {
         let o = run(Mode::Partners, &r);
         assert_eq!(o.code, Code::Warning);
         assert!(
-            o.text.contains("Q2XYZ 3 queued, oldest waiting 3h 0m, last call failed: no route"),
+            o.text.contains("Q2XYZ 3 queued, oldest waiting 3h 0m, last session failed: no route"),
             "{}",
             o.text
         );

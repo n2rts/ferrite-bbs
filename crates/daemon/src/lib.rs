@@ -19,6 +19,7 @@ pub mod check;
 pub mod events;
 pub mod finger;
 pub mod forward;
+pub mod history;
 pub mod jnos_config;
 pub mod listen;
 pub mod logging;
@@ -158,6 +159,17 @@ pub async fn run_until(
             "smtp: email attempts left in flight, outcome unknown (see forward unresolved)",
         );
     }
+    // Sessions still running when the station stopped: their counts are
+    // lost, and the history says so.
+    let interrupted =
+        store.interrupt_sessions().context("marking interrupted forwarding sessions")?;
+    if interrupted > 0 {
+        tracing::info!(
+            event = "forwarding.sessions_interrupted",
+            sessions = interrupted,
+            "forwarding: sessions cut off by the last stop marked interrupted",
+        );
+    }
     let (store, store_closed) = ferrite_store::StoreHandle::spawn_guarded(store, station_guard);
 
     // Routing rules.
@@ -275,6 +287,7 @@ pub async fn run_until(
     let expire = Live::new(config.expire.clone());
     workers
         .spawn("expiry", forward::expiry(mailbox.store.clone(), expire.clone(), stop_rx.clone()));
+    workers.spawn("history", history::prune(mailbox.store.clone(), stop_rx.clone()));
 
     if config.aprs.server.is_some() && !isolated {
         let call =
@@ -1034,6 +1047,44 @@ macro_rules! say_part {
 #[cfg(test)]
 tokio::task_local! {
     static OBSERVE_STORE: tokio::sync::mpsc::UnboundedSender<ferrite_store::StoreHandle>;
+}
+
+#[cfg(test)]
+mod history_tests {
+    /// A session still running when the station stopped is marked
+    /// interrupted when it starts again.
+    #[tokio::test]
+    async fn sessions_left_running_are_interrupted_at_the_next_start() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("bbs.toml");
+        let endpoint = if cfg!(windows) {
+            std::path::PathBuf::from(format!(r"\\.\pipe\ferrite-history-{}", std::process::id()))
+        } else {
+            dir.path().join("admin.sock")
+        };
+        std::fs::write(&config, format!(
+            "[station]\ncallsign = 'Q1ABC'\nisolated = true\n[paths]\ndata_dir = '.'\n[admin]\nsocket = '{}'\n",
+            endpoint.display()
+        )).unwrap();
+        let loaded = ferrite_config::load(&config).unwrap();
+        let db = loaded.config.paths.database();
+        let id = ferrite_store::Store::open(&db)
+            .unwrap()
+            .session_started("Q2XYZ", ferrite_store::Direction::Call, "", false, 100)
+            .unwrap();
+        let (capture, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(super::OBSERVE_STORE.scope(
+            capture,
+            super::run_until(loaded, async { stopped.await.unwrap() }, Duration::from_millis(100)),
+        ));
+        let handle = received.recv().await.unwrap();
+        let rec = handle.read(move |s| s.session(id)).await.unwrap().unwrap().unwrap();
+        assert_eq!(rec.outcome, ferrite_store::Outcome::Interrupted);
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), task).await.unwrap().unwrap().unwrap();
+    }
 }
 
 #[cfg(test)]

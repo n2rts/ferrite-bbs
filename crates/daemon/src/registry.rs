@@ -269,6 +269,12 @@ pub struct PartnerInfo {
     /// Absent from an older daemon's answer: not shown.
     #[serde(default)]
     pub in_session: bool,
+    /// When the latest session that ended well ended, either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ok: Option<jiff::Timestamp>,
+    /// Sessions that failed since then.
+    #[serde(default)]
+    pub failures_in_a_row: i64,
 }
 
 /// Ways to prod running services from the admin socket.

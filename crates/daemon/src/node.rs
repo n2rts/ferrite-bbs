@@ -2827,7 +2827,7 @@ impl Driver {
                 }
                 match ferrite_mailbox::run(&mut t, &cx, Identity::Callsign(call)).await? {
                     Ended::Forwarding { login, sid } => {
-                        crate::forward::answer(&mut t, &fwd, &login, &sid).await
+                        crate::forward::answer(&mut t, &fwd, &login, &sid, service).await
                     }
                     ended if service == "ax25" => tracing::info!(
                         event = "ax25.session_ended", %user, reason = ended.reason(),
@@ -6360,7 +6360,17 @@ mod tests {
         // The outgoing session still owns its proposal. The partner calls in and quits.
         let mut incoming = d.terminal(7, "Q2XYZ".into());
         d.on_node(vec![Out::Data { circuit: 7, data: b"FQ\r".to_vec() }]).await;
-        crate::forward::answer(&mut incoming, &fwd, "Q2XYZ", ferrite_mailbox::SID_B1).await;
+        crate::forward::answer(&mut incoming, &fwd, "Q2XYZ", ferrite_mailbox::SID_B1, "netrom")
+            .await;
+        let (rows, _) = fwd
+            .store
+            .read(|s| s.sessions(&ferrite_store::SessionFilter::default(), 0, 10))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].via.as_str(), rows[0].outcome), ("netrom", ferrite_store::Outcome::Ok));
+        assert!(rows[0].receive_only, "answered while our call held the partner");
         let state = fwd.store.call(move |s| s.offer_state(id, "Q2XYZ").unwrap()).await.unwrap();
         assert_eq!(
             state.as_deref(),

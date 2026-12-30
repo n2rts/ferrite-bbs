@@ -628,7 +628,11 @@ only when mail is waiting for it, so a last session hours ago is normal;
 read each forwarding round (`[forward] interval_minutes`), so they can be
 that far behind. An idle AXIP link shows
 `disconnected` in `status`, so `links` goes by when the neighbor was last
-heard (NODES broadcasts at least). `status` shows the same things: when
+heard (NODES broadcasts at least). Each partner's last session, called
+or answered, and how many have failed in a row come from the forwarding
+session history in the database: every session either way, with what it
+did as far as it got and how it ended, kept 400 days (one cut off by a
+stop is marked interrupted at the next start). `status` shows the same things: when
 each link's neighbor was last heard, how long the oldest mail has waited,
 the convers link and APRS-IS, and the errors logged since the start. The
 check and the daemon should be the same build.

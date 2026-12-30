@@ -1432,6 +1432,10 @@ fn print_status(r: &StatusReport) {
                 (Some(t), Some(res)) => format!("last {t}: {res}"),
                 _ => "no session yet".into(),
             };
+            let last = match p.failures_in_a_row {
+                n if n > 1 => format!("{last} ({n} failed in a row)"),
+                _ => last,
+            };
             let last = if p.in_session { format!("IN SESSION now; {last}") } else { last };
             let waiting = match p.waiting_since.filter(|_| p.queued > 0) {
                 Some(t) => format!("  (oldest waiting since {t})"),

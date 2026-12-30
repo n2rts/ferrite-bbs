@@ -450,6 +450,35 @@ async fn a_stop_in_flight_holds_when_the_partner_hangs_up_in_ascii() {
     assert_eq!(b.store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap().len(), 1);
 }
 
+/// A session that confirms one message of two and then fails, or goes quiet
+/// and is dropped (a time limit): what it did is in the caller's summary
+/// either way.
+#[tokio::test]
+async fn what_a_session_did_survives_its_failure() {
+    let script = || format!("{}\r>\r>\rOK\r>\r", ferrite_fwd::sid::ours());
+    for stall in [false, true] {
+        // A call of its own: the log-checking tests here find their
+        // messages by BID, and a station's first BID is the same each time.
+        let a = station("Q6MNO", "Q2XYZ");
+        post(&a, "tech@ww", MessageType::Bulletin, "one", "first\r\n").await;
+        post(&a, "tech@ww", MessageType::Bulletin, "two", "second\r\n").await;
+        let mut t = if stall {
+            support::Script::stalling(script().as_bytes())
+        } else {
+            support::Script::new(script().as_bytes())
+        };
+        let mut summary = Summary::default();
+        let session = a.call_counting(&mut t, "Q2XYZ", &mut summary);
+        match tokio::time::timeout(std::time::Duration::from_secs(2), session).await {
+            Ok(r) => assert!(!stall && r.is_err(), "{r:?}"),
+            Err(_) => assert!(stall, "the session should have failed, not waited"),
+        }
+        assert_eq!(summary.sent, 1, "stall {stall}");
+        let q = a.store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap();
+        assert_eq!(q.len(), 1, "the other is still queued");
+    }
+}
+
 /// The partner has the message, but marking it sent fails: the log
 /// mustn't call it confirmed, and it stays queued.
 #[tokio::test]

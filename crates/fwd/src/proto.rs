@@ -55,7 +55,7 @@ pub struct Forwarder {
 }
 
 /// What a session did.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Summary {
     pub sent: usize,
     /// Offered, and the partner said it already had it or didn't want it.
@@ -162,8 +162,21 @@ impl Forwarder {
         partner: &str,
         their_sid: &Sid,
     ) -> io::Result<Summary> {
+        let mut summary = Summary::default();
+        self.answer_counting(t, partner, their_sid, &mut summary).await.map(|()| summary)
+    }
+
+    /// [`answer`](Self::answer), counting into `summary` as it goes: what
+    /// the session did is there however it ends, even if it's dropped.
+    pub async fn answer_counting<T: Terminal>(
+        &self,
+        t: &mut T,
+        partner: &str,
+        their_sid: &Sid,
+        summary: &mut Summary,
+    ) -> io::Result<()> {
         let offers = Offers::open(&self.store, partner).await?;
-        let result = self.answer_session(t, partner, their_sid, Some(offers.by)).await;
+        let result = self.answer_session(t, partner, their_sid, Some(offers.by), summary).await;
         offers.close().await;
         result
     }
@@ -178,7 +191,22 @@ impl Forwarder {
         partner: &str,
         their_sid: &Sid,
     ) -> io::Result<Summary> {
-        self.answer_session(t, partner, their_sid, None).await
+        let mut summary = Summary::default();
+        self.answer_receive_only_counting(t, partner, their_sid, &mut summary)
+            .await
+            .map(|()| summary)
+    }
+
+    /// [`answer_receive_only`](Self::answer_receive_only), counting into
+    /// `summary` as it goes.
+    pub async fn answer_receive_only_counting<T: Terminal>(
+        &self,
+        t: &mut T,
+        partner: &str,
+        their_sid: &Sid,
+        summary: &mut Summary,
+    ) -> io::Result<()> {
+        self.answer_session(t, partner, their_sid, None, summary).await
     }
 
     /// `own`: the session number its claims carry, or `None` to offer nothing.
@@ -188,28 +216,39 @@ impl Forwarder {
         partner: &str,
         their_sid: &Sid,
         own: Option<i64>,
-    ) -> io::Result<Summary> {
+        summary: &mut Summary,
+    ) -> io::Result<()> {
         let b1 = t.binary() && their_sid.b1();
         tracing::info!(
             event = "forwarding.answering", %partner, sid = %their_sid, b1, "forwarding: answering",
         );
-        let mut summary = Summary::default();
         if b1 {
             // The mailbox's prompt already went out with our SID; the caller
             // proposes straight after its own SID.
-            self.fbb_exchange(t, partner, false, &mut summary, own).await?;
+            self.fbb_exchange(t, partner, false, summary, own).await
         } else {
             t.write_text(">\n").await?;
-            self.exchange(t, partner, false, &mut summary, own).await?;
+            self.exchange(t, partner, false, summary, own).await
         }
-        Ok(summary)
     }
 
     /// We called and are logged in. Reads the partner's SID and prompt, sends
     /// ours, and sends first. The caller holds the partner's session.
     pub async fn call<T: Terminal>(&self, t: &mut T, partner: &str) -> io::Result<Summary> {
+        let mut summary = Summary::default();
+        self.call_counting(t, partner, &mut summary).await.map(|()| summary)
+    }
+
+    /// [`call`](Self::call), counting into `summary` as it goes: what the
+    /// session did is there however it ends, even if it's dropped.
+    pub async fn call_counting<T: Terminal>(
+        &self,
+        t: &mut T,
+        partner: &str,
+        summary: &mut Summary,
+    ) -> io::Result<()> {
         let offers = Offers::open(&self.store, partner).await?;
-        let result = self.call_session(t, partner, offers.by).await;
+        let result = self.call_session(t, partner, offers.by, summary).await;
         offers.close().await;
         result
     }
@@ -219,7 +258,8 @@ impl Forwarder {
         t: &mut T,
         partner: &str,
         own: i64,
-    ) -> io::Result<Summary> {
+        summary: &mut Summary,
+    ) -> io::Result<()> {
         let mut their_sid = None;
         loop {
             let Some(line) = read(t).await? else { return Err(closed()) };
@@ -245,15 +285,13 @@ impl Forwarder {
             event = "forwarding.calling", %partner, sid = %their_sid, b1, "forwarding: calling",
         );
         t.write_text(&format!("{}\n", sid::ours_for(t.binary()))).await?;
-        let mut summary = Summary::default();
         if b1 {
-            self.fbb_exchange(t, partner, true, &mut summary, Some(own)).await?;
+            self.fbb_exchange(t, partner, true, summary, Some(own)).await
         } else {
             // The answering side prompts again once it has our SID.
             wait_prompt(t).await?;
-            self.exchange(t, partner, true, &mut summary, Some(own)).await?;
+            self.exchange(t, partner, true, summary, Some(own)).await
         }
-        Ok(summary)
     }
 
     async fn exchange<T: Terminal>(

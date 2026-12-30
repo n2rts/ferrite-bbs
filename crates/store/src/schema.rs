@@ -376,4 +376,33 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     CREATE INDEX forward_queue_partner ON forward_queue (partner, state);
     CREATE INDEX forward_queue_due ON forward_queue (partner, state, next_attempt_at);
     "#,
+    // 19: forwarding sessions, one row each, kept after the queue rows they
+    // moved are purged; and an index the station pages' traffic counts read
+    // without touching the messages themselves (`origin` sits after `raw`).
+    r#"
+    CREATE TABLE forward_sessions (
+        id                  INTEGER PRIMARY KEY,
+        partner             TEXT NOT NULL,
+        direction           TEXT NOT NULL CHECK (direction IN ('call', 'answer')),
+        -- A call's connect line that reached the partner, or the service an
+        -- answer came in on.
+        via                 TEXT NOT NULL DEFAULT '',
+        receive_only        INTEGER NOT NULL DEFAULT 0,
+        started_at          INTEGER NOT NULL,
+        ended_at            INTEGER,
+        duration_ms         INTEGER,
+        outcome             TEXT NOT NULL DEFAULT 'running'
+                            CHECK (outcome IN ('running', 'ok', 'failed', 'interrupted')),
+        connected           INTEGER NOT NULL DEFAULT 0,
+        error               TEXT,
+        sent                INTEGER NOT NULL DEFAULT 0,
+        received            INTEGER NOT NULL DEFAULT 0,
+        declined_by_partner INTEGER NOT NULL DEFAULT 0,
+        declined_by_us      INTEGER NOT NULL DEFAULT 0,
+        held                INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX forward_sessions_partner ON forward_sessions (partner, started_at);
+    CREATE INDEX forward_sessions_started ON forward_sessions (started_at);
+    CREATE INDEX messages_received ON messages (received_at, origin, kind);
+    "#,
 ];

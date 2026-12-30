@@ -87,9 +87,11 @@ daemon.starting
 daemon.stopped
 daemon.worker_stopped
 expiry.bulletins_not_expired
+expiry.history_not_pruned
 expiry.killed_messages_purged
 expiry.old_bulletins_killed
 expiry.purge_failed
+expiry.session_history_pruned
 forwarding.answered
 forwarding.answering
 forwarding.calling
@@ -116,6 +118,8 @@ forwarding.received_message_not_stored
 forwarding.refused_no_bbs_role
 forwarding.release_failed
 forwarding.session_ended
+forwarding.session_not_recorded
+forwarding.sessions_interrupted
 forwarding.transmitted
 forwarding.unconfirmed
 forwarding.unexpected_reply
