@@ -299,9 +299,12 @@ guest_login = true
 # t3_s = 180                    # idle link check
 
 [wp]
-# White Pages: our registered users go to these BBSs every update_hours.
-# Updates arriving here (routed to the name "whitepages" or "wp") are read
-# into the table, and forwarded mail teaches senders' home BBSs.
+# White Pages: our registered users go to these BBSs every update_hours (the
+# first round 10 minutes after startup; 0 sends none), each with the home BBS
+# they registered and the first word of their name. Updates arriving here
+# (routed to the name "whitepages" or "wp") are read into the table, and
+# forwarded mail teaches senders' home BBSs. Only each call's home BBS is
+# kept, not ZIP, name, or QTH.
 # destinations = ["Q2XYZ"]
 # update_hours = 12
 # age_days = 180          # forget entries not refreshed in this long; 0 keeps them

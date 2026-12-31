@@ -11,9 +11,11 @@
 //! code, the name, and the location. A `?` marks an unknown field. The name is
 //! taken as one word and the location as the rest of the line.
 //!
-//! Stock JNOS 2.0r-rc reads these lines from us and sends the same form
-//! (checked 2026-12-22). The field order after `zip` is still inferred from
-//! the sample lines: JNOS's own updates had `?` in all three.
+//! That's F6FBB's documented form (its example: `zip 31240 Claude Saint
+//! Jean`), and LinBPQ and LinFBB read and write it so (checked 2026-12-31).
+//! Stock JNOS 2.0r-rc sends the same form with `?` in all three, as it keeps
+//! only the home BBS. This station keeps only the home BBS too, and sends a
+//! user's name but no ZIP or QTH.
 
 /// Local names that mean "this is White Pages traffic": the rules deliver here,
 /// and the message is read for updates rather than filed.

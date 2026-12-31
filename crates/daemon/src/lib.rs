@@ -409,7 +409,7 @@ pub async fn run_until(
     if sends {
         let (cx, wpc, mut stop) = (mailbox.clone(), config.wp.clone(), stop_rx.clone());
         workers.spawn("white pages updates", async move {
-            let mut wait = std::time::Duration::from_secs(10 * 60);
+            let mut wait = WP_FIRST_ROUND;
             let mut retry: Option<Vec<String>> = None;
             loop {
                 tokio::select! {
@@ -432,8 +432,7 @@ pub async fn run_until(
                         )
                     })
                     .await;
-                wait = std::time::Duration::from_secs(wpc.update_hours * 3600);
-                match result {
+                let failed = match result {
                     Ok(Ok(out)) => {
                         tracing::info!(
                             event = "white_pages.updates_queued",
@@ -446,17 +445,18 @@ pub async fn run_until(
                                 "white pages: update not sent",
                             );
                         }
-                        if !out.failed.is_empty() && !retrying {
-                            retry = Some(out.failed.into_iter().map(|(d, _)| d).collect());
-                            wait = std::time::Duration::from_secs(30 * 60);
-                        }
+                        out.failed.into_iter().map(|(d, _)| d).collect()
                     }
-                    Ok(Err(e)) => tracing::warn!(
-                        event = "white_pages.update_failed", error = %e,
-                        "white pages: update failed",
-                    ),
+                    Ok(Err(e)) => {
+                        tracing::warn!(
+                            event = "white_pages.update_failed", error = %e,
+                            "white pages: update failed",
+                        );
+                        Vec::new()
+                    }
                     Err(_) => return,
-                }
+                };
+                (wait, retry) = wp_next_round(wpc.update_hours, retrying, failed);
             }
         });
     }
@@ -936,6 +936,25 @@ async fn shutdown_signal() {
     }
 }
 
+/// The first round of White Pages updates goes this long after startup.
+const WP_FIRST_ROUND: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// After a round of White Pages updates, how long until the next and whom it
+/// sends to (`None`: every destination). Destinations that couldn't be sent
+/// to get one more try half an hour later, unless this round was that try;
+/// otherwise every `update_hours` (F51).
+fn wp_next_round(
+    update_hours: u64,
+    retrying: bool,
+    failed: Vec<String>,
+) -> (std::time::Duration, Option<Vec<String>>) {
+    if failed.is_empty() || retrying {
+        (std::time::Duration::from_secs(update_hours * 3600), None)
+    } else {
+        (std::time::Duration::from_secs(30 * 60), Some(failed))
+    }
+}
+
 /// Which White Pages tasks run: (send updates, expire entries). Expiry
 /// doesn't depend on sending (F52); `age_days = 0` keeps entries forever.
 fn wp_tasks(wp: &ferrite_config::WhitePages) -> (bool, bool) {
@@ -1377,6 +1396,24 @@ callsign = 'Q1ABC'",
             drop(registry);
             assert!(r.upgrade().is_none() && g.upgrade().is_none(), "both freed");
         }
+    }
+
+    /// #13: rounds every `update_hours`; a destination that couldn't be
+    /// sent to gets one more try half an hour later, then waits for the
+    /// next round like the rest.
+    #[test]
+    fn white_pages_rounds_and_one_retry() {
+        let hours = |n: u64| std::time::Duration::from_secs(n * 3600);
+        let late = vec!["Q5JKL".to_string()];
+        assert_eq!(wp_next_round(12, false, vec![]), (hours(12), None), "all sent");
+        assert_eq!(
+            wp_next_round(12, false, late.clone()),
+            (std::time::Duration::from_secs(30 * 60), Some(late.clone())),
+            "one more try, for that one alone"
+        );
+        assert_eq!(wp_next_round(12, true, late), (hours(12), None), "that try failed too");
+        assert_eq!(wp_next_round(24, true, vec![]), (hours(24), None), "the try went");
+        assert_eq!(WP_FIRST_ROUND, std::time::Duration::from_secs(600));
     }
 
     #[test]
