@@ -898,6 +898,17 @@ impl Node {
                     out.push(self.retire(p.index, "refused", now));
                     return out;
                 }
+                // Answered over another of our routes to it (a retry went by
+                // the next route, and an earlier try's answer came): that's
+                // a path that works, so the circuit goes that way (#27).
+                if *neighbor != c.neighbor
+                    && self
+                        .table
+                        .get(&c.remote)
+                        .is_some_and(|d| d.routes.iter().any(|r| r.neighbor == *neighbor))
+                {
+                    c.neighbor = neighbor.clone();
+                }
                 c.their_index = p.tx;
                 c.their_id = p.rx;
                 c.window = p.payload.first().copied().unwrap_or(1).clamp(1, c.window);
@@ -1076,17 +1087,27 @@ impl Node {
                 out.push(self.retire(index, "timed out", now));
                 continue;
             }
-            // Keep the same circuit numbers and retry budget, but a
-            // withdrawn first hop must not strand an unanswered call.
+            // Keep the same circuit numbers and retry budget, but each try
+            // of an unanswered call goes by the next route, in order of
+            // quality and round again (#27). A first hop gone quiet holds
+            // the call for one try, not until its link gives up, which can
+            // take longer than the caller waits; a withdrawn one doesn't
+            // strand it. Neighbors taken for down are passed over while
+            // another is there; with one route, every try takes it.
             if c.state == CState::Connecting {
-                let best = self.table.get(&c.remote).and_then(|d| {
-                    d.routes.iter().find(|r| !self.down.contains(&r.neighbor)).or(d.routes.first())
+                let next = self.table.get(&c.remote).and_then(|d| {
+                    let up: Vec<&Route> =
+                        d.routes.iter().filter(|r| !self.down.contains(&r.neighbor)).collect();
+                    let pool = if up.is_empty() { d.routes.iter().collect() } else { up };
+                    let after =
+                        pool.iter().position(|r| r.neighbor == c.neighbor).map_or(0, |i| i + 1);
+                    pool.get(after % pool.len().max(1)).copied()
                 });
-                let Some(best) = best else {
+                let Some(next) = next else {
                     out.push(self.retire(index, "no route to that node", now));
                     continue;
                 };
-                c.neighbor = best.neighbor.clone();
+                c.neighbor = next.neighbor.clone();
             }
             c.deadline = Some(now + timeout);
             let (remote, nb, ti, tid, id, user, state, vr) = (
@@ -1953,6 +1974,93 @@ mod tests {
             assert!(two.is_empty(), "primary_first {primary_first}: a second outcome {two:?}");
             assert_eq!(x.circuits.len(), 1);
             assert_eq!(x.circuits[&c].state, CState::Connected);
+        }
+    }
+
+    /// A node `dest` advertised to `x` by each of `vias`, at its quality.
+    fn routes_to(x: &mut Node, dest: &Address, vias: &[(&Address, u8)]) {
+        for (via, quality) in vias {
+            let entry = NodesEntry {
+                dest: dest.clone(),
+                alias: "DEST".into(),
+                neighbor: dest.clone(),
+                quality: *quality,
+            };
+            x.receive_nodes(via, &Nodes { alias: "VIA".into(), entries: vec![entry] });
+        }
+    }
+
+    /// Where each try of an unanswered call goes, the first and `n` retries.
+    fn tries(x: &mut Node, dest: &Address, n: usize) -> (Circuit, Vec<Address>) {
+        let (c, mut outs) = x.connect(&a("Q5JKL"), dest, Instant::now()).unwrap();
+        let mut via = Vec::new();
+        for i in 0..=n {
+            if i > 0 {
+                outs = x.tick(x.next_deadline().unwrap());
+            }
+            let Some(Out::Send { neighbor, packet }) = outs.first() else { panic!("{outs:?}") };
+            assert_eq!(Packet::decode(packet).unwrap().opcode, Opcode::ConnectRequest);
+            via.push(neighbor.clone());
+        }
+        (c, via)
+    }
+
+    /// #27: each try of an unanswered call goes by the next route, round
+    /// again, so a first hop gone quiet holds it for one try and not until
+    /// its link gives up. A neighbor taken for down is passed over while
+    /// another is there; with one route, every try takes it.
+    #[test]
+    fn each_try_of_an_unanswered_call_goes_by_the_next_route() {
+        let (dest, one, two, three) = (a("Q3DEF-7"), a("Q2XYZ-7"), a("Q4GHI-7"), a("Q5JKL-7"));
+        let mut x = Node::new(a("Q1ABC-7"), "A", Params::default());
+        routes_to(&mut x, &dest, &[(&one, 255), (&two, 240)]);
+        let (_, via) = tries(&mut x, &dest, 3);
+        assert_eq!(via, [one.clone(), two.clone(), one.clone(), two.clone()]);
+
+        let mut x = Node::new(a("Q1ABC-7"), "A", Params::default());
+        routes_to(&mut x, &dest, &[(&one, 255), (&two, 240), (&three, 230)]);
+        x.set_down(&two, true);
+        let (_, via) = tries(&mut x, &dest, 3);
+        assert_eq!(via, [one.clone(), three.clone(), one.clone(), three.clone()], "two is down");
+
+        let mut x = Node::new(a("Q1ABC-7"), "A", Params::default());
+        routes_to(&mut x, &dest, &[(&one, 255)]);
+        let (_, via) = tries(&mut x, &dest, 2);
+        assert_eq!(via, [one.clone(), one.clone(), one], "the only route");
+    }
+
+    /// #27: an answer that comes over another of our routes to the node (an
+    /// earlier try's, after a retry went the next way) takes the circuit
+    /// there, a path that works; over a neighbor that isn't a route to it,
+    /// the circuit stays where it was.
+    #[test]
+    fn an_answer_over_another_route_takes_the_circuit_there() {
+        let (dest, one, two, other) = (a("Q3DEF-7"), a("Q2XYZ-7"), a("Q4GHI-7"), a("Q5JKL-7"));
+        for (over, stays) in [(&one, false), (&other, true)] {
+            let mut x = Node::new(a("Q1ABC-7"), "A", Params::default());
+            routes_to(&mut x, &dest, &[(&one, 255), (&two, 240)]);
+            let (c, via) = tries(&mut x, &dest, 1);
+            assert_eq!(via, [one.clone(), two.clone()], "the retry went the second way");
+            let ack = Packet {
+                origin: dest.clone(),
+                dest: x.call.clone(),
+                ttl: 7,
+                index: c,
+                id: x.circuits[&c].id,
+                tx: 9,
+                rx: 42,
+                opcode: Opcode::ConnectAck,
+                flags: 0,
+                payload: vec![4],
+            };
+            assert_eq!(
+                x.receive(over, &ack.encode(), Instant::now()),
+                [Out::Connected { circuit: c }]
+            );
+            let sent = x.send(c, b"hello", Instant::now());
+            let Some(Out::Send { neighbor, .. }) = sent.first() else { panic!("{sent:?}") };
+            let want = if stays { &two } else { over };
+            assert_eq!(neighbor, want, "answered over {over}");
         }
     }
 

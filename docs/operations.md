@@ -82,7 +82,11 @@ commands wait for a one-time code; and a partner that sends its SID
 forwards. Each session takes a place under `[limits]` (`netrom` and `ax25`)
 and shows in `status`.
 
-Outgoing AX.25 and NET/ROM calls wait up to two minutes for an answer.
+An outgoing NET/ROM call waits as long as its own tries take (`[netrom]
+timeout_seconds` for each of `retries` + 1: 3 minutes with the defaults)
+and 30 s more; each try goes by the next route to the node, so a
+neighbor gone quiet holds it for one try. An outgoing AX.25 call waits up
+to two minutes.
 If the caller gives up, ferrite stops retrying that call and withdraws
 its unsent requests. Other circuits sharing the same link stay up. An
 answer that comes anyway, to a call given up for any reason (the caller

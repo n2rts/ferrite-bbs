@@ -74,18 +74,30 @@ enum Cmd {
 pub struct NodeHandle {
     cmd: mpsc::Sender<Cmd>,
     pub call: Address,
+    /// How long [`connect`](Self::connect) waits at most: the call's own
+    /// tries and a margin ([`connect_wait`]).
+    connect_wait: Duration,
+}
+
+/// How long a NET/ROM call is waited for: as long as its own tries take
+/// (`timeout` for each of `retries + 1`), and 30 s more, so its answer, or
+/// its tries running out, decides. A shorter wait would cut off the last
+/// tries, the ones that go once the far end, too, has given up a route
+/// gone quiet (#27); this only covers a node that never says.
+pub(crate) fn connect_wait(timeout: Duration, retries: u32) -> Duration {
+    timeout.saturating_mul(retries.saturating_add(1)).saturating_add(Duration::from_secs(30))
 }
 
 impl NodeHandle {
-    /// Opens a circuit from `user` to the node `dest`, waiting up to two
-    /// minutes for it to connect.
+    /// Opens a circuit from `user` to the node `dest`, waiting for it to
+    /// connect or for its tries to run out.
     pub async fn connect(&self, user: Address, dest: Address) -> io::Result<RadioTerminal> {
         let (reply, wait) = oneshot::channel();
         self.cmd
             .send(Cmd::Connect { user, dest, reply })
             .await
             .map_err(|_| io::Error::other("node stopped"))?;
-        match tokio::time::timeout(Duration::from_secs(120), wait).await {
+        match tokio::time::timeout(self.connect_wait, wait).await {
             Ok(Ok(Ok(t))) => Ok(t),
             Ok(Ok(Err(e))) => Err(io::Error::other(e)),
             _ => Err(io::Error::new(io::ErrorKind::TimedOut, "circuit didn't connect")),
@@ -141,7 +153,7 @@ impl FarEnd {
 pub(crate) fn fake_node(call: Address) -> (NodeHandle, mpsc::UnboundedReceiver<FarEnd>) {
     let (cmd, mut cmds) = mpsc::channel(32);
     let (ends_tx, ends) = mpsc::unbounded_channel();
-    let handle = NodeHandle { cmd: cmd.clone(), call };
+    let handle = NodeHandle { cmd: cmd.clone(), call, connect_wait: Duration::from_secs(120) };
     tokio::spawn(async move {
         let mut open: HashMap<u64, (mpsc::UnboundedSender<Vec<u8>>, Arc<Semaphore>)> =
             HashMap::new();
@@ -1360,7 +1372,9 @@ async fn start_with(
         stop,
         published,
     ));
-    Some((NodeHandle { cmd: cmd_tx, call }, radio))
+    let connect_wait =
+        connect_wait(Duration::from_secs(nr.timeout_seconds.max(1)), nr.retries.max(1));
+    Some((NodeHandle { cmd: cmd_tx, call, connect_wait }, radio))
 }
 
 /// What the radio has published for `status`, the web, and the BBS's
@@ -3172,6 +3186,22 @@ mod tests {
         let ids: HashSet<u8> = draws.iter().map(|d| d.1).collect();
         assert!(!ids.contains(&0));
         assert!(indexes.len() > 1 && ids.len() > 1, "{draws:?}");
+    }
+
+    /// #27: a NET/ROM call is waited for as long as all its tries take, and
+    /// a margin: with the defaults (30 s, 5 retries), the sixth try, at
+    /// 150 s, still has its answer heard.
+    #[test]
+    fn a_call_is_waited_for_through_all_its_tries() {
+        let s = Duration::from_secs;
+        assert_eq!(connect_wait(s(30), 5), s(210));
+        assert_eq!(connect_wait(s(1), 1), s(32));
+        assert_eq!(connect_wait(s(u64::MAX / 2), u32::MAX), Duration::MAX, "no overflow");
+        // The defaults as configured: the last try, at timeout x retries,
+        // is inside the wait.
+        let cfg: NetRom = toml::from_str("call = 'Q1ABC-7'\nalias = 'QABC'").unwrap();
+        let wait = connect_wait(s(cfg.timeout_seconds), cfg.retries);
+        assert!(wait > s(cfg.timeout_seconds * u64::from(cfg.retries)), "{wait:?}");
     }
 
     /// A terminal for circuit 7 (generation 1) with `parts` already
