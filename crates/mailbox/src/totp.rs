@@ -16,6 +16,7 @@
 
 use std::fmt::Write as _;
 
+use ferrite_core::Callsign;
 use ferrite_store::{StoreError, StoreGone, StoreHandle};
 
 /// Seconds per time step.
@@ -89,8 +90,9 @@ pub fn grouped(b32: &str) -> String {
 }
 
 /// The `otpauth://` URI an authenticator app reads from the QR code: the
-/// account `login` at the station `station`.
-pub fn uri(secret: &[u8], login: &str, station: &str) -> String {
+/// account `login` at the station `station`, named with its SSID if it
+/// has one, so that the app tells two BBSes of one call apart.
+pub fn uri(secret: &[u8], login: &str, station: &Callsign) -> String {
     let issuer = pct(&format!("ferrite-bbs {station}"));
     format!(
         "otpauth://totp/{issuer}:{}?secret={}&issuer={issuer}&algorithm=SHA1&digits={DIGITS}&period={STEP}",
@@ -341,11 +343,17 @@ mod tests {
 
     #[test]
     fn the_uri_and_qr_codes() {
-        let u = uri(b"12345678901234567890", "Q1ABC", "Q1ABC");
+        let u = uri(b"12345678901234567890", "Q1ABC", &"Q1ABC".parse().unwrap());
         assert_eq!(
             u,
             "otpauth://totp/ferrite-bbs%20Q1ABC:Q1ABC?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ\
              &issuer=ferrite-bbs%20Q1ABC&algorithm=SHA1&digits=6&period=30"
+        );
+        assert_eq!(
+            uri(b"12345678901234567890", "Q3DEF", &"Q1ABC-1".parse().unwrap()),
+            "otpauth://totp/ferrite-bbs%20Q1ABC-1:Q3DEF?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ\
+             &issuer=ferrite-bbs%20Q1ABC-1&algorithm=SHA1&digits=6&period=30",
+            "the station with its SSID"
         );
         let svg = qr_svg(&u).unwrap();
         assert!(svg.starts_with("<svg") && svg.contains("<path fill=\"#000\" d=\"M"), "{svg}");

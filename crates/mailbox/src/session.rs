@@ -2316,7 +2316,7 @@ impl<'a> Session<'a> {
                         .write_text("Codes can't be set up just now; try again shortly.\n")
                         .await;
                 };
-                let uri = totp::uri(&secret, &self.user.login, &self.cx.own());
+                let uri = totp::uri(&secret, &self.user.login, &self.cx.station.callsign);
                 let mut out = String::from(
                     "Scan this with an authenticator app, or type in the key below it.\n\n",
                 );

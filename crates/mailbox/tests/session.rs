@@ -861,6 +861,33 @@ async fn sysop_over_radio_needs_a_one_time_code() {
     assert!(out.contains("No one-time code is set up"), "{out}");
 }
 
+/// The QR code names the station with its SSID, so that an authenticator
+/// app tells two BBSes of one call apart.
+#[tokio::test]
+async fn the_code_names_the_station_with_its_ssid() {
+    use ferrite_mailbox::totp::{base32, qr_text};
+    let (mut cx, store) = context(vec![]);
+    cx.station.callsign = "Q1ABC-1".parse().unwrap();
+    let (_, out) = session_as(&cx, ssh(&store, "Q1ABC").await, &["TOTP NEW", "B"]).await;
+    let pending = store
+        .call(|s| {
+            let id = s.user_by_login("Q1ABC")?.unwrap().id;
+            s.totp(id)
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .pending
+        .unwrap();
+    let uri = format!(
+        "otpauth://totp/ferrite-bbs%20Q1ABC-1:Q1ABC?secret={}\
+         &issuer=ferrite-bbs%20Q1ABC-1&algorithm=SHA1&digits=6&period=30",
+        base32(&pending)
+    );
+    assert!(out.contains(&qr_text(&uri).unwrap()), "{out}");
+}
+
 /// Wrong codes across sessions lead to a lockout, which ends the session
 /// that hits it; even the right code is refused until it passes.
 #[tokio::test]

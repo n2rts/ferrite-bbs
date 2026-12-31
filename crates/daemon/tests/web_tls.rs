@@ -143,10 +143,11 @@ async fn one_time_codes_are_set_up_over_https() {
         })
         .unwrap();
     let store = StoreHandle::spawn(store);
+    // With an SSID, which the QR code names it by.
     let cx = Arc::new(Context::new(
         store.clone(),
         Arc::new(Routes::parse("t", "").unwrap()),
-        Station { callsign: "Q1ABC".parse().unwrap(), hosts: vec!["q1abc.example.org".into()] },
+        Station { callsign: "Q1ABC-1".parse().unwrap(), hosts: vec!["q1abc.example.org".into()] },
         None,
         Default::default(),
     ));
@@ -208,6 +209,16 @@ async fn one_time_codes_are_set_up_over_https() {
     assert!(!r.contains(QR) && !r.contains("Key: <code>"), "{r}");
     let id = store.call(|s| s.user_by_login("Q1ABC")).await.unwrap().unwrap().unwrap().id;
     let pending = store.call(move |s| s.totp(id)).await.unwrap().unwrap().unwrap().pending.unwrap();
+    let uri = format!(
+        "otpauth://totp/ferrite-bbs%20Q1ABC-1:Q1ABC?secret={}\
+         &issuer=ferrite-bbs%20Q1ABC-1&algorithm=SHA1&digits=6&period=30",
+        ferrite_mailbox::totp::base32(&pending)
+    );
+    let (_, r) = request(https, s, "GET", "/settings", &op, "").await;
+    assert!(
+        r.contains(&ferrite_mailbox::totp::qr_svg(&uri).unwrap()),
+        "the station by its SSID: {r}"
+    );
     let now = jiff::Timestamp::now().as_second();
     let code = ferrite_mailbox::totp::hotp(&pending, ferrite_mailbox::totp::step_at(now) as u64);
     let wrong = format!("code={:06}", (code + 1) % 1_000_000);

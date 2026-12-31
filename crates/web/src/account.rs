@@ -158,7 +158,7 @@ fn totp_section(web: &Web, login: &str, t: Option<&ferrite_store::Totp>, https: 
     }
     match (pending, https) {
         (Some(secret), true) => {
-            let uri = totp::uri(secret, login, &web.mailbox.own());
+            let uri = totp::uri(secret, login, &web.mailbox.station.callsign);
             let _ = write!(
                 s,
                 "<p>Scan this with an authenticator app, or type in the key.</p>{}\
