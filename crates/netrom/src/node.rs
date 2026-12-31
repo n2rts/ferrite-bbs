@@ -595,7 +595,8 @@ impl Node {
             // Waiting for the peer to unchoke. With data waiting (or a close),
             // a timer runs, so a lost unchoke can't stall it forever: when it
             // fires, one frame goes as a probe, and the usual retries end the
-            // circuit if the peer never takes any (F26, F70).
+            // circuit if the peer stops answering (F26, F70). A choked answer
+            // counts, taking the frame or not (#28).
             if c.state == CState::Closing || !c.pending.is_empty() {
                 c.deadline.get_or_insert(now + timeout);
             }
@@ -929,6 +930,16 @@ impl Node {
                     }
                 }
                 c.peer_choked = p.flags & CHOKE != 0;
+                // A choked answer is still an answer: the peer is there, only
+                // busy. JNOS drops what arrives while it's choked and takes
+                // nothing, so counting those tries would end a circuit whose
+                // peer answers every one; LinBPQ keeps its own circuit to a
+                // choked JNOS that way (#28). Not while disconnecting: those
+                // retries are the Disconnect Request's, which this doesn't
+                // answer.
+                if c.peer_choked && matches!(c.state, CState::Connected | CState::Closing) {
+                    c.retries = 0;
+                }
                 let mut resend = Vec::new();
                 if p.opcode == Opcode::InfoAck && p.flags & NAK != 0 {
                     resend = c.unacked.iter().cloned().collect::<Vec<_>>();
@@ -1728,6 +1739,99 @@ mod tests {
         x.close(c, now);
         assert!(x.receive(&y.call, &stray("Q5JKL-7").encode(), now).is_empty(), "not its remote");
         assert!(x.circuits.contains_key(&c));
+    }
+
+    /// The peer's acknowledgement of what it holds, choked.
+    fn choked_ack(y: &mut Node, x: &Node, info: &Packet, now: Instant) -> Packet {
+        let mut ack = first_packet(&y.receive(&x.call, &info.encode(), now));
+        assert_eq!(ack.opcode, Opcode::InfoAck);
+        ack.flags |= CHOKE;
+        ack
+    }
+
+    /// #28: choked, JNOS drops whatever arrives and answers each try with
+    /// a choked acknowledgement that takes nothing. As long as it answers,
+    /// the circuit outlasts any number of retries, with a close waiting
+    /// behind the data or not, and once the choke lifts what waited goes
+    /// once, in order (then the close).
+    #[test]
+    fn a_choked_peer_that_answers_keeps_its_circuit_however_long() {
+        for close in [false, true] {
+            let now = Instant::now();
+            let (mut x, mut y) = pair();
+            let c = open(&mut x, &mut y, "Q3DEF", now);
+            let info = first_packet(&x.send(c, b"first", now));
+            let ack = choked_ack(&mut y, &x, &info, now);
+            x.receive(&y.call, &ack.encode(), now);
+            assert!(x.send(c, b"one two three four", now).is_empty(), "choked");
+            if close {
+                assert!(x.close(c, now).is_empty(), "the close waits behind the data");
+            }
+            let mut t = now;
+            let mut tries = 0;
+            for _ in 0..x.params.retries * 4 {
+                t = x.next_deadline().expect("a timer while data waits");
+                let out = x.tick(t);
+                assert!(
+                    !out.iter().any(|o| matches!(o, Out::Closed { .. })),
+                    "close {close}: ended after {tries} tries answered"
+                );
+                for o in &out {
+                    let Out::Send { packet, .. } = o else { continue };
+                    let p = Packet::decode(packet).expect("ours");
+                    assert_eq!(p.payload, b"one two ", "the probe");
+                    tries += 1;
+                }
+                // Dropped; the answer is the same choked acknowledgement.
+                x.receive(&y.call, &ack.encode(), t);
+            }
+            assert!(tries > x.params.retries as usize + 1, "{tries} tries, all answered");
+
+            let mut lifted = ack.clone();
+            lifted.flags &= !CHOKE;
+            let (mut got, mut ev) = (Vec::new(), Vec::new());
+            let outs = x.receive(&y.call, &lifted.encode(), t);
+            let (_, at_y, e) = run(&mut x, &mut y, outs, true, t, &mut |_| false);
+            got.extend(at_y);
+            ev.extend(e);
+            while x.backlog(c) > 0 {
+                t = x.next_deadline().expect("a timer while data waits");
+                let outs = x.tick(t);
+                let (_, at_y, e) = run(&mut x, &mut y, outs, true, t, &mut |_| false);
+                got.extend(at_y);
+                ev.extend(e);
+            }
+            assert_eq!(got, b"one two three four", "close {close}");
+            // (The events are both ends'; the close here is ours.)
+            let closed = Out::Closed { circuit: c, reason: "disconnected" };
+            assert_eq!(ev.contains(&closed), close, "{ev:?}");
+            assert_eq!(x.circuits.contains_key(&c), !close);
+        }
+    }
+
+    /// A choked acknowledgement doesn't answer a Disconnect Request: a
+    /// peer that sends only those still has the disconnect end in its
+    /// retries.
+    #[test]
+    fn a_choked_answer_doesnt_hold_a_disconnect_open() {
+        let now = Instant::now();
+        let (mut x, mut y) = pair();
+        let c = open(&mut x, &mut y, "Q3DEF", now);
+        let info = first_packet(&x.send(c, b"first", now));
+        let ack = choked_ack(&mut y, &x, &info, now);
+        x.receive(&y.call, &ack.encode(), now);
+        let disc = first_packet(&x.close(c, now));
+        assert_eq!(disc.opcode, Opcode::DisconnectRequest);
+        let mut ended = false;
+        for _ in 0..x.params.retries + 2 {
+            let t = x.next_deadline().expect("the disconnect's timer");
+            if x.tick(t).iter().any(|o| matches!(o, Out::Closed { reason: "timed out", .. })) {
+                ended = true;
+                break;
+            }
+            x.receive(&y.call, &ack.encode(), t);
+        }
+        assert!(ended, "the retries end it");
     }
 
     /// F70: choked with data waiting, a circuit keeps a timer. When it fires
