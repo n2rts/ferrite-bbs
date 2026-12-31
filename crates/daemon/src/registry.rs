@@ -515,6 +515,13 @@ impl Registry {
         *self.radio_output.write().unwrap_or_else(|e| e.into_inner()) = Some(output);
     }
 
+    /// The radio has ended: none of its links, and no output, as before it
+    /// started.
+    pub fn clear_radio(&self) {
+        self.links.write().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.radio_output.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     /// Updates (creating if needed) a partner's entry.
     pub fn update_partner(&self, call: &str, f: impl FnOnce(&mut PartnerInfo)) {
         let mut partners = self.partners.write().unwrap_or_else(|e| e.into_inner());

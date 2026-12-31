@@ -130,8 +130,17 @@ At a stop, the node admits nothing new: connects asked for are refused,
 a station starting a link gets DM, a new NET/ROM circuit is refused, and
 no session starts. It aborts its circuits, disconnects each link once it
 has sent what it holds, and goes on reading and answering frames for
-that for up to three seconds; then it saves its routes and lets its
-sockets go.
+that for up to three seconds. A link whose far end still hasn't taken
+what it holds is then disconnected anyway, so the far end doesn't keep a
+session the stopped node has forgotten, and `ax25.links_left_at_stop`
+says how many links didn't finish and how many bytes they held. Then it
+saves its routes and lets its sockets go.
+
+If the radio stops while the daemon is serving (a fault: the daemon logs
+`daemon.worker_stopped`, and `ready` fails until a restart), what it
+showed goes with it: `status`, the web, and the BBS's `P`, `N`, and `J`
+show no links, ports, nodes, or heard list rather than the last ones as
+if still live, and a NET/ROM or AX.25 connect fails at once.
 
 The node's table of NET/ROM routes is saved every 20 minutes and at
 shutdown, in `netrom-routes.txt` in the data directory, and read back at the

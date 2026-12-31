@@ -1392,6 +1392,350 @@ mod tests {
         assert!(called.is_err(), "the alternate isn't called once one has connected");
     }
 
+    /// F08: the first connect line is a NET/ROM call given up (unanswered
+    /// through its retry), the next reaches the partner by telnet, and the
+    /// radio's answer comes late, while that session runs. The late answer
+    /// is told to let go and starts nothing: one session, under the
+    /// partner's one guard, recorded once, and the bulletin waiting goes
+    /// once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_radio_answer_after_the_fallback_starts_nothing() {
+        use ferrite_mailbox::Terminal;
+        use ferrite_netrom::{Opcode, Packet};
+        use std::sync::Arc;
+        let within = std::time::Duration::from_secs(5);
+        // The partner by telnet, held at a gate before its login prompt.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let far = Arc::new(forwarder("Q3DEF", &[("Q1ABC", "telnet 192.0.2.1:23")]));
+        let (reached, is_reached) = tokio::sync::oneshot::channel();
+        let (open_gate, gate) = tokio::sync::oneshot::channel::<()>();
+        let partner = {
+            let far = far.clone();
+            tokio::spawn(async move {
+                let (s, _) = listener.accept().await.unwrap();
+                let _ = reached.send(());
+                gate.await.unwrap();
+                let mut t = super::TelnetTerminal::new(s, "far");
+                t.write_text("login: ").await.unwrap();
+                t.read_line().await.unwrap();
+                t.write_text("Password: ").await.unwrap();
+                t.read_line().await.unwrap();
+                t.write_text(&format!("{}\n>\n", ferrite_fwd::sid::ours())).await.unwrap();
+                let sid = super::Sid::parse(&t.read_line().await.unwrap().unwrap()).unwrap();
+                far.answer(&mut t, "Q1ABC", &sid).await.unwrap()
+            })
+        };
+
+        let near = Arc::new(forwarder("Q1ABC", &[("Q3DEF", "telnet 192.0.2.1:23")]));
+        post_tech(&near, b"Sent once, by telnet.\r\n").await;
+        let config: ferrite_config::Config =
+            toml::from_str("[station]\ncallsign = 'Q1ABC'").unwrap();
+        let registry = Arc::new(crate::registry::Registry::new("t".into(), &config));
+        registry.set_forward_sessions(near.sessions.clone());
+        let mailbox = Arc::new(ferrite_mailbox::Context::new(
+            near.store.clone(),
+            near.routes.get(),
+            near.station.clone(),
+            None,
+            Default::default(),
+        ));
+        let (radio, mut neighbor, stop_radio, _) =
+            crate::node::test_radio("Q3DEF-7", mailbox, near.clone(), registry.clone()).await;
+        let mut partners = near.routes.get().partner.clone();
+        partners[0].connect = vec!["netrom Q3DEF-7".into(), format!("telnet {addr}")];
+        let login =
+            ferrite_config::ForwardLogin { login: "Q1ABC".into(), password: Some("pw".into()) };
+        let settings = crate::reload::ForwardSettings {
+            generation: 0,
+            partners,
+            logins: [("Q3DEF".to_string(), login)].into(),
+            interval: std::time::Duration::from_secs(3600),
+            max_sessions: 1,
+            session_limit: std::time::Duration::from_secs(60),
+            source: None,
+        };
+        let sched = super::Scheduler {
+            fwd: near.clone(),
+            node: Some(radio),
+            settings: super::Live::new(settings),
+            registry: registry.clone(),
+            isolated: false,
+        };
+        let (kick, kicks) = tokio::sync::mpsc::channel(4);
+        registry.set_kick(kick.clone());
+        let (stop, stopping) = tokio::sync::watch::channel(false);
+        let running = tokio::spawn(super::scheduler(sched, kicks, stopping));
+        kick.send(None).await.unwrap();
+
+        // The radio call: asked for, and again, and never answered.
+        let first = neighbor.next(within).await.expect("the call");
+        assert_eq!(first.opcode, Opcode::ConnectRequest);
+        let retry = neighbor.next(within).await.expect("its retry");
+        assert_eq!(
+            (retry.opcode, retry.index, retry.id),
+            (Opcode::ConnectRequest, first.index, first.id)
+        );
+        // Given up, and the next line reaches the partner, under its guard.
+        tokio::time::timeout(within, is_reached).await.unwrap().unwrap();
+        assert_eq!(near.sessions.list(), ["Q3DEF"]);
+
+        // The radio's answer, late: told to let go, and nothing more.
+        let late = Packet {
+            origin: neighbor.call.clone(),
+            dest: neighbor.node.clone(),
+            ttl: 10,
+            index: first.index,
+            id: first.id,
+            tx: 3,
+            rx: 4,
+            opcode: Opcode::ConnectAck,
+            flags: 0,
+            payload: vec![4],
+        };
+        neighbor.send(&late).await;
+        let disc = neighbor.next(within).await.expect("a disconnect");
+        assert_eq!((disc.opcode, disc.index, disc.id), (Opcode::DisconnectRequest, 3, 4));
+        let quiet = neighbor.next(std::time::Duration::from_millis(500)).await;
+        assert!(quiet.is_none(), "nothing more over the radio: {quiet:?}");
+        assert_eq!(near.sessions.list(), ["Q3DEF"], "still the one session");
+
+        // The session by telnet goes on, and the bulletin goes, once.
+        open_gate.send(()).unwrap();
+        let far_summary = tokio::time::timeout(within, partner).await.unwrap().unwrap();
+        assert_eq!(far_summary.received, 1);
+        let result = || {
+            let status = registry.status();
+            status.partners.iter().find(|p| p.call == "Q3DEF").and_then(|p| p.last_result.clone())
+        };
+        tokio::time::timeout(within, async {
+            while result().is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result().as_deref(), Some("sent 1, received 0"));
+        assert!(near.sessions.list().is_empty(), "the guard is let go");
+        let rows = history(&near, "Q3DEF").await;
+        assert_eq!(rows.len(), 1, "one session: {rows:?}");
+        assert_eq!(rows[0].via, format!("telnet {addr}"));
+        assert_eq!((rows[0].outcome, rows[0].counts.sent), (ferrite_store::Outcome::Ok, 1));
+        let waiting = near.store.read(|s| s.forward_waiting()).await.unwrap().unwrap();
+        assert!(waiting.iter().all(|(p, ..)| p != "Q3DEF"), "nothing left waiting: {waiting:?}");
+        let stored = first_in_tech(&far).await;
+        assert!(String::from_utf8_lossy(&stored).contains("Sent once, by telnet."));
+        stop.send(true).unwrap();
+        running.await.unwrap();
+        stop_radio.send(true).unwrap();
+    }
+
+    /// A NET/ROM circuit the test answers as the partner: our numbers for
+    /// it, its own send count, and how much of ours it has had.
+    struct FarCircuit {
+        index: u8,
+        id: u8,
+        tx: u8,
+        vr: u8,
+    }
+
+    impl FarCircuit {
+        fn packet(
+            &self,
+            n: &crate::node::TestNeighbor,
+            opcode: ferrite_netrom::Opcode,
+        ) -> ferrite_netrom::Packet {
+            ferrite_netrom::Packet {
+                origin: n.call.clone(),
+                dest: n.node.clone(),
+                ttl: 10,
+                index: self.index,
+                id: self.id,
+                tx: 0,
+                rx: 0,
+                opcode,
+                flags: 0,
+                payload: vec![],
+            }
+        }
+
+        /// Answers the next call (whatever is still coming from an earlier
+        /// one aside): accepted, as circuit 3, ID 4, at the far end.
+        async fn answer(n: &mut crate::node::TestNeighbor) -> Self {
+            use ferrite_netrom::Opcode;
+            let within = std::time::Duration::from_secs(5);
+            let request = loop {
+                let p = n.next(within).await.expect("a call");
+                if p.opcode == Opcode::ConnectRequest {
+                    break p;
+                }
+            };
+            let c = FarCircuit { index: request.index, id: request.id, tx: 0, vr: 0 };
+            let ack = ferrite_netrom::Packet {
+                tx: 3,
+                rx: 4,
+                payload: vec![4],
+                ..c.packet(n, Opcode::ConnectAck)
+            };
+            n.send(&ack).await;
+            c
+        }
+
+        async fn say(&mut self, n: &mut crate::node::TestNeighbor, text: &[u8]) {
+            let p = ferrite_netrom::Packet {
+                tx: self.tx,
+                rx: self.vr,
+                payload: text.to_vec(),
+                ..self.packet(n, ferrite_netrom::Opcode::Info)
+            };
+            self.tx = self.tx.wrapping_add(1);
+            n.send(&p).await;
+        }
+
+        /// What the node sends on the circuit, each packet acknowledged as
+        /// it comes, until `done` says it's enough.
+        async fn hear_until(
+            &mut self,
+            n: &mut crate::node::TestNeighbor,
+            done: impl Fn(&[u8]) -> bool,
+        ) -> Vec<u8> {
+            use ferrite_netrom::Opcode;
+            let mut got = Vec::new();
+            while !done(&got) {
+                let p =
+                    n.next(std::time::Duration::from_secs(5)).await.expect("more from the node");
+                // Ours, on the far end's numbers for the circuit.
+                if p.opcode != Opcode::Info || (p.index, p.id) != (3, 4) {
+                    continue;
+                }
+                if p.tx == self.vr {
+                    got.extend_from_slice(&p.payload);
+                    self.vr = self.vr.wrapping_add(1);
+                }
+                let ack = ferrite_netrom::Packet { rx: self.vr, ..self.packet(n, Opcode::InfoAck) };
+                n.send(&ack).await;
+            }
+            got
+        }
+    }
+
+    /// How many whole B1 messages (SOH header, STX blocks, EOT and its
+    /// checksum) `b` holds.
+    fn b1_messages(b: &[u8]) -> usize {
+        let (mut i, mut n) = (0, 0);
+        while i < b.len() {
+            let step = match b[i] {
+                0x01 => b.get(i + 1).map(|&l| 2 + usize::from(l)),
+                0x02 => b.get(i + 1).map(|&l| 2 + if l == 0 { 256 } else { usize::from(l) }),
+                0x04 if i + 1 < b.len() => {
+                    n += 1;
+                    Some(2)
+                }
+                _ => None,
+            };
+            match step {
+                Some(s) if i + s <= b.len() => i += s,
+                _ => break,
+            }
+        }
+        n
+    }
+
+    /// F09: over radio, B1, three messages offered and answered each its own
+    /// way (`FS +-=`), and the partner gone before it takes the one it
+    /// accepted. Each answer stands as given: the declined one is recorded
+    /// and never offered again, the deferred one waits, and so does the one
+    /// accepted but never delivered. The next call offers just those two,
+    /// the partner takes both, and each goes once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_answer_stands_when_the_link_is_lost_after_them() {
+        use ferrite_netrom::Opcode;
+        use std::sync::Arc;
+        let near = Arc::new(forwarder("Q1ABC", &[("Q3DEF", "netrom Q3DEF-7")]));
+        for body in [b"Accepted.\r\n", b"Declined.\r\n", b"Deferred.\r\n"] {
+            post_tech(&near, body).await;
+        }
+        let queued = |near: &super::Forwarder| {
+            let store = near.store.clone();
+            async move { store.call(|s| s.forward_queue("Q3DEF", 10)).await.unwrap().unwrap() }
+        };
+        let ids: Vec<i64> = queued(&near).await.iter().map(|m| m.message_id).collect();
+        assert_eq!(ids.len(), 3);
+        let config: ferrite_config::Config =
+            toml::from_str("[station]\ncallsign = 'Q1ABC'").unwrap();
+        let registry = Arc::new(crate::registry::Registry::new("t".into(), &config));
+        let mailbox = Arc::new(ferrite_mailbox::Context::new(
+            near.store.clone(),
+            near.routes.get(),
+            near.station.clone(),
+            None,
+            Default::default(),
+        ));
+        let (radio, mut n, stop_radio, _) =
+            crate::node::test_radio("Q3DEF-7", mailbox, near.clone(), registry).await;
+        let p = near.routes.get().partner[0].clone();
+        let round = crate::reload::ForwardSettings {
+            generation: 0,
+            partners: vec![],
+            logins: Default::default(),
+            interval: std::time::Duration::from_secs(3600),
+            max_sessions: 1,
+            session_limit: std::time::Duration::from_secs(60),
+            source: None,
+        };
+        let sid = b"[FBB-7.0-B1FHM$]\r>\r";
+        let offers_end = |b: &[u8]| String::from_utf8_lossy(b).contains("F>");
+
+        // The first call: answered each its own way, then the circuit is gone.
+        let call = {
+            let (near, radio, p, round) = (near.clone(), radio.clone(), p.clone(), round.clone());
+            tokio::spawn(async move { super::call_partner(&near, Some(&radio), &p, &round).await })
+        };
+        let mut c = FarCircuit::answer(&mut n).await;
+        c.say(&mut n, sid).await;
+        let offers = String::from_utf8_lossy(&c.hear_until(&mut n, offers_end).await).into_owned();
+        assert_eq!(offers.matches("FA ").count(), 3, "{offers}");
+        c.say(&mut n, b"FS +-=\r").await;
+        n.send(&c.packet(&n, Opcode::DisconnectRequest)).await;
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), call).await;
+        assert!(ended.unwrap().unwrap().is_err(), "the session was cut off");
+
+        let waiting: Vec<i64> = queued(&near).await.iter().map(|m| m.message_id).collect();
+        assert_eq!(waiting, [ids[0], ids[2]], "the accepted and the deferred wait");
+        let state = |id: i64| {
+            let store = near.store.clone();
+            async move {
+                let key = ferrite_store::QueueKey::new(id, "Q3DEF", None);
+                store.call(move |s| s.delivery_state(&key)).await.unwrap().unwrap().unwrap()
+            }
+        };
+        assert_eq!(state(ids[1]).await, "declined", "the decline stands");
+
+        // The next call: offered just those two, both taken, each once.
+        let call = {
+            let near = near.clone();
+            tokio::spawn(async move { super::call_partner(&near, Some(&radio), &p, &round).await })
+        };
+        let mut c = FarCircuit::answer(&mut n).await;
+        c.say(&mut n, sid).await;
+        let offers = String::from_utf8_lossy(&c.hear_until(&mut n, offers_end).await).into_owned();
+        assert_eq!(offers.matches("FA ").count(), 2, "{offers}");
+        c.say(&mut n, b"FS ++\r").await;
+        let sent = c.hear_until(&mut n, |b| b1_messages(b) == 2).await;
+        assert_eq!(b1_messages(&sent), 2);
+        c.say(&mut n, b"FF\r").await;
+        let last = c.hear_until(&mut n, |b| String::from_utf8_lossy(b).contains("FQ")).await;
+        assert!(String::from_utf8_lossy(&last).contains("FQ"));
+        n.send(&c.packet(&n, Opcode::DisconnectRequest)).await;
+        let summary = tokio::time::timeout(std::time::Duration::from_secs(5), call).await;
+        let summary = summary.unwrap().unwrap().unwrap();
+        assert_eq!((summary.sent, summary.declined_by_partner), (2, 0));
+        assert!(queued(&near).await.is_empty(), "nothing waits");
+        assert_eq!((state(ids[0]).await, state(ids[2]).await), ("sent".into(), "sent".into()));
+        assert_eq!(state(ids[1]).await, "declined", "still declined");
+        stop_radio.send(true).unwrap();
+    }
+
     /// Each partner's call is its own: one that logs in and then goes quiet
     /// doesn't hold up another, which finishes at once. Stopping ends the
     /// quiet one too.

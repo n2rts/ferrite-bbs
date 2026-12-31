@@ -192,6 +192,106 @@ pub(crate) fn fake_node(call: Address) -> (NodeHandle, mpsc::UnboundedReceiver<F
     (handle, ends)
 }
 
+/// For tests elsewhere in the crate: a node (Q1ABC-7) that really runs,
+/// with one AXUDP port to `neighbor`, whose end of it is the returned
+/// [`TestNeighbor`]. Its NET/ROM timer is a second, with one retry, so a
+/// call nobody answers is given up within seconds. Stopped by the sender;
+/// the task is the radio running.
+#[cfg(test)]
+pub(crate) async fn test_radio(
+    neighbor: &str,
+    mailbox: Arc<Context>,
+    fwd: Arc<Forwarder>,
+    registry: Arc<crate::registry::Registry>,
+) -> (NodeHandle, TestNeighbor, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let cfg: NetRom =
+        toml::from_str("call = 'Q1ABC-7'\nalias = 'QABC'\ntimeout_seconds = 1\nretries = 1")
+            .unwrap();
+    let port: Axip = toml::from_str(&format!(
+        "name = 'TO-NEIGHBOR'\nkind = 'udp'\nbind = '127.0.0.1:0'\npeer = '{}'\n\
+         neighbor = '{neighbor}'",
+        socket.local_addr().unwrap()
+    ))
+    .unwrap();
+    let resolver: Resolver =
+        Arc::new(|_, _| Box::pin(async { Err(io::Error::other("no lookups in tests")) }));
+    let (stop, rx) = watch::channel(false);
+    let (handle, radio) =
+        start_with(resolver, &cfg, &[port], None, mailbox, fwd, registry, rx).await.unwrap();
+    let task = tokio::spawn(radio);
+    let (node, call) = (Address::parse("Q1ABC-7").unwrap(), Address::parse(neighbor).unwrap());
+    (handle, TestNeighbor { socket, at: None, node, call, ns: 0, nr: 0 }, stop, task)
+}
+
+/// The neighbor's end of [`test_radio`]'s port: it takes the node's link
+/// when asked, acknowledges every I frame, and sends NET/ROM packets.
+#[cfg(test)]
+pub(crate) struct TestNeighbor {
+    socket: tokio::net::UdpSocket,
+    /// Where the node's frames come from, once one has.
+    at: Option<SocketAddr>,
+    pub(crate) node: Address,
+    pub(crate) call: Address,
+    ns: u8,
+    nr: u8,
+}
+
+#[cfg(test)]
+impl TestNeighbor {
+    /// The next NET/ROM packet the node sends within `within`, if one comes.
+    pub(crate) async fn next(&mut self, within: Duration) -> Option<Packet> {
+        let until = tokio::time::Instant::now() + within;
+        let mut buf = [0u8; 2048];
+        loop {
+            let got = tokio::time::timeout_at(until, self.socket.recv_from(&mut buf)).await;
+            let (n, from) = got.ok()?.ok()?;
+            self.at = Some(from);
+            let Ok(f) = Frame::decode_with_fcs(&buf[..n]) else { continue };
+            let ua = Control::U { kind: Unnumbered::Ua, pf: true };
+            match f.control {
+                Control::U { kind: Unnumbered::Sabm, .. } => {
+                    (self.ns, self.nr) = (0, 0);
+                    self.say(ua, None, &[]).await;
+                }
+                Control::U { kind: Unnumbered::Disc, .. } => self.say(ua, None, &[]).await,
+                Control::I { ns, .. } => {
+                    self.nr = (ns + 1) % 8;
+                    let kind = ferrite_ax25::Supervisory::Rr;
+                    self.say(Control::S { kind, nr: self.nr, pf: false }, None, &[]).await;
+                    if f.pid == Some(PID_NETROM)
+                        && let Some(p) = Packet::decode(&f.info)
+                    {
+                        return Some(p);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Sends `p` to the node, over the link.
+    pub(crate) async fn send(&mut self, p: &Packet) {
+        let i = Control::I { ns: self.ns, nr: self.nr, poll: false };
+        self.ns = (self.ns + 1) % 8;
+        self.say(i, Some(PID_NETROM), &p.encode()).await;
+    }
+
+    async fn say(&self, control: Control, pid: Option<u8>, info: &[u8]) {
+        let f = Frame {
+            dest: self.node.clone(),
+            source: self.call.clone(),
+            digis: vec![],
+            command: true,
+            control,
+            pid,
+            info: info.to_vec(),
+        };
+        let at = self.at.expect("the node has sent something");
+        self.socket.send_to(&f.encode_with_fcs(), at).await.unwrap();
+    }
+}
+
 /// A terminal's bytes, both ways, for `C`.
 fn onward_link(mut radio: RadioTerminal) -> ferrite_mailbox::OnwardLink {
     let (from_tx, from) = mpsc::channel::<Vec<u8>>(32);
@@ -1253,20 +1353,45 @@ async fn start_with(
     }
     let (bc_tx, bc_rx) = mpsc::channel(4);
     registry.set_broadcast(bc_tx);
+    let published = Published { registry, mailbox: driver.mailbox.clone() };
     let radio = Box::pin(supervise(
         driver.run(cmd_rx, frame_rx, bc_rx, resolved_rx, every, stop.clone()),
         readers,
         stop,
+        published,
     ));
     Some((NodeHandle { cmd: cmd_tx, call }, radio))
 }
 
+/// What the radio has published for `status`, the web, and the BBS's
+/// `P`, `N`, and `J` (its links and output; its ports, node table, and
+/// heard list), taken back when the radio ends, however it ends: at a
+/// stop, or mid-service, returned or panicked (A34.2), when the daemon
+/// goes on without it. Otherwise its links would still look up, and its
+/// nodes known, until a restart (D03).
+struct Published {
+    registry: Arc<crate::registry::Registry>,
+    mailbox: Arc<Context>,
+}
+
+impl Drop for Published {
+    fn drop(&mut self) {
+        self.registry.clear_radio();
+        let mailbox = &self.mailbox;
+        mailbox.ports.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        mailbox.nodes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        mailbox.heard.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
 /// Runs the driver to its end (a stop), saying if a reader ends before
-/// then; then waits for the readers, which end at the same stop.
+/// then; then waits for the readers, which end at the same stop. What it
+/// published goes when this does ([`Published`]).
 async fn supervise(
     driver: impl std::future::Future<Output = ()>,
     mut readers: tokio::task::JoinSet<()>,
     stop: watch::Receiver<bool>,
+    _published: Published,
 ) {
     tokio::pin!(driver);
     loop {
@@ -1472,8 +1597,10 @@ impl Driver {
     /// refused, no session starts, no link opens. Circuits are aborted, and
     /// each link is disconnected once it has sent what it holds; links still
     /// opening are dropped. The readers go on (they end when the driver
-    /// does), so the answers are heard; up to [`STOP_DRAIN`], after which
-    /// what's left ends with the process.
+    /// does), so the answers are heard; up to [`STOP_DRAIN`]. Then a link
+    /// still holding data its far end hasn't taken is disconnected anyway,
+    /// and what's left ends with the process: the warning says how many
+    /// links and how many bytes.
     async fn wind_down(
         &mut self,
         cmds: &mut mpsc::Receiver<Cmd>,
@@ -1509,9 +1636,23 @@ impl Driver {
                 break;
             }
             if now >= until {
+                // A link whose far end hasn't taken what it holds is told
+                // even so, once: its far end shouldn't keep a session this
+                // node has forgotten. What it held is dropped, and said
+                // (D04).
+                let bytes: usize = self.links.values().map(Link::backlog).sum();
+                let keys: Vec<LinkKey> = self.links.keys().cloned().collect();
+                for key in keys {
+                    let Some(link) = self.links.get_mut(&key) else { continue };
+                    if matches!(link.state(), State::Connected | State::TimerRecovery) {
+                        let evs = link.disconnect(now);
+                        self.on_link_events(&key, evs).await;
+                    }
+                }
                 tracing::warn!(
                     event = "ax25.links_left_at_stop",
                     entries = self.links.len() + self.releasing.len(),
+                    bytes,
                     "ax25: links not disconnected in time at a stop",
                 );
                 break;
@@ -5232,6 +5373,404 @@ mod tests {
         d.on_cmd(Cmd::Connect { user, dest: primary, reply }).await;
         let got = heard(&second).await;
         assert!(got.iter().any(|f| f.dest == backup && is(Unnumbered::Sabm)(f)), "{got:?}");
+    }
+
+    /// A call to `far` over the link it has opened, answered: the circuit's
+    /// numbers here (index, ID), and its session.
+    async fn call_over(
+        d: &mut Driver,
+        n: &mut Neighbor,
+        peer: &tokio::net::UdpSocket,
+    ) -> (u8, u8, RadioTerminal) {
+        d.node.add_neighbor(&n.call, "QXYZ");
+        d.on_frame(0, frame(&n.node, &n.call, sabm(), b"")).await;
+        heard(peer).await;
+        let (reply, wait) = oneshot::channel();
+        let user = Address::parse("Q3DEF").unwrap();
+        d.on_cmd(Cmd::Connect { user, dest: n.call.clone(), reply }).await;
+        let sent = n.heard(peer).await;
+        let request = sent.iter().find(|p| p.opcode == Opcode::ConnectRequest).unwrap();
+        let (index, id) = (request.index, request.id);
+        let ack =
+            Packet { index, id, tx: 3, rx: 4, payload: vec![4], ..n.packet(Opcode::ConnectAck) };
+        n.send(d, &ack).await;
+        (index, id, wait.await.unwrap().unwrap())
+    }
+
+    /// What the session has been given, until it's quiet.
+    async fn received(t: &mut RadioTerminal) -> Vec<u8> {
+        let mut got = Vec::new();
+        while let Ok(Some(data)) =
+            tokio::time::timeout(Duration::from_millis(100), t.recv_any()).await
+        {
+            got.extend(data);
+        }
+        got
+    }
+
+    /// N17: the link to the next hop dropped under a circuit (the neighbor's
+    /// DISC: a goodbye, not a failure), with data unacknowledged both ways,
+    /// and back before the circuit's timer runs out. The circuit carries on
+    /// over the new link. Ours goes again, and counts as delivered only once
+    /// the far end's NET/ROM acknowledges it: the link coming back confirms
+    /// nothing. The far end's, sent again, reaches the session once, in
+    /// order.
+    #[tokio::test]
+    async fn a_circuit_rides_out_its_link_dropped_and_back() {
+        let far = Address::parse("Q2XYZ-7").unwrap();
+        let (mut d, mut cmds, peer) = direct(&far).await;
+        let node = d.node.call.clone();
+        let key: LinkKey = (node.clone(), far.clone());
+        let mut n = Neighbor { node: node.clone(), call: far.clone(), ns: 0, nr: 0 };
+        let (c, id, mut session) = call_over(&mut d, &mut n, &peer).await;
+        let ours = |n: &Neighbor, opcode, tx, rx, data: &[u8]| Packet {
+            index: c,
+            id,
+            tx,
+            rx,
+            payload: data.to_vec(),
+            ..n.packet(opcode)
+        };
+        let owed = |d: &mut Driver| {
+            d.settle_credits();
+            (d.node.backlog(c), d.credits[&Chan::Circuit(c)].owed)
+        };
+
+        // Each way, a packet whose NET/ROM acknowledgement is lost with the link.
+        session.write_bytes(b"one").await.unwrap();
+        pump(&mut d, &mut cmds).await;
+        assert_eq!(said(&n.heard(&peer).await), "one");
+        n.send(&mut d, &ours(&n, Opcode::Info, 0, 0, b"reply")).await;
+        assert_eq!(received(&mut session).await, b"reply");
+        let _ = n.heard(&peer).await;
+        let disc = Control::U { kind: Unnumbered::Disc, pf: true };
+        d.on_frame(0, frame(&node, &far, disc, b"")).await;
+        assert!(heard(&peer).await.iter().any(is(Unnumbered::Ua)), "the goodbye answered");
+        assert!(!d.links.contains_key(&key), "the link is down");
+        assert!(!d.node.is_down(&far), "a goodbye isn't a failure");
+        assert!(d.circuits.contains_key(&c), "the circuit outlives its link");
+        assert_eq!(owed(&mut d), (3, 3), "ours still waits");
+
+        // The neighbor links again: that confirms nothing.
+        d.on_frame(0, frame(&node, &far, sabm(), b"")).await;
+        assert!(heard(&peer).await.iter().any(is(Unnumbered::Ua)));
+        (n.ns, n.nr) = (0, 0);
+        assert_eq!(owed(&mut d), (3, 3), "the link coming back doesn't deliver ours");
+
+        // Its packet again, then the next: the session has each once, in order.
+        n.send(&mut d, &ours(&n, Opcode::Info, 0, 0, b"reply")).await;
+        n.send(&mut d, &ours(&n, Opcode::Info, 1, 0, b"two")).await;
+        assert_eq!(received(&mut session).await, b"two", "the repeat isn't given again");
+        let acks = n.heard(&peer).await;
+        assert!(acks.iter().all(|p| p.opcode == Opcode::InfoAck && p.flags == 0), "{acks:?}");
+        assert_eq!(acks.last().map(|p| p.rx), Some(2), "both acknowledged");
+
+        // Ours goes again on its timer, over the new link, and counts once
+        // the far end says so.
+        let outs = d.node.tick(d.node.next_deadline().expect("ours is unacknowledged"));
+        d.on_node(outs).await;
+        let again = n.heard(&peer).await;
+        assert_eq!(said(&again), "one", "{again:?}");
+        assert_eq!(again.iter().find(|p| p.opcode == Opcode::Info).map(|p| p.tx), Some(0));
+        assert_eq!(owed(&mut d), (3, 3), "sent again: not yet delivered");
+        n.send(&mut d, &ours(&n, Opcode::InfoAck, 0, 1, b"")).await;
+        assert_eq!(owed(&mut d), (0, 0), "delivered");
+    }
+
+    /// N21 end to end: a call the node called refuses ends once, for its
+    /// caller. The refusal again is nothing, and an acceptance after it (a
+    /// retry that crossed the refusal) gets a disconnect, with no session
+    /// started for it here.
+    #[tokio::test]
+    async fn a_refused_call_has_one_outcome_and_a_late_acceptance_is_let_go() {
+        let far = Address::parse("Q2XYZ-7").unwrap();
+        let (mut d, mut cmds, peer) = direct(&far).await;
+        let node = d.node.call.clone();
+        d.node.add_neighbor(&far, "QXYZ");
+        d.on_frame(0, frame(&node, &far, sabm(), b"")).await;
+        heard(&peer).await;
+        let (reply, wait) = oneshot::channel();
+        let user = Address::parse("Q3DEF").unwrap();
+        d.on_cmd(Cmd::Connect { user, dest: far.clone(), reply }).await;
+        let mut n = Neighbor { node, call: far, ns: 0, nr: 0 };
+        let sent = n.heard(&peer).await;
+        let request = sent.iter().find(|p| p.opcode == Opcode::ConnectRequest).unwrap();
+        let answer = |n: &Neighbor, flags, tx, rx| Packet {
+            index: request.index,
+            id: request.id,
+            tx,
+            rx,
+            flags,
+            payload: vec![4],
+            ..n.packet(Opcode::ConnectAck)
+        };
+        let refusal = answer(&n, ferrite_netrom::wire::CHOKE, 0, 0);
+        n.send(&mut d, &refusal).await;
+        assert_eq!(wait.await.unwrap().err().as_deref(), Some("refused"));
+        n.send(&mut d, &refusal).await;
+        n.send(&mut d, &answer(&n, 0, 3, 4)).await;
+        pump(&mut d, &mut cmds).await;
+        let got = n.heard(&peer).await;
+        let discs: Vec<_> = got.iter().filter(|p| p.opcode == Opcode::DisconnectRequest).collect();
+        assert_eq!(discs.len(), 1, "{got:?}");
+        assert_eq!((discs[0].index, discs[0].id), (3, 4), "with the far end's numbers");
+        assert!(d.circuits.is_empty() && d.connecting.is_empty(), "no circuit here");
+        assert!(d.direct.is_empty(), "and no session");
+    }
+
+    /// D03: the radio ends mid-service while the daemon goes on (here it's
+    /// cancelled; a panic drops it the same way). What it published goes
+    /// with it: no links, ports, nodes, or heard list left looking live, and
+    /// no output figures. A call waiting for it fails at once, and so does
+    /// one asked for after.
+    #[tokio::test]
+    async fn a_radio_that_stops_takes_what_it_published_with_it() {
+        let (d, _cmds) = driver();
+        let (mailbox, registry) = (d.mailbox.clone(), d.registry.clone());
+        let (handle, mut n, _stop, radio) =
+            test_radio("Q2XYZ-7", d.mailbox, d.fwd, d.registry).await;
+        let user = Address::parse("Q3DEF").unwrap();
+        let waiting = {
+            let (h, user, dest) = (handle.clone(), user.clone(), n.call.clone());
+            tokio::spawn(async move { h.connect(user, dest).await })
+        };
+        let request = n.next(Duration::from_secs(5)).await.expect("the call, over a new link");
+        assert_eq!(request.opcode, Opcode::ConnectRequest);
+        let live = || {
+            let links = registry.status().links;
+            !links.is_empty()
+                && links.iter().all(|l| l.state == "connected")
+                && registry.status().radio_output.is_some()
+                && !mailbox.ports.lock().unwrap().is_empty()
+                && !mailbox.nodes.lock().unwrap().is_empty()
+                && !mailbox.heard.lock().unwrap().is_empty()
+        };
+        for _ in 0..100 {
+            if live() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(live(), "running: its link up, its neighbor heard and known");
+
+        radio.abort();
+        assert!(radio.await.unwrap_err().is_cancelled());
+        let s = registry.status();
+        assert!(s.links.is_empty() && s.radio_output.is_none(), "{:?}", s.links);
+        assert!(mailbox.ports.lock().unwrap().is_empty(), "no ports for P");
+        assert!(mailbox.nodes.lock().unwrap().is_empty(), "no nodes for N");
+        assert!(mailbox.heard.lock().unwrap().is_empty(), "no heard list for J");
+        let failed = tokio::time::timeout(Duration::from_secs(1), waiting).await;
+        assert!(failed.expect("at once").unwrap().is_err(), "the waiting call fails");
+        let after =
+            tokio::time::timeout(Duration::from_secs(1), handle.connect(user, n.call)).await;
+        let Err(e) = after.expect("at once") else { panic!("refused") };
+        assert!(e.to_string().contains("node stopped"), "{e}");
+    }
+
+    /// D04: a stop with a NET/ROM circuit whose window is full on a link
+    /// that acknowledges nothing, a direct link to a busy caller (RNR) with
+    /// text held for it, and a link already being released; and nobody
+    /// answers. The drain runs to its deadline and no further. Every link
+    /// has its release (DISC) by the end, the two still holding data too,
+    /// and the warning counts the links left and the bytes they held.
+    #[tokio::test]
+    async fn a_stop_past_its_deadline_releases_every_link_and_counts_what_was_left() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let _logs = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(crate::logring::Layer),
+        );
+        let far = Address::parse("Q2XYZ-7").unwrap();
+        let (mut d, mut cmds, peer) = direct(&far).await;
+        let node = d.node.call.clone();
+        let far_key = (node.clone(), far.clone());
+        let mut n = Neighbor { node: node.clone(), call: far.clone(), ns: 0, nr: 0 };
+        let (_, _, mut session) = call_over(&mut d, &mut n, &peer).await;
+        session.write_bytes(&[b'n'; 2000]).await.unwrap();
+        pump(&mut d, &mut cmds).await;
+        let busy = Address::parse("Q3DEF").unwrap();
+        let busy_key = (node.clone(), busy.clone());
+        d.on_frame(0, frame(&node, &busy, sabm(), b"")).await;
+        let rnr = Control::S { kind: ferrite_ax25::Supervisory::Rnr, nr: 0, pf: false };
+        d.on_frame(0, frame(&node, &busy, rnr, b"")).await;
+        let mut t = d.new_terminal(Chan::Link(busy_key.clone()), "Q3DEF".into());
+        t.write_text("held for a busy caller\n").await.unwrap();
+        pump(&mut d, &mut cmds).await;
+        let _ = heard(&peer).await;
+        let leaving = Address::parse("Q4GHI").unwrap();
+        let leaving_key = (node.clone(), leaving.clone());
+        d.on_frame(0, frame(&node, &leaving, sabm(), b"")).await;
+        let evs = d.links.get_mut(&leaving_key).unwrap().disconnect(Instant::now());
+        d.on_link_events(&leaving_key, evs).await;
+        assert!(d.links[&far_key].backlog() > 0 && d.links[&busy_key].backlog() > 0, "held");
+        assert_eq!(d.links[&leaving_key].state(), State::AwaitingRelease);
+        let held: usize = d.links.values().map(Link::backlog).sum();
+
+        let (_cmd_tx, mut no_cmds) = mpsc::channel(4);
+        let (_frame_tx, mut no_frames) = mpsc::channel(4);
+        let started = Instant::now();
+        d.wind_down(&mut no_cmds, &mut no_frames).await;
+        let took = started.elapsed();
+        assert!(took >= STOP_DRAIN && took < STOP_DRAIN + Duration::from_secs(1), "{took:?}");
+        let got = heard(&peer).await;
+        for call in [&far, &busy, &leaving] {
+            let released = got.iter().any(|f| f.dest == *call && is(Unnumbered::Disc)(f));
+            assert!(released, "no DISC to {call}: {got:?}");
+        }
+        let (lines, _) = crate::logring::query(&crate::logring::Query {
+            event: Some("ax25.links_left_at_stop".into()),
+            limit: 1,
+            ..Default::default()
+        });
+        let line = lines.first().expect("the warning");
+        let field = |k: &str| line.fields.iter().find(|(f, _)| f == k).map(|(_, v)| v.clone());
+        assert_eq!(field("entries").as_deref(), Some("3"), "{line:?}");
+        let bytes: usize = field("bytes").expect("bytes").parse().unwrap();
+        assert!(bytes >= held, "{bytes} counted, {held} held");
+        drop((session, t));
+    }
+
+    /// A node that really runs, with one neighbor (Q2XYZ-7) and its table
+    /// kept in `routes`: its stop, its task, the neighbor's socket, where
+    /// the node's frames come from, and what it shows the BBS.
+    async fn running(
+        routes: std::path::PathBuf,
+    ) -> (
+        watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+        tokio::net::UdpSocket,
+        SocketAddr,
+        Arc<Context>,
+    ) {
+        let (d, _cmds) = driver();
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cfg: NetRom = toml::from_str("call = 'Q1ABC-7'\nalias = 'QABC'").unwrap();
+        let port: Axip = toml::from_str(&format!(
+            "name = 'test'\nkind = 'udp'\npeer = '{}'\nbind = '127.0.0.1:0'\nneighbor = 'Q2XYZ-7'",
+            peer.local_addr().unwrap()
+        ))
+        .unwrap();
+        let resolver: Resolver =
+            Arc::new(|_, _| Box::pin(async { Err(io::Error::other("no lookups in tests")) }));
+        let (stop, rx) = watch::channel(false);
+        let mailbox = d.mailbox.clone();
+        let (_handle, radio) =
+            start_with(resolver, &cfg, &[port], Some(routes), d.mailbox, d.fwd, d.registry, rx)
+                .await
+                .unwrap();
+        let radio = tokio::spawn(radio);
+        let mut buf = [0u8; 2048];
+        let first = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut buf));
+        let (_, bound) = first.await.unwrap().unwrap();
+        (stop, radio, peer, bound, mailbox)
+    }
+
+    /// D05: a route learned just before a stop is in the file by the time
+    /// the radio has ended, so a node started again at once has it; and a
+    /// save that fails is said before the radio ends, not lost with it.
+    #[tokio::test]
+    async fn a_route_learned_just_before_a_stop_is_saved_before_the_radio_ends() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let _logs = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(crate::logring::Layer),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let routes = dir.path().join("netrom-routes.txt");
+        let (q2, q3) = (Address::parse("Q2XYZ-7").unwrap(), Address::parse("Q3DEF-7").unwrap());
+        let knows = |m: &Context| m.nodes.lock().unwrap().iter().any(|n| n.call == "Q3DEF-7");
+        let until_known = |m: Arc<Context>| async move {
+            for _ in 0..100 {
+                if knows(&m) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            false
+        };
+
+        let (stop, radio, peer, bound, mailbox) = running(routes.clone()).await;
+        peer.send_to(&nodes_with(&q2, &q3, 255).encode_with_fcs(), bound).await.unwrap();
+        assert!(until_known(mailbox).await, "learned");
+        stop.send(true).unwrap();
+        radio.await.unwrap();
+        let saved = std::fs::read_to_string(&routes).expect("saved by the time the radio ended");
+        assert!(saved.contains("Q3DEF-7"), "{saved}");
+
+        let (stop, radio, _peer, _bound, mailbox) = running(routes.clone()).await;
+        assert!(until_known(mailbox).await, "started again at once: the route is back");
+        stop.send(true).unwrap();
+        radio.await.unwrap();
+
+        let nowhere = dir.path().join("missing").join("netrom-routes.txt");
+        let (stop, radio, ..) = running(nowhere.clone()).await;
+        stop.send(true).unwrap();
+        radio.await.unwrap();
+        let (lines, _) = crate::logring::query(&crate::logring::Query {
+            event: Some("netrom.routes_not_saved".into()),
+            text: Some(nowhere.display().to_string()),
+            limit: 1,
+            ..Default::default()
+        });
+        assert_eq!(lines.len(), 1, "the failed save, said before the radio ended");
+    }
+
+    /// D07: a node started again while its neighbor still holds the last
+    /// run's link and circuit. The new run's circuits have numbers of their
+    /// own (a random start in service; a set one here), and the last run's
+    /// frames, arriving late, touch nothing. An I frame on the old link is
+    /// answered DM and starts nothing; over the new link, the old circuit's
+    /// data, acknowledgement, and disconnect reach no session, and the
+    /// disconnect is acknowledged, so the neighbor can let go.
+    #[tokio::test]
+    async fn a_restart_leaves_the_last_runs_late_frames_nothing_to_touch() {
+        let far = Address::parse("Q2XYZ-7").unwrap();
+        let (mut old, _old_cmds, old_peer) = direct(&far).await;
+        let mut n = Neighbor { node: old.node.call.clone(), call: far.clone(), ns: 0, nr: 0 };
+        let (c1, id1, _gone) = call_over(&mut old, &mut n, &old_peer).await;
+        let late = |n: &Neighbor, opcode, payload: &[u8]| Packet {
+            index: c1,
+            id: id1,
+            payload: payload.to_vec(),
+            ..n.packet(opcode)
+        };
+        let late_info = late(&n, Opcode::Info, b"from the last run");
+        let late_ack = late(&n, Opcode::InfoAck, b"");
+        let late_disc = late(&n, Opcode::DisconnectRequest, b"");
+        let (old_ns, old_nr) = (n.ns, n.nr);
+        drop(old);
+
+        let (mut d, mut cmds, peer) = direct(&far).await;
+        d.node.start_circuits_at(77, 200);
+        let node = d.node.call.clone();
+        d.node.add_neighbor(&far, "QXYZ");
+        let mut f = frame(&node, &far, Control::I { ns: old_ns, nr: old_nr, poll: false }, b"");
+        (f.pid, f.info) = (Some(PID_NETROM), late_info.encode());
+        d.on_frame(0, f).await;
+        pump(&mut d, &mut cmds).await;
+        let got = heard(&peer).await;
+        assert!(got.iter().any(is(Unnumbered::Dm)), "the old link isn't this run's: {got:?}");
+        assert!(d.circuits.is_empty() && d.direct.is_empty(), "nothing started");
+        let key = (node.clone(), far.clone());
+        assert!(d.links.get(&key).is_none_or(|l| l.state() == State::Disconnected));
+
+        let mut n = Neighbor { node, call: far, ns: 0, nr: 0 };
+        let (c2, id2, mut session) = call_over(&mut d, &mut n, &peer).await;
+        assert_ne!((c2, id2), (c1, id1), "this run's own numbers");
+        for p in [&late_info, &late_ack, &late_disc] {
+            n.send(&mut d, p).await;
+        }
+        pump(&mut d, &mut cmds).await;
+        assert!(received(&mut session).await.is_empty(), "nothing from the last run");
+        assert!(d.circuits.contains_key(&c2), "this run's circuit is as it was");
+        let answers = n.heard(&peer).await;
+        let let_go = answers
+            .iter()
+            .any(|p| p.opcode == Opcode::DisconnectAck && (p.index, p.id) == (c1, id1));
+        assert!(let_go, "the old circuit's disconnect is acknowledged: {answers:?}");
+        let now =
+            Packet { index: c2, id: id2, payload: b"this run".to_vec(), ..n.packet(Opcode::Info) };
+        n.send(&mut d, &now).await;
+        assert_eq!(received(&mut session).await, b"this run");
     }
 
     /// The text in `packets`' information.
