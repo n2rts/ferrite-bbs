@@ -891,8 +891,10 @@ impl Node {
                     return out;
                 };
                 if p.flags & CHOKE != 0 {
-                    self.circuits.remove(&p.index);
-                    out.push(Out::Closed { circuit: p.index, reason: "refused" });
+                    // Remembered as any call given up is: a retry that
+                    // crossed the refusal may still be taken, and its
+                    // acceptance is then told to let go (N21).
+                    out.push(self.retire(p.index, "refused", now));
                     return out;
                 }
                 c.their_index = p.tx;
@@ -2383,5 +2385,112 @@ mod tests {
         assert!(!x.circuits.contains_key(&open));
         assert_eq!(x.circuits[&waiting].neighbor, y.call, "no other route: left to its retry");
         assert_eq!(outs.len(), 3, "{outs:?}");
+    }
+
+    /// N21: a call refused (a choked Connect Ack) ends once. The refusal
+    /// again is ignored. An acceptance after it, the far end taking a
+    /// retried request that crossed the refusal, is no second outcome: it's
+    /// told to let go, as for any call given up, so the far end isn't left
+    /// a circuit nobody here will use.
+    #[test]
+    fn a_refused_call_ends_once_and_a_later_acceptance_is_let_go() {
+        let (mut x, mut y) = pair();
+        let now = Instant::now();
+        let (c, req) = x.connect(&a("Q3DEF"), &y.call, now).unwrap();
+        y.stop_accepting();
+        let no = first_packet(&y.receive(&x.call, &first_packet(&req).encode(), now));
+        assert_eq!((no.opcode, no.flags & CHOKE), (Opcode::ConnectAck, CHOKE), "refused");
+        // The retry goes before the refusal arrives, and the far end, able
+        // again, takes it.
+        let t = x.next_deadline().unwrap();
+        let retry = first_packet(&x.tick(t));
+        y.refusing = false;
+        let yes = first_packet(&y.receive(&x.call, &retry.encode(), t));
+        assert_eq!((yes.opcode, yes.flags & CHOKE), (Opcode::ConnectAck, 0), "accepted");
+        assert_eq!(y.circuits.len(), 1);
+
+        assert_eq!(
+            x.receive(&y.call, &no.encode(), t),
+            [Out::Closed { circuit: c, reason: "refused" }]
+        );
+        assert!(x.receive(&y.call, &no.encode(), t).is_empty(), "the refusal again: nothing");
+        let late = x.receive(&y.call, &yes.encode(), t);
+        let [Out::Send { neighbor, packet }] = &late[..] else { panic!("{late:?}") };
+        let disc = Packet::decode(packet).unwrap();
+        assert_eq!((neighbor, disc.opcode), (&y.call, Opcode::DisconnectRequest));
+        assert_eq!((disc.index, disc.id), (yes.tx, yes.rx), "with the far end's numbers");
+        run(&mut x, &mut y, late, true, t, &mut |_| false);
+        assert!(y.circuits.is_empty(), "the far end let go");
+        assert!(x.circuits.is_empty(), "and nothing opened here");
+    }
+
+    /// N20: an index given again, with another ID, is the new circuit's
+    /// alone. What the old circuit's far end still sends with the old
+    /// numbers (data, an acknowledgement, a disconnect or its answer, the
+    /// Connect Ack again) leaves the new one as it was. NET/ROM names a
+    /// circuit by its index and ID and nothing else, so a packet with both
+    /// repeated can't be told apart on the wire; since both count on with
+    /// every circuit, that takes 65,280 (256 x 255) circuits opened between
+    /// the two, far longer than a packet lasts.
+    #[test]
+    fn a_reused_index_with_another_id_is_the_new_circuits_alone() {
+        let (mut x, mut y) = pair();
+        let now = Instant::now();
+        x.start_circuits_at(5, 9);
+        let (old, req) = x.connect(&a("Q3DEF"), &y.call, now).unwrap();
+        let answer = y.receive(&x.call, &first_packet(&req).encode(), now);
+        let stale_ack = first_packet(&answer);
+        let (_, _, ev) = run(&mut x, &mut y, answer, false, now, &mut |_| false);
+        let yc = ev
+            .iter()
+            .find_map(|e| if let Out::Incoming { circuit, .. } = e { Some(*circuit) } else { None })
+            .unwrap();
+        // The far end's data, and its acknowledgement of ours, held back.
+        let stale_info = first_packet(&y.send(yc, b"old", now));
+        let ours = first_packet(&x.send(old, b"q", now));
+        let replies = y.receive(&x.call, &ours.encode(), now);
+        let stale_info_ack = replies
+            .iter()
+            .find_map(|o| match o {
+                Out::Send { packet, .. } => {
+                    Packet::decode(packet).filter(|p| p.opcode == Opcode::InfoAck)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let stale = |opcode| Packet { opcode, payload: vec![], flags: 0, ..stale_info.clone() };
+        let (stale_disc, stale_disc_ack) =
+            (stale(Opcode::DisconnectRequest), stale(Opcode::DisconnectAck));
+        let outs = x.abort(old, now);
+        run(&mut x, &mut y, outs, true, now, &mut |_| false);
+        assert!(x.circuits.is_empty() && y.circuits.is_empty(), "the old circuit is over");
+
+        // The index again, with the next ID.
+        x.start_circuits_at(5, 10);
+        let new = open(&mut x, &mut y, "Q4GHI", now);
+        assert_eq!((new, x.circuits[&new].id), (old, 10), "the same index, another ID");
+        let mine = first_packet(&x.send(new, b"new", now));
+        assert_eq!(x.backlog(new), 3, "the new circuit's own data, waiting");
+        for p in [&stale_info, &stale_info_ack, &stale_ack, &stale_disc, &stale_disc_ack] {
+            let outs = x.receive(&y.call, &p.encode(), now);
+            let touched = outs.iter().any(|o| {
+                matches!(o, Out::Data { circuit, .. } | Out::Closed { circuit, .. }
+                    | Out::Connected { circuit } if *circuit == new)
+            });
+            assert!(!touched, "{:?}: {outs:?}", p.opcode);
+            let c = &x.circuits[&new];
+            assert_eq!(
+                (c.state, c.vr, x.backlog(new)),
+                (CState::Connected, 0, 3),
+                "{:?}",
+                p.opcode
+            );
+        }
+        // And it carries on: its data arrives, and its far end's
+        // acknowledgement counts.
+        let got = y.receive(&x.call, &mine.encode(), now);
+        let (at_x, at_y, _) = run(&mut x, &mut y, got, false, now, &mut |_| false);
+        assert_eq!((at_x.as_slice(), at_y.as_slice()), (&b""[..], &b"new"[..]));
+        assert_eq!(x.backlog(new), 0, "acknowledged by the new circuit's own far end");
     }
 }
