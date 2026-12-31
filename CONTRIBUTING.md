@@ -5,6 +5,9 @@ check a change, and the rules every change has to follow. The rules matter
 more than usual here: two of them (clean-room and fake callsigns) protect the
 project and the people on the air, and they aren't negotiable.
 
+Open work is in the [GitHub issues](https://github.com/n2rts/ferrite-bbs/issues):
+features, tests still to write, and checks against other stations.
+
 ## Layout
 
 A Cargo workspace; each crate is in `crates/`:

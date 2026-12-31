@@ -38,13 +38,13 @@ every mailbox command).
 | `start forward` | Verified | Scheduler; partners call in or are called |
 | `start convers` (the convers server) | Partial | Users chat with `CONV` and IRC, `[convers] link` joins a hub, and AX.25 callers to `[netrom] convers_call` (JNOS's `convers mycall`) go straight into chat. Not planned: a convers port (3600) for clients and hosts to connect to, which nothing showed the station's users relied on |
 | `start httpvnc` | Retired | ferrite's web interface |
-| `start ftp` | Missing | File transfer; see the file commands in section 2. On hold, the station's choice (2026-12-27) |
-| `start ttylink` | Missing | JNOS's telnet ttylink service (keyboard chat with the console, which ferrite hasn't got). The AX.25 ttylink call is in section 3. On hold, the station's choice (2026-12-27) |
+| `start ftp` | Missing | File transfer; see the file commands in section 2. On hold, the station's choice (2026-12-27): [#4](https://github.com/n2rts/ferrite-bbs/issues/4) |
+| `start ttylink` | Missing | JNOS's telnet ttylink service (keyboard chat with the console, which ferrite hasn't got). The AX.25 ttylink call is in section 3. On hold, the station's choice (2026-12-27): [#21](https://github.com/n2rts/ferrite-bbs/issues/21) |
 | `start trace`, `trace` | Retired | The log (`docs/logging.md`) |
 | `start rip`, `rip ...` | Host | AMPRNet routes are the host's (`docs/operations.md`, section 4) |
 | `at ... "mbox kick"` | Retired | `[forward] interval_minutes` |
 | `at ... "wp kick"`, `"wp update"` | Retired | `[wp] update_hours` |
-| `at ... "expire"` | Partial | Daily, `[expire] bulletin_days` for every area alike; JNOS can set ages per area. On hold, the station's choice (2026-12-27) |
+| `at ... "expire"` | Partial | Daily, `[expire] bulletin_days` for every area alike; JNOS can set ages per area. On hold, the station's choice (2026-12-27): [#22](https://github.com/n2rts/ferrite-bbs/issues/22) |
 | `at ... "netrom save"`, `netrom load` | Implemented | Saved every 20 minutes and at shutdown (`netrom-routes.txt` in the data directory), restored at start aged by the broadcasts missed while down, under today's settings: a route the node filter now refuses, below the minimum quality, through a neighbor with no port now, or learned at another port quality isn't put back |
 | `at ... "tcp clean"`, shell housekeeping | Retired | Nothing to clean |
 | `motd` | Implemented | `[mailbox] motd`, after the greeting |
@@ -83,7 +83,7 @@ every mailbox command).
 | `OP`, `OPERATOR` | Partial | As JNOS when no one is attending: the sysop isn't at the keyboard, leave a message (and the ttylink call takes one). Not planned: keyboard chat, which needs a console; `CONV` and IRC reach a sysop who's there |
 | `Q` (callbook query) | Partial | Says there's no callbook. Not planned: a callbook lookup, which needs an online callbook service |
 | `CONV [channel]` | Implemented | |
-| `D`, `DU`, `U`, `W`, `Z` (files) | Missing | Download, upload, list, delete files: they go with `start ftp`. On hold, the station's choice (2026-12-27) |
+| `D`, `DU`, `U`, `W`, `Z` (files) | Missing | Download, upload, list, delete files: they go with `start ftp`. On hold, the station's choice (2026-12-27): [#4](https://github.com/n2rts/ferrite-bbs/issues/4) |
 | `E`, `ESCAPE` | Not planned | A gateway or `C` session ends when the far end closes, or after 30 idle minutes (more than 256 KiB typed ahead of a far end that isn't taking it ends the whole session); an escape character typed over a packet link is easily sent by mistake |
 | `X` | Implemented | Expert prompt |
 | `XA` (the area in the prompt) | Partial | Ferrite's prompt always names the area, expert or not; no toggle is planned, since there's nothing to turn on |
@@ -148,7 +148,7 @@ sending mail.` `XG` is refused there (`XG invalid.`), so it isn't listed.
 | SMTP XLZW compression | Retired | Declined in EHLO; plain SMTP |
 | POP3 with `ftpusers` passwords | Implemented | |
 | NNTP | Implemented | ferrite's own reader |
-| Convers hub link | Implemented | Unverified against a real hub |
+| Convers hub link | Implemented | Unverified against a real hub: [#26](https://github.com/n2rts/ferrite-bbs/issues/26) |
 | APRS-IS login, beacons, packet log | Implemented | |
 | APRS messaging | Partial | Messages to the station's APRS call are filed as personal mail to the station, and acknowledged only once stored: a repeat while storing is ignored, one after it is acknowledged again, and one after a failure (or a full inbox) tries again. Numbered and unnumbered messages are told apart. That memory lasts two hours and not across a restart, when a message whose ack was lost may be filed twice, never lost. `?APRST`, `?PING?`, `?APRSP`, `?APRSS` are answered; `g/CALL` in the login filter lets them through. Not planned: the `EMAIL` gateway (mail from anyone on APRS, unauthenticated) and sending messages from the BBS |
 

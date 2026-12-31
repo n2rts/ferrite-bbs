@@ -6,7 +6,7 @@ of a live link between JNOS 2.0r-rc and a convers hub (kept private, outside
 the repo): 2026-12-20, and 2026-12-22, when a JNOS user sent a private
 message, joined and left a channel, and typed a 400-character line, and an
 IRC user on the hub answered each. Anything beyond what they showed is
-**unverified**.
+**unverified**; what a live run still has to check is [#26](https://github.com/n2rts/ferrite-bbs/issues/26).
 
 | Item | Source | Status |
 |---|---|---|

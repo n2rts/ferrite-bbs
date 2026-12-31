@@ -179,17 +179,11 @@ station since the cutover (December 2026).
 - **Done:** the cutover, in one step straight to the native stack (decided
   2026-12-22; the runbook is the author's, outside the repo). JNOS is
   retired, so the SMTP capture it was wanted for is moot.
-- **Left to check live:** the convers link against Hub_NA, for what
-  `crates/convers/SOURCES.md` marks unverified.
 
 ## To-do
 
-- Convers and Slack, both ways: a front end (layer 4) on the hub, through
-  Slack's Socket Mode (outgoing; no public endpoint), tokens in the secrets
-  file. Configured channel pairs only (convers number to Slack channel).
-  A Slack user links a BBS account (a one-time code from the web settings
-  page, sent to the bot) and sends as that account through its own hub
-  session, so the callsign rule still holds; unlinked users read only.
-  `/convers list` (channels, users, topics) and `/convers who <channel>`,
-  answered to the asker only. Slack markup to plain ASCII text, split at
-  `MAX_TEXT`; Slack's rate limits; reconnects; a fake Slack server in tests.
+The GitHub issues are the to-do list
+(<https://github.com/n2rts/ferrite-bbs/issues>): features, tests still to
+write, and checks against live or reference stations. Add new work there,
+not to this file or `docs/`. A `SOURCES.md` row marked unverified, or a
+parity row on hold, links the issue that covers it.
