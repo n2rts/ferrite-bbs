@@ -31,6 +31,14 @@ const SECRETS: [&str; 7] = [
 ];
 
 async fn server(public: bool) -> (SocketAddr, ferrite_core::Live<bool>, StoreHandle) {
+    server_as("Q1ABC", public).await
+}
+
+/// The station as `call`.
+async fn server_as(
+    call: &str,
+    public: bool,
+) -> (SocketAddr, ferrite_core::Live<bool>, StoreHandle) {
     let mut store = Store::open_in_memory().unwrap();
     let t = now();
     store
@@ -80,7 +88,7 @@ async fn server(public: bool) -> (SocketAddr, ferrite_core::Live<bool>, StoreHan
     let cx = Arc::new(Context::new(
         handle.clone(),
         Arc::new(Routes::parse("t", routes).unwrap()),
-        Station { callsign: "Q1ABC".parse().unwrap(), hosts: vec!["q1abc.example.org".into()] },
+        Station { callsign: call.parse().unwrap(), hosts: vec!["q1abc.example.org".into()] },
         Some("Q1ABC.#NYC.NY.USA.NOAM".into()),
         Default::default(),
     ));
@@ -251,4 +259,24 @@ async fn a_user_sees_more() {
     // The NET/ROM node table too, and when each was last in touch.
     assert!(r.contains("NET/ROM nodes</h2>") && r.contains("<strong>Q3DEF-2</strong>"), "{r}");
     assert!(r.contains(">10 min ago<") && r.contains(">1 min ago<"), "{r}");
+}
+
+/// A station with an SSID is named with it on every page and in its
+/// feeds, so two BBSes of one call tell apart.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pages_name_the_station_with_its_ssid() {
+    let (addr, _live, _store) = server_as("Q1ABC-1", true).await;
+    let brand = "<span>Q1ABC-1 <small>BBS</small></span>";
+    let (_, r) = get(addr, "/", "").await;
+    assert!(r.contains("<title>Log in - Q1ABC-1</title>") && r.contains(brand), "{r}");
+    let (_, r) = get(addr, "/station", "").await;
+    assert!(r.contains("<title>Q1ABC-1 station - Q1ABC-1</title>"), "{r}");
+    assert!(r.contains("<h1>Q1ABC-1 station</h1>") && r.contains(brand), "{r}");
+    let me = login(addr).await;
+    let (_, r) = get(addr, "/", &me).await;
+    assert!(r.contains("<title>Areas - Q1ABC-1</title>") && r.contains(brand), "{r}");
+    let (_, r) = get(addr, "/feed/tech", &me).await;
+    assert!(r.contains("<title>tech at Q1ABC-1</title>"), "{r}");
+    // Its address in an entry's ID is the station's DNS name, as before.
+    assert!(r.contains("<id>tag:q1abc.example.org,2026:area/tech</id>"), "{r}");
 }

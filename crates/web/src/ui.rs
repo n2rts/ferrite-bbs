@@ -292,9 +292,15 @@ fn theme_form() -> String {
     out
 }
 
+/// The station as its pages name it: the call with its SSID, if any, so
+/// that two BBSes of one call tell apart (`Q1ABC-1`, `Q1ABC-2`).
+pub(crate) fn station_call(web: &Web) -> String {
+    web.mailbox.station.callsign.to_string()
+}
+
 /// The whole document: the frame around `body`.
 pub(crate) fn render(web: &Web, who: Option<&Login>, p: &Page<'_>, body: &str) -> Html<String> {
-    let own = web.mailbox.station.callsign.base().to_string();
+    let own = station_call(web);
     let theme = request().theme;
     let theme_attr = match theme {
         Theme::Auto => String::new(),
@@ -343,7 +349,7 @@ pub(crate) fn render(web: &Web, who: Option<&Login>, p: &Page<'_>, body: &str) -
 
 /// The login page's own frame: a card in the middle.
 pub(crate) fn login(web: &Web, message: &str) -> Html<String> {
-    let own = web.mailbox.station.callsign.base().to_string();
+    let own = station_call(web);
     let theme_attr = match request().theme {
         Theme::Auto => String::new(),
         t => format!(" data-theme=\"{}\"", t.as_str()),

@@ -55,7 +55,7 @@ pub(crate) async fn station(
         Range::Day if me.is_none() => Range::Week,
         r => r,
     };
-    let title = format!("{} station", web.mailbox.own());
+    let title = format!("{} station", ui::station_call(&web));
     let page = Page::new(&title, Nav::Station).sub(match &web.mailbox.hierarchy {
         Some(h) => esc(h),
         None => String::new(),

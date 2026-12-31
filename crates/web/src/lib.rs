@@ -781,7 +781,7 @@ async fn feed(State(web): State<Web>, headers: HeaderMap, Path(name): Path<Strin
         .first()
         .cloned()
         .unwrap_or_else(|| web.mailbox.station.callsign.base().to_ascii_lowercase());
-    let own = web.mailbox.station.callsign.base().to_string();
+    let own = ui::station_call(&web);
     let stamp = |e: &ListEntry| {
         e.received_at
             .or(e.date_sent)
