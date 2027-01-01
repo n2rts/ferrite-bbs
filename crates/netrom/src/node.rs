@@ -166,6 +166,9 @@ struct Circ {
     deadline: Option<Instant>,
     retries: u32,
     peer_choked: bool,
+    /// Info frames the peer has acknowledged, all told: it only rises
+    /// ([`Node::acked_frames`]).
+    acked: u64,
 }
 
 /// A circuit the peer disconnected lately: kept a while so a repeated
@@ -555,6 +558,7 @@ impl Node {
                 deadline: Some(now + self.params.timeout),
                 retries: 0,
                 peer_choked: false,
+                acked: 0,
             },
         );
         Ok((index, vec![Out::Send { neighbor, packet: p }]))
@@ -627,6 +631,13 @@ impl Node {
         sends
     }
 
+    /// Info frames the peer has acknowledged on `circuit`, all told (0 for
+    /// one that isn't there): progress, for a caller waiting on a close.
+    /// A choked answer that takes nothing doesn't count.
+    pub fn acked_frames(&self, circuit: Circuit) -> u64 {
+        self.circuits.get(&circuit).map_or(0, |c| c.acked)
+    }
+
     /// Circuits closing (their sessions ended) with data still to go, and
     /// how much: what the node keeps for sessions that are gone.
     pub fn closing(&self) -> Vec<(Circuit, usize)> {
@@ -639,7 +650,10 @@ impl Node {
     }
 
     /// Closes a circuit gracefully: what's queued is still sent and
-    /// acknowledged (bounded by the usual retries), then it disconnects.
+    /// acknowledged, then it disconnects. A peer that stops answering ends
+    /// it after the usual retries; one that answers but takes nothing
+    /// (choked, #28) holds it until the caller aborts it, as the daemon
+    /// does once nothing is acknowledged for five minutes.
     pub fn close(&mut self, circuit: Circuit, now: Instant) -> Vec<Out> {
         let Some(c) = self.circuits.get_mut(&circuit) else { return vec![] };
         match c.state {
@@ -825,6 +839,7 @@ impl Node {
                             deadline: None,
                             retries: 0,
                             peer_choked: false,
+                            acked: 0,
                         },
                     );
                 }
@@ -932,6 +947,7 @@ impl Node {
                         c.unacked.pop_front();
                         c.va = c.va.wrapping_add(1);
                         c.retries = 0;
+                        c.acked += 1;
                     }
                     // Progress restarts the data timer; an unchanged N(R)
                     // doesn't (F22). While disconnecting the disconnect owns
@@ -1773,8 +1789,9 @@ mod tests {
     /// #28: choked, JNOS drops whatever arrives and answers each try with
     /// a choked acknowledgement that takes nothing. As long as it answers,
     /// the circuit outlasts any number of retries, with a close waiting
-    /// behind the data or not, and once the choke lifts what waited goes
-    /// once, in order (then the close).
+    /// behind the data or not (the daemon bounds a closing one by what's
+    /// acknowledged), and once the choke lifts what waited goes once, in
+    /// order (then the close). Only what's taken counts as acknowledged.
     #[test]
     fn a_choked_peer_that_answers_keeps_its_circuit_however_long() {
         for close in [false, true] {
@@ -1807,6 +1824,7 @@ mod tests {
                 x.receive(&y.call, &ack.encode(), t);
             }
             assert!(tries > x.params.retries as usize + 1, "{tries} tries, all answered");
+            assert_eq!(x.acked_frames(c), 1, "only the first frame was taken");
 
             let mut lifted = ack.clone();
             lifted.flags &= !CHOKE;
@@ -1823,6 +1841,9 @@ mod tests {
                 ev.extend(e);
             }
             assert_eq!(got, b"one two three four", "close {close}");
+            if !close {
+                assert_eq!(x.acked_frames(c), 4, "the first, and the three that waited");
+            }
             // (The events are both ends'; the close here is ours.)
             let closed = Out::Closed { circuit: c, reason: "disconnected" };
             assert_eq!(ev.contains(&closed), close, "{ev:?}");

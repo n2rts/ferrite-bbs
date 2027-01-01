@@ -114,7 +114,10 @@ has taken everything it was sent (a long listing on a slow path can take
 many minutes), then disconnects. If none of that data is acknowledged for
 five minutes (a far end that only keeps answering busy, say), the link is
 disconnected anyway and `ax25.drain_abandoned` says how many bytes were
-left.
+left. A NET/ROM circuit whose session has ended is held to the same five
+minutes (`netrom.drain_abandoned`): a node that answers choked and takes
+nothing, as JNOS does, keeps a live session's circuit for as long as it
+answers, but not an ended one's.
 
 A radio session (a NET/ROM circuit's, or a direct link's) may have at
 most 16 KiB written that the far end hasn't acknowledged; past that, the

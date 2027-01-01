@@ -183,6 +183,7 @@ message.routed_on_release
 message.stored
 netrom.circuit_closed
 netrom.data_after_end
+netrom.drain_abandoned
 netrom.drain_over_budget
 netrom.incoming_circuit
 netrom.line_cut_short

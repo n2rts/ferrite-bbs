@@ -741,6 +741,8 @@ struct Driver {
     /// Each link in `closing` with data still to go: its acknowledged-frame
     /// count when last seen to move, and since when ([`DRAIN_STALL`]).
     draining: HashMap<LinkKey, (u64, Instant)>,
+    /// The same for each NET/ROM circuit closing with data still to go.
+    draining_circuits: HashMap<u8, (u64, Instant)>,
     /// Each terminal's output allowance ([`OUTPUT_ALLOWANCE`]), by where it
     /// writes: what it has written that's still to be acknowledged.
     credits: HashMap<Chan, Credit>,
@@ -1021,7 +1023,9 @@ const ABANDON_GRACE: Duration = Duration::from_secs(5);
 /// disconnected anyway: a peer that keeps answering busy, or acknowledging
 /// nothing new, would otherwise hold it for good. A slow link that's moving
 /// takes as long as it needs (124 KB took about two minutes over AXIP, and
-/// would take many more at 1200 baud).
+/// would take many more at 1200 baud). A NET/ROM circuit closing the same
+/// way is held to it too: a peer answering choked is there, so the
+/// circuit's retries never end it (#28).
 const DRAIN_STALL: Duration = Duration::from_secs(5 * 60);
 
 /// How much a radio terminal (a circuit's session, or a direct link's) may
@@ -1149,6 +1153,7 @@ async fn start_with(
         waiting: HashMap::new(),
         stopping: false,
         draining: HashMap::new(),
+        draining_circuits: HashMap::new(),
         credits: HashMap::new(),
         cmd_tx: cmd_tx.clone(),
         mailbox,
@@ -1602,6 +1607,7 @@ impl Driver {
                 .chain(self.node.forget_by())
                 .chain(self.cancelled_links.values().copied())
                 .chain(self.draining.values().map(|(_, since)| *since + DRAIN_STALL))
+                .chain(self.draining_circuits.values().map(|(_, since)| *since + DRAIN_STALL))
                 .chain(self.abandoned.values().map(|since| *since + ABANDON_GRACE))
                 .min()
                 .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
@@ -2518,7 +2524,8 @@ impl Driver {
     /// Disconnects the links waiting to, whose data has all been taken. One
     /// that has started carrying NET/ROM meanwhile stays up. One whose data
     /// hasn't moved (no frame of it acknowledged) for [`DRAIN_STALL`] is
-    /// disconnected anyway, and what it still held is said in the log.
+    /// disconnected anyway, and what it still held is said in the log; so
+    /// is a NET/ROM circuit closing with data left ([`Self::close_stalled_circuits`]).
     async fn close_drained(&mut self) {
         self.close_drained_at(Instant::now()).await;
         self.keep_to_budget(Instant::now()).await;
@@ -2651,6 +2658,42 @@ impl Driver {
             }
             let evs = self.links.get_mut(&key).map(|l| l.disconnect(now)).unwrap_or_default();
             self.on_link_events(&key, evs).await;
+        }
+        self.close_stalled_circuits(now).await;
+    }
+
+    /// Disconnects each NET/ROM circuit closing after its session whose data
+    /// hasn't moved (no frame of it acknowledged) for [`DRAIN_STALL`], from
+    /// when it began closing or last moved, and says in the log what it
+    /// still held. One that's moving takes as long as it needs; a peer
+    /// that stops answering ends one sooner, by the circuit's own retries.
+    async fn close_stalled_circuits(&mut self, now: Instant) {
+        let closing = self.node.closing();
+        self.draining_circuits.retain(|c, _| closing.iter().any(|(k, _)| k == c));
+        let mut stalled = Vec::new();
+        for (circuit, left) in closing {
+            let acked = self.node.acked_frames(circuit);
+            match self.draining_circuits.get_mut(&circuit) {
+                Some(seen) if seen.0 != acked => *seen = (acked, now),
+                Some((_, since)) if now.duration_since(*since) >= DRAIN_STALL => {
+                    stalled.push((circuit, left))
+                }
+                Some(_) => {}
+                None => {
+                    self.draining_circuits.insert(circuit, (acked, now));
+                }
+            }
+        }
+        for (circuit, bytes) in stalled {
+            self.draining_circuits.remove(&circuit);
+            tracing::warn!(
+                event = "netrom.drain_abandoned",
+                circuit,
+                bytes,
+                "netrom: nothing acknowledged while closing; disconnected with data left",
+            );
+            let outs = self.node.abort(circuit, now);
+            self.on_node(outs).await;
         }
     }
 
@@ -3481,6 +3524,7 @@ mod tests {
             waiting: HashMap::new(),
             stopping: false,
             draining: HashMap::new(),
+            draining_circuits: HashMap::new(),
             credits: HashMap::new(),
             cmd_tx,
             mailbox,
@@ -7081,6 +7125,101 @@ mod tests {
         d.settle_credits();
         assert!(d.credits.is_empty());
         assert!(d.node.backlog(circuit) <= OUTPUT_ALLOWANCE, "kept for its last words, no more");
+    }
+
+    /// #28's other side: a NET/ROM circuit closing after its session is
+    /// disconnected once none of its data is acknowledged for DRAIN_STALL,
+    /// though its peer answers every try, choked, and the log says what it
+    /// held. A frame taken now and then starts the wait again; a choke that
+    /// lifts lets it drain and disconnect as usual; a peer that stops
+    /// answering ends it sooner, by the circuit's own retries. A live
+    /// session's circuit is kept as long as its peer answers.
+    #[tokio::test]
+    async fn a_closing_circuit_that_takes_nothing_is_ended() {
+        use ferrite_netrom::{Opcode, Packet, wire::CHOKE};
+        use tracing_subscriber::layer::SubscriberExt;
+        let _logs = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(crate::events::Layer),
+        );
+        let abandoned = || {
+            crate::events::snapshot()
+                .into_iter()
+                .find(|(e, _)| e == "netrom.drain_abandoned")
+                .map_or(0, |(_, c)| c.count)
+        };
+        let far = Address::parse("Q2XYZ-7").unwrap();
+        for case in ["stalled", "moving", "relieved", "silent", "live"] {
+            let live = case == "live";
+            let (mut d, mut cmds, peer) = direct(&far).await;
+            let local = d.node.call.clone();
+            d.on_frame(0, frame(&local, &far, sabm(), b"")).await;
+            d.node.add_neighbor(&far, "QXYZ");
+            let (reply, wait) = oneshot::channel();
+            let user = Address::parse("Q3DEF").unwrap();
+            d.on_cmd(Cmd::Connect { user, dest: far.clone(), reply }).await;
+            let req = heard(&peer).await.into_iter().find_map(|f| Packet::decode(&f.info)).unwrap();
+            let answer = |opcode, rx: u8, flags: u8| {
+                let payload = if opcode == Opcode::ConnectAck { vec![4] } else { vec![] };
+                let (index, id) = (req.index, req.id);
+                let (origin, dest) = (far.clone(), local.clone());
+                Packet { origin, dest, ttl: 9, index, id, tx: 3, rx, opcode, flags, payload }
+                    .encode()
+            };
+            let control = Control::I { ns: 0, nr: 1, poll: false };
+            let mut f = frame(&local, &far, control, &answer(Opcode::ConnectAck, 4, 0));
+            f.pid = Some(PID_NETROM);
+            d.on_frame(0, f).await;
+            let mut t =
+                tokio::time::timeout(Duration::from_secs(1), wait).await.unwrap().unwrap().unwrap();
+            let Chan::Circuit(circuit) = t.chan else { panic!("a circuit") };
+            t.write_bytes(&[b'X'; 3000]).await.unwrap();
+            let session = live.then_some(t);
+            pump(&mut d, &mut cmds).await;
+            d.close_drained_at(Instant::now()).await;
+            // From when the wait began, at the pump's own look.
+            let base = d.draining_circuits.get(&circuit).map_or_else(Instant::now, |e| e.1);
+            let closing = if live { vec![] } else { vec![(circuit, 3000)] };
+            assert_eq!(d.node.closing(), closing, "{case}");
+            assert_eq!(d.node.backlog(circuit), 3000, "{case}");
+            let before = abandoned();
+            let minutes = |m: u64| base + Duration::from_secs(m * 60);
+            // Each try answered, choked, taking nothing (at four minutes, a
+            // frame if moving; or the choke lifts); or never, if silent.
+            let mut took = 0u8;
+            while let Some(due) = d.node.next_deadline().filter(|due| *due < minutes(5)) {
+                let outs = d.node.tick(due);
+                d.on_node(outs).await;
+                let four = due >= minutes(4);
+                if case == "relieved" && four {
+                    while !d.node.closing().is_empty() && took < 20 {
+                        took += 1;
+                        let outs = d.node.receive(&far, &answer(Opcode::InfoAck, took, 0), due);
+                        d.on_node(outs).await;
+                    }
+                } else if case != "silent" {
+                    took = took.max(u8::from(case == "moving" && four));
+                    let outs = d.node.receive(&far, &answer(Opcode::InfoAck, took, CHOKE), due);
+                    d.on_node(outs).await;
+                }
+                d.close_drained_at(due).await;
+                if matches!(case, "stalled" | "moving" | "live") {
+                    assert!(d.node.backlog(circuit) > 0, "{case}: ended at {:?}", due - base);
+                }
+            }
+            d.close_drained_at(minutes(5)).await;
+            let open = d.node.backlog(circuit) > 0;
+            assert_eq!(open, case == "moving" || live, "{case}: at five minutes");
+            if case == "moving" {
+                assert_eq!(d.node.acked_frames(circuit), 1);
+            }
+            d.close_drained_at(minutes(10)).await;
+            let warned = abandoned() - before;
+            assert_eq!(warned, u64::from(matches!(case, "stalled" | "moving")), "{case}");
+            assert!(d.draining_circuits.is_empty(), "{case}");
+            let kept = if live { 3000 } else { 0 };
+            assert_eq!(d.node.backlog(circuit), kept, "{case}: at ten minutes");
+            drop(session);
+        }
     }
 
     /// What's kept for ended sessions is bounded all told: past
