@@ -91,6 +91,33 @@ impl Default for Params {
     }
 }
 
+impl Params {
+    /// How long a connect on a new link with these settings takes to give
+    /// up when nothing answers: the first SABM's T1 (`t1`), then each of
+    /// the `n2` retries' T1, backed off as the link backs it off. With the
+    /// defaults (4 s, 10 retries) that's 268 s; the eleventh SABM goes at
+    /// 238 s. Saturates rather than overflows.
+    pub fn setup_time(&self) -> Duration {
+        // A new link's SRT, as `Link::new` starts it.
+        let srt = self.t1 / 2;
+        // Past the 15th retry the backoff stops growing: the rest are alike.
+        let grows = self.n2.min(15);
+        let mut total = self.t1;
+        for rc in 1..=grows {
+            total = total.saturating_add(backoff(srt, rc));
+        }
+        total.saturating_add(backoff(srt, 16).saturating_mul(self.n2 - grows))
+    }
+}
+
+/// T1 after `retries` expiries in a row: 2^(RC+1) x SRT, within
+/// [`T1_MIN`] and [`T1_MAX`] (SDL "select T1 value"). The factor stops
+/// growing at 2^16, from the 15th retry on.
+fn backoff(srt: Duration, retries: u32) -> Duration {
+    let factor = 1u32 << retries.saturating_add(1).min(16);
+    srt.saturating_mul(factor).clamp(T1_MIN, T1_MAX)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Disconnected,
@@ -739,9 +766,7 @@ impl Link {
             }
             return out;
         }
-        // Back off: T1 = 2^(RC+1) x SRT (SDL "select T1 value").
-        let factor = 1u32 << (self.retries + 1).min(16);
-        self.t1v = self.srt.saturating_mul(factor).clamp(T1_MIN, T1_MAX);
+        self.t1v = backoff(self.srt, self.retries);
         self.start_t1(now);
         match self.state {
             State::AwaitingConnection => out.push(self.u(true, Unnumbered::Sabm, true)),
@@ -1359,6 +1384,43 @@ mod tests {
         // T1 backs off: 2 s, then 2^(RC+1) x SRT (SRT starts at 1 s).
         let secs: Vec<u64> = waits.iter().map(Duration::as_secs).collect();
         assert_eq!(secs, [2, 4, 8, 16]);
+    }
+
+    /// `Params::setup_time` is when an unanswered connect gives up, as the
+    /// link times it: for the defaults (268 s), a starting T1 under the
+    /// 1 s floor or over the 30 s ceiling, no retries, and one small enough
+    /// that the backoff is still under the ceiling when it stops growing.
+    #[test]
+    fn setup_time_is_when_an_unanswered_connect_gives_up() {
+        let ms = Duration::from_millis;
+        for (t1, n2) in [
+            (ms(4000), 10),
+            (ms(2500), 10),
+            (ms(100), 1),
+            (ms(45_000), 3),
+            (ms(1000), 0),
+            (Duration::from_micros(200), 20),
+        ] {
+            let p = Params { t1, n2, ..Default::default() };
+            let mut l =
+                Link::new(Address::parse("Q1ABC").unwrap(), Address::parse("Q2XYZ-7").unwrap(), p);
+            let start = Instant::now();
+            let mut sabms = frames(&l.connect(start)).len();
+            let mut at = start;
+            while let Some(d) = l.next_deadline() {
+                at = d;
+                sabms += frames(&l.tick(d)).len();
+            }
+            assert_eq!(l.state(), State::Disconnected);
+            assert_eq!(sabms, n2 as usize + 1);
+            assert_eq!(at - start, p.setup_time(), "t1 {t1:?}, n2 {n2}");
+        }
+        assert_eq!(Params::default().setup_time(), Duration::from_secs(268));
+        // Whatever it's given, quickly, and without overflowing.
+        let most = Params { n2: u32::MAX, ..Default::default() };
+        assert_eq!(most.setup_time(), Duration::from_secs(30 * u64::from(u32::MAX) - 32));
+        let most = Params { t1: Duration::MAX, n2: u32::MAX, ..Default::default() };
+        assert_eq!(most.setup_time(), Duration::MAX);
     }
 
     #[test]

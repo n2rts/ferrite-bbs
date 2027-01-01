@@ -85,8 +85,10 @@ and shows in `status`.
 An outgoing NET/ROM call waits as long as its own tries take (`[netrom]
 timeout_seconds` for each of `retries` + 1: 3 minutes with the defaults)
 and 30 s more; each try goes by the next route to the node, so a
-neighbor gone quiet holds it for one try. An outgoing AX.25 call waits up
-to two minutes.
+neighbor gone quiet holds it for one try. An outgoing AX.25 call waits as
+long as its link's tries take on its port (the `[[axip]]` port's `t1_ms`
+to start, backed off for each of `retries`: 268 s with the defaults) and
+30 s more.
 If the caller gives up, ferrite stops retrying that call and withdraws
 its unsent requests. Other circuits sharing the same link stay up. An
 answer that comes anyway, to a call given up for any reason (the caller

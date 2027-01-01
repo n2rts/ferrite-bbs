@@ -77,15 +77,30 @@ pub struct NodeHandle {
     /// How long [`connect`](Self::connect) waits at most: the call's own
     /// tries and a margin ([`connect_wait`]).
     connect_wait: Duration,
+    /// How long [`connect_ax25`](Self::connect_ax25) waits at most on each
+    /// port, by name: its link's tries and a margin ([`ax25_wait`]).
+    ax25_waits: Arc<[(String, Duration)]>,
 }
 
+/// What a caller waits past a call's own tries: the call's answer, its
+/// refusal, or its tries running out decides, and the wait covers only a
+/// node that never says.
+const CONNECT_MARGIN: Duration = Duration::from_secs(30);
+
 /// How long a NET/ROM call is waited for: as long as its own tries take
-/// (`timeout` for each of `retries + 1`), and 30 s more, so its answer, or
-/// its tries running out, decides. A shorter wait would cut off the last
-/// tries, the ones that go once the far end, too, has given up a route
-/// gone quiet (#27); this only covers a node that never says.
+/// (`timeout` for each of `retries + 1`), and [`CONNECT_MARGIN`] more. A
+/// shorter wait would cut off the last tries, the ones that go once the
+/// far end, too, has given up a route gone quiet (#27).
 pub(crate) fn connect_wait(timeout: Duration, retries: u32) -> Duration {
-    timeout.saturating_mul(retries.saturating_add(1)).saturating_add(Duration::from_secs(30))
+    timeout.saturating_mul(retries.saturating_add(1)).saturating_add(CONNECT_MARGIN)
+}
+
+/// How long a direct AX.25 call on a port with `params` is waited for: as
+/// long as its link's tries take to give up ([`LinkParams::setup_time`]:
+/// 268 s with the defaults), and [`CONNECT_MARGIN`] more. A flat two
+/// minutes cut off the defaults' last four SABMs of eleven.
+pub(crate) fn ax25_wait(params: &LinkParams) -> Duration {
+    params.setup_time().saturating_add(CONNECT_MARGIN)
 }
 
 impl NodeHandle {
@@ -105,7 +120,8 @@ impl NodeHandle {
     }
 
     /// Opens a direct AX.25 connection from `local` to `dest` on the port
-    /// named `port`, waiting up to two minutes for it.
+    /// named `port`, waiting for it to connect, or be refused, or for its
+    /// link's tries to run out.
     pub async fn connect_ax25(
         &self,
         local: Address,
@@ -113,16 +129,27 @@ impl NodeHandle {
         dest: Address,
     ) -> io::Result<RadioTerminal> {
         let (reply, wait) = oneshot::channel();
+        let most = self.ax25_wait_on(port);
         let port = port.to_string();
         self.cmd
             .send(Cmd::ConnectAx25 { local, port, dest, reply })
             .await
             .map_err(|_| io::Error::other("node stopped"))?;
-        match tokio::time::timeout(Duration::from_secs(120), wait).await {
+        match tokio::time::timeout(most, wait).await {
             Ok(Ok(Ok(t))) => Ok(t),
             Ok(Ok(Err(e))) => Err(io::Error::other(e)),
             _ => Err(io::Error::new(io::ErrorKind::TimedOut, "link didn't connect")),
         }
+    }
+
+    /// How long a direct call on `port` is waited for ([`ax25_wait`]). A
+    /// port that isn't there is refused at once; it's given the longest.
+    fn ax25_wait_on(&self, port: &str) -> Duration {
+        let waits = self.ax25_waits.iter();
+        let named = waits.clone().find(|(p, _)| p.eq_ignore_ascii_case(port));
+        named
+            .or_else(|| waits.max_by_key(|(_, w)| *w))
+            .map_or_else(|| ax25_wait(&LinkParams::default()), |(_, w)| *w)
     }
 }
 
@@ -153,7 +180,12 @@ impl FarEnd {
 pub(crate) fn fake_node(call: Address) -> (NodeHandle, mpsc::UnboundedReceiver<FarEnd>) {
     let (cmd, mut cmds) = mpsc::channel(32);
     let (ends_tx, ends) = mpsc::unbounded_channel();
-    let handle = NodeHandle { cmd: cmd.clone(), call, connect_wait: Duration::from_secs(120) };
+    let handle = NodeHandle {
+        cmd: cmd.clone(),
+        call,
+        connect_wait: Duration::from_secs(120),
+        ax25_waits: Arc::from([]),
+    };
     tokio::spawn(async move {
         let mut open: HashMap<u64, (mpsc::UnboundedSender<Vec<u8>>, Arc<Semaphore>)> =
             HashMap::new();
@@ -1270,14 +1302,7 @@ async fn start_with(
         });
         driver.port_names.push(p.name.clone());
         driver.port_of.insert(neighbor.clone(), idx);
-        driver.port_params.push(LinkParams {
-            window: p.maxframe.clamp(1, 7),
-            paclen: p.paclen.max(32),
-            t1: Duration::from_millis(p.t1_ms.max(100)),
-            n2: p.retries.max(1),
-            t2: Duration::from_millis(p.t2_ms),
-            t3: Duration::from_secs(p.t3_s.max(10)),
-        });
+        driver.port_params.push(link_params(p));
         let alias = p.neighbor_alias.clone().unwrap_or_default();
         driver.node.add_neighbor(&neighbor, &alias);
         // Nowhere to send yet: down, so it isn't offered as a way to
@@ -1366,6 +1391,8 @@ async fn start_with(
     let (bc_tx, bc_rx) = mpsc::channel(4);
     registry.set_broadcast(bc_tx);
     let published = Published { registry, mailbox: driver.mailbox.clone() };
+    let ax25_waits: Arc<[(String, Duration)]> =
+        driver.port_names.iter().cloned().zip(driver.port_params.iter().map(ax25_wait)).collect();
     let radio = Box::pin(supervise(
         driver.run(cmd_rx, frame_rx, bc_rx, resolved_rx, every, stop.clone()),
         readers,
@@ -1374,7 +1401,19 @@ async fn start_with(
     ));
     let connect_wait =
         connect_wait(Duration::from_secs(nr.timeout_seconds.max(1)), nr.retries.max(1));
-    Some((NodeHandle { cmd: cmd_tx, call, connect_wait }, radio))
+    Some((NodeHandle { cmd: cmd_tx, call, connect_wait, ax25_waits }, radio))
+}
+
+/// The link settings of an `[[axip]]` port, within what the link takes.
+fn link_params(p: &Axip) -> LinkParams {
+    LinkParams {
+        window: p.maxframe.clamp(1, 7),
+        paclen: p.paclen.max(32),
+        t1: Duration::from_millis(p.t1_ms.max(100)),
+        n2: p.retries.max(1),
+        t2: Duration::from_millis(p.t2_ms),
+        t3: Duration::from_secs(p.t3_s.max(10)),
+    }
 }
 
 /// What the radio has published for `status`, the web, and the BBS's
@@ -3204,6 +3243,95 @@ mod tests {
         assert!(wait > s(cfg.timeout_seconds * u64::from(cfg.retries)), "{wait:?}");
     }
 
+    /// A direct AX.25 call is waited for as long as its port's link tries,
+    /// and a margin: 298 s with the defaults, whose eleventh SABM goes at
+    /// 238 s, past the two minutes it was once given. Each port by its own
+    /// settings, and whatever they are, without overflowing.
+    #[test]
+    fn a_direct_call_is_waited_for_through_all_its_link_tries() {
+        let port: Axip =
+            toml::from_str("name = 'A'\nkind = 'udp'\npeer = '127.0.0.1:1'\nneighbor = 'Q2XYZ-7'")
+                .unwrap();
+        let params = link_params(&port);
+        assert_eq!(ax25_wait(&params), Duration::from_secs(298));
+        let quick = LinkParams { t1: Duration::from_millis(2500), ..params };
+        assert_eq!(ax25_wait(&quick), Duration::from_millis(277_500));
+        let most = LinkParams { t1: Duration::MAX, n2: u32::MAX, ..params };
+        assert_eq!(ax25_wait(&most), Duration::MAX);
+    }
+
+    /// `connect_ax25` waits as long as the port it's asked for says (by
+    /// name, in any case), and for a port that isn't there, the longest.
+    /// Here nothing ever answers.
+    #[tokio::test]
+    async fn a_direct_call_waits_by_its_port() {
+        let (cmd, mut cmds) = mpsc::channel(8);
+        let held = tokio::spawn(async move {
+            let mut kept = Vec::new();
+            while let Some(c) = cmds.recv().await {
+                kept.push(c);
+            }
+            kept.len()
+        });
+        let waits = [
+            ("FAST".to_string(), Duration::from_millis(50)),
+            ("SLOW".to_string(), Duration::from_secs(60)),
+        ];
+        let h = NodeHandle {
+            cmd,
+            call: Address::parse("Q1ABC-7").unwrap(),
+            connect_wait: Duration::from_secs(120),
+            ax25_waits: Arc::from(waits),
+        };
+        let (local, far) = (Address::parse("Q1ABC").unwrap(), Address::parse("Q2XYZ").unwrap());
+        let call = |port: &'static str| h.connect_ax25(local.clone(), port, far.clone());
+        let fast = tokio::time::timeout(Duration::from_secs(10), call("fast")).await;
+        let Ok(Err(e)) = fast else { panic!("not given up by its port's wait") };
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        for port in ["SLOW", "nope"] {
+            let wait = tokio::time::timeout(Duration::from_millis(300), call(port)).await;
+            assert!(wait.is_err(), "{port} not waited for");
+        }
+        assert_eq!(h.ax25_wait_on("nope"), Duration::from_secs(60));
+        let none = NodeHandle { ax25_waits: Arc::from([]), ..h.clone() };
+        assert_eq!(none.ax25_wait_on("FAST"), ax25_wait(&LinkParams::default()));
+        drop((h, none));
+        assert_eq!(held.await.unwrap(), 3, "each asked for once");
+    }
+
+    /// A started node waits on each of its ports by that port's settings.
+    #[tokio::test]
+    async fn a_started_node_waits_by_each_ports_settings() {
+        let (d, _cmds) = driver();
+        let cfg: NetRom = toml::from_str("call = 'Q1ABC-7'\nalias = 'QABC'").unwrap();
+        let mut ports: Vec<Axip> = Vec::new();
+        let mut peers = Vec::new();
+        for (name, neighbor, more) in
+            [("TO-Q2XYZ", "Q2XYZ-7", ""), ("TO-Q3DEF", "Q3DEF-7", "t1_ms = 2500\nretries = 12")]
+        {
+            let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let at = peer.local_addr().unwrap();
+            let port = format!("name = '{name}'\nkind = 'udp'\npeer = '{at}'\n");
+            let port = format!("{port}bind = '127.0.0.1:0'\nneighbor = '{neighbor}'\n{more}");
+            ports.push(toml::from_str(&port).unwrap());
+            peers.push(peer);
+        }
+        let resolver: Resolver =
+            Arc::new(|_, _| Box::pin(async { Err(io::Error::other("no lookups in tests")) }));
+        let (stop, rx) = watch::channel(false);
+        let (handle, radio) =
+            start_with(resolver, &cfg, &ports, None, d.mailbox, d.fwd, d.registry, rx)
+                .await
+                .unwrap();
+        let radio = tokio::spawn(radio);
+        for p in &ports {
+            assert_eq!(handle.ax25_wait_on(&p.name), ax25_wait(&link_params(p)), "{}", p.name);
+        }
+        assert_ne!(handle.ax25_wait_on("TO-Q2XYZ"), handle.ax25_wait_on("TO-Q3DEF"));
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), radio).await.unwrap().unwrap();
+    }
+
     /// A terminal for circuit 7 (generation 1) with `parts` already
     /// received, and the command queue (of `slots`) it writes to.
     fn terminal(parts: &[&[u8]], slots: usize) -> (RadioTerminal, mpsc::Receiver<Cmd>) {
@@ -4772,6 +4900,65 @@ mod tests {
             [Control::S { kind: ferrite_ax25::Supervisory::Rr, nr: 1, pf: true }],
             "an idle poll, not a SABM"
         );
+    }
+
+    /// A direct call's last SABM, past the two minutes it was once given,
+    /// is answered inside its caller's wait, and its UA connects it; on
+    /// each port by that port's own settings. A DM refuses a call at once.
+    #[tokio::test]
+    async fn a_direct_calls_last_try_is_still_waited_for() {
+        let bbs = Address::parse("Q1ABC").unwrap();
+        let (mut d, _cmds) = driver();
+        let peers = two_ports(&mut d).await;
+        let slow = LinkParams { t1: Duration::from_millis(2500), n2: 12, ..Default::default() };
+        d.port_params = vec![LinkParams::default(), slow];
+        let ua = Control::U { kind: Unnumbered::Ua, pf: true };
+        for (idx, (port, far)) in [("FIRST", "Q2XYZ"), ("second", "Q3DEF")].into_iter().enumerate()
+        {
+            let far = Address::parse(far).unwrap();
+            let key = (bbs.clone(), far.clone());
+            let params = d.params_on(idx);
+            let (reply, mut wait) = oneshot::channel();
+            let start = Instant::now();
+            d.open_link(bbs.clone(), port, far.clone(), reply, start).await;
+            let mut last = start;
+            for _ in 0..params.n2 {
+                let due = d.links[&key].next_deadline().expect("a retry");
+                let evs = d.links.get_mut(&key).unwrap().tick(due);
+                d.on_link_events(&key, evs).await;
+                last = due;
+            }
+            let sabms = heard(&peers[idx]).await.iter().filter(|f| is(Unnumbered::Sabm)(f)).count();
+            assert_eq!(sabms, params.n2 as usize + 1, "{port}: every try, on its own port");
+            let at = last - start;
+            assert!(at > Duration::from_secs(120), "{port}: last try at {at:?}");
+            assert!(at < ax25_wait(&params), "{port}: {at:?}");
+            assert!(wait.try_recv().is_err(), "{port}: not before it's answered");
+            d.on_frame(idx, frame(&bbs, &far, ua, b"")).await;
+            assert!(wait.try_recv().expect("answered").is_ok(), "{port}: connected");
+        }
+        let far = Address::parse("Q4GHI").unwrap();
+        let (reply, mut wait) = oneshot::channel();
+        d.open_link(bbs.clone(), "FIRST", far.clone(), reply, Instant::now()).await;
+        let dm = Control::U { kind: Unnumbered::Dm, pf: true };
+        d.on_frame(0, frame(&bbs, &far, dm, b"")).await;
+        let refused = wait.try_recv().expect("answered at once");
+        assert_eq!(refused.err().as_deref(), Some("connection refused"));
+        // Nothing answers: the link gives up, and says so, inside the wait.
+        let far = Address::parse("Q5JKL").unwrap();
+        let key = (bbs.clone(), far.clone());
+        let (reply, mut wait) = oneshot::channel();
+        let start = Instant::now();
+        d.open_link(bbs.clone(), "SECOND", far.clone(), reply, start).await;
+        let mut at = start;
+        while let Some(due) = d.links.get(&key).and_then(Link::next_deadline) {
+            let evs = d.links.get_mut(&key).unwrap().tick(due);
+            d.on_link_events(&key, evs).await;
+            at = due;
+        }
+        assert_eq!(wait.try_recv().expect("told").err().as_deref(), Some("no answer"));
+        assert_eq!(at - start, slow.setup_time());
+        assert!(at - start < ax25_wait(&slow));
     }
 
     /// Connections out that can't be made: no such port, and a neighbor on
