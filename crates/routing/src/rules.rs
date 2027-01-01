@@ -162,6 +162,14 @@ pub struct Partner {
     /// Hours when forwarding runs, `HH-HH` (inclusive), in UTC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hours: Option<String>,
+    /// Call this partner every so many minutes within its hours, whether or
+    /// not anything is queued for it, so it gets its turn to send what it
+    /// has for this station: for a partner that doesn't call in itself.
+    /// Counted from the latest session with it either way (called or
+    /// calling in, connected or not), and looked at each forwarding round,
+    /// so no more often than those. Off when not set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_minutes: Option<u64>,
     /// How to connect: `netrom Q2XYZ-7`, `ax25 PORT Q2XYZ` (straight over
     /// AX.25 on an `[[axip]]` port), `telnet host:port`, or `tcp host:port`
     /// (a plain TCP connection, binary-clean, so B1 can run over it: LinBPQ's
@@ -401,6 +409,12 @@ impl Routes {
             {
                 return Err(format!("[[partner]] {}: hours {h:?} should look like 00-23", p.call));
             }
+            if p.poll_minutes == Some(0) {
+                return Err(format!(
+                    "[[partner]] {}: poll_minutes must be at least 1 (leave it out not to poll)",
+                    p.call
+                ));
+            }
         }
         Ok(())
     }
@@ -466,6 +480,14 @@ mod tests {
 
         let e = Routes::parse("r.toml", "[[partner]]\ncall = \"QNODE\"\n").unwrap_err();
         assert!(e.to_string().contains("valid callsign"), "{e}");
+
+        let partner = |extra: &str| format!("[[partner]]\ncall = \"Q2XYZ\"\n{extra}");
+        let e = Routes::parse("r.toml", &partner("poll_minutes = 0\n")).unwrap_err();
+        assert!(e.to_string().contains("Q2XYZ: poll_minutes must be at least 1"), "{e}");
+        let r = Routes::parse("r.toml", &partner("poll_minutes = 120\n")).unwrap();
+        assert_eq!(r.partner[0].poll_minutes, Some(120));
+        let r = Routes::parse("r.toml", &partner("")).unwrap();
+        assert_eq!(r.partner[0].poll_minutes, None, "off unless set");
     }
 
     #[test]

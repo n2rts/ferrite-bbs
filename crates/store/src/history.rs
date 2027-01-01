@@ -297,6 +297,16 @@ impl Store {
             .transpose()
     }
 
+    /// When the latest session with `partner` began, either way, however it
+    /// went or is going (`None` if there's none): when it last had a turn.
+    pub fn last_session_started(&self, partner: &str) -> Result<Option<i64>> {
+        Ok(self.conn.query_row(
+            "SELECT MAX(started_at) FROM forward_sessions WHERE partner = ?1",
+            params![partner.to_ascii_uppercase()],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Each partner's sessions summed up: the latest, the latest that ended
     /// well, the latest contact, and the failures since. Sessions go in the
     /// order they ended (one not ended, at its start), then by id, since a
@@ -500,5 +510,25 @@ mod tests {
         assert_eq!(crossed(failed, ok, 120), ("call", failed, Some(120), 1));
         assert_eq!(crossed(failed, ok, 130), ("answer", ok, Some(130), 0));
         assert_eq!(crossed(ok, ok, 120).2, Some(130), "the success that ended last");
+    }
+
+    /// The latest start, either way and however it went, still running
+    /// or not, each partner apart.
+    #[test]
+    fn a_partners_last_session_is_the_one_that_began_last() {
+        let s = Store::open_in_memory().unwrap();
+        assert_eq!(s.last_session_started("Q2XYZ").unwrap(), None, "none yet");
+        let call = s.session_started("Q2XYZ", Direction::Call, "", false, 100).unwrap();
+        s.session_ended(call, &end(Outcome::Failed, 110, 0)).unwrap();
+        assert_eq!(s.last_session_started("q2xyz").unwrap(), Some(100), "a failed call counts");
+        let answer = s.session_started("Q2XYZ", Direction::Answer, "telnet", false, 200).unwrap();
+        assert_eq!(s.last_session_started("Q2XYZ").unwrap(), Some(200), "running, answered");
+        // Begun before the answer, ended after it: the answer began last.
+        let long = s.session_started("Q2XYZ", Direction::Call, "", false, 150).unwrap();
+        s.session_ended(long, &end(Outcome::Ok, 300, 1)).unwrap();
+        s.session_ended(answer, &end(Outcome::Ok, 250, 0)).unwrap();
+        assert_eq!(s.last_session_started("Q2XYZ").unwrap(), Some(200));
+        s.session_started("Q3DEF", Direction::Call, "", false, 900).unwrap();
+        assert_eq!(s.last_session_started("Q2XYZ").unwrap(), Some(200), "another's isn't");
     }
 }

@@ -129,6 +129,28 @@ fn check_config_says_how_each_partner_is_reached() {
     // Not a form the scheduler knows.
     let (_, err) = write("", "[[partner]]\ncall = 'Q2XYZ'\nconnect = 'telnet a b c'\n");
     assert!(err.contains("isn't understood"), "{err}");
+
+    // Polled (#20): said, or a warning if it can't be called, or if it's
+    // polled more often than the rounds come.
+    let named = "secrets_file = 'secrets.toml'\n";
+    let polled = "[[partner]]\ncall = 'Q2XYZ'\nconnect = 'telnet 192.0.2.5 2323'\n\
+                  poll_minutes = 120\n";
+    let (out, err) = write(named, polled);
+    assert!(out.contains("partner   Q2XYZ: telnet to 192.0.2.5:2323\n"), "{out}");
+    assert!(out.contains("\n            polled every 120 minutes, mail or not\n"), "{out}");
+    assert!(!err.contains("warning"), "{err}");
+    let (_, err) = write(&format!("{named}[forward]\ninterval_minutes = 180\n"), polled);
+    assert!(
+        err.contains(
+            "warning: partner Q2XYZ: poll_minutes = 120 is less than [forward] \
+             interval_minutes = 180: partners are looked at once a round, so it's polled \
+             every 180 minutes"
+        ),
+        "{err}"
+    );
+    let (out, err) = write(named, "[[partner]]\ncall = 'Q3DEF'\npoll_minutes = 60\n");
+    assert!(err.contains("warning: partner Q3DEF: poll_minutes does nothing"), "{err}");
+    assert!(!out.contains("polled"), "{out}");
 }
 
 /// A lost phone: the operator removes an account's one-time codes, and

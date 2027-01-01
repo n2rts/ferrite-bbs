@@ -553,6 +553,28 @@ fn check_config(config_path: PathBuf, database: bool) -> anyhow::Result<ExitCode
                         for problem in ways.iter().filter_map(|w| w.as_ref().err()) {
                             eprintln!("warning: partner {}: {problem}", p.call);
                         }
+                        // Polled (#20): looked at each round, so no more
+                        // often than those come.
+                        if let Some(m) = p.poll_minutes {
+                            let round = loaded.config.forward.interval_minutes.max(1);
+                            if ways.iter().any(Result::is_ok) {
+                                say!("            polled every {m} minutes, mail or not");
+                            } else {
+                                eprintln!(
+                                    "warning: partner {}: poll_minutes does nothing: \
+                                     it can't be called",
+                                    p.call
+                                );
+                            }
+                            if m < round {
+                                eprintln!(
+                                    "warning: partner {}: poll_minutes = {m} is less than \
+                                     [forward] interval_minutes = {round}: partners are looked \
+                                     at once a round, so it's polled every {round} minutes",
+                                    p.call
+                                );
+                            }
+                        }
                         for unsent in ferrite_daemon::forward::unsent_lines(p) {
                             eprintln!("warning: partner {}: {unsent}", p.call);
                         }

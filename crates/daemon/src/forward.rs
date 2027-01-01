@@ -139,8 +139,11 @@ pub async fn scheduler(
     mut stop: watch::Receiver<bool>,
 ) {
     let Scheduler { fwd, node, settings, registry, isolated } = sched;
-    // A short delay first, so startup finishes before the first call.
-    let mut next = tokio::time::Instant::now() + Duration::from_secs(30);
+    // A short delay first, so startup finishes before the first call: 30
+    // seconds, or a round if that's sooner (only in tests: a configured
+    // round is a minute at least).
+    let first = Duration::from_secs(30).min(settings.get().interval);
+    let mut next = tokio::time::Instant::now() + first;
     let mut trouble = ferrite_core::trouble::Trouble::new(Duration::from_secs(600));
     // Each partner's call runs on its own, at most `max_sessions` at once.
     let slots = Arc::new(Slots::default());
@@ -219,13 +222,20 @@ pub async fn scheduler(
                 );
                 continue;
             }
-            if !forced && let Err(why) = due(&fwd.store, p).await {
-                tracing::debug!(
-                    event = "forwarding.not_calling", partner = %call, reason = %why,
-                    "forwarding: not calling",
-                );
-                continue;
-            }
+            let why = if forced {
+                None
+            } else {
+                match due(&fwd.store, p, jiff::Timestamp::now()).await {
+                    Ok(why) => Some(why),
+                    Err(why) => {
+                        tracing::debug!(
+                            event = "forwarding.not_calling", partner = %call, reason = %why,
+                            "forwarding: not calling",
+                        );
+                        continue;
+                    }
+                }
+            };
             lock(&calling).insert(call.clone());
             let call_one = CallOne {
                 fwd: fwd.clone(),
@@ -236,6 +246,7 @@ pub async fn scheduler(
                 calling: calling.clone(),
                 partner: p.clone(),
                 logins: round.clone(),
+                poll: why == Some(Why::Poll),
             };
             calls.spawn(call_one.run());
         }
@@ -255,6 +266,8 @@ struct CallOne {
     partner: Partner,
     /// The round's settings, for this partner's login (F112).
     logins: Arc<crate::reload::ForwardSettings>,
+    /// Called with nothing queued, for its turn to send ([`Why::Poll`]).
+    poll: bool,
 }
 
 impl CallOne {
@@ -277,6 +290,14 @@ impl CallOne {
                 // The session's span covers the time limit and the summary
                 // too, so they're logged with its session number.
                 let session_span = ferrite_fwd::session_span(&call, "call");
+                if self.poll {
+                    session_span.in_scope(|| {
+                        tracing::info!(
+                            event = "forwarding.polling", partner = %call,
+                            "forwarding: polling: nothing queued; calling for its turn to send",
+                        );
+                    });
+                }
                 let recording = crate::history::begin(
                     &self.fwd.store,
                     &call,
@@ -611,22 +632,58 @@ async fn run_link(
     }
 }
 
-/// Why not to call now, if so.
-async fn due(store: &StoreHandle, p: &Partner) -> Result<(), String> {
+/// Why a round calls a partner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Why {
+    /// Something is queued for it.
+    Queued,
+    /// Nothing is, but its `poll_minutes` have gone by since its latest
+    /// session: its turn to send (#20).
+    Poll,
+}
+
+/// The slack a poll has: a round's call begins a little after the round
+/// does, so without it a partner polled every so many rounds' worth of
+/// minutes would be called a round late each time.
+const POLL_GRACE_SECS: i64 = 60;
+
+/// Whether a round at `now` calls `p`, and why; or why not.
+async fn due(store: &StoreHandle, p: &Partner, now: jiff::Timestamp) -> Result<Why, String> {
     if let Some(h) = &p.hours
         && let Some(window) = ferrite_routing::rules::parse_hours(h)
     {
-        let hour = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::UTC).hour() as u8;
+        let hour = now.to_zoned_datetime(jiff::tz::TimeZone::UTC).hour() as u8;
         if !ferrite_routing::rules::in_hours(window, hour) {
             return Err(format!("outside hours {h}"));
         }
     }
     let call = p.call.to_uppercase();
-    match store.read(move |s| s.has_queued(&call)).await {
-        Ok(Ok(true)) => Ok(()),
-        Ok(Ok(false)) => Err("nothing queued".into()),
-        _ => Err("store unavailable".into()),
+    // One that waits to be called isn't polled.
+    let polled = p.poll_minutes.is_some() && p.connects().next().is_some();
+    let read = store
+        .read(move |s| {
+            if s.has_queued(&call)? {
+                return Ok((true, None));
+            }
+            let last = if polled { s.last_session_started(&call)? } else { None };
+            Ok::<_, ferrite_store::StoreError>((false, last))
+        })
+        .await;
+    let Ok(Ok((queued, last))) = read else { return Err("store unavailable".into()) };
+    match p.poll_minutes {
+        _ if queued => Ok(Why::Queued),
+        Some(minutes) if polled && poll_due(minutes, last, now.as_second()) => Ok(Why::Poll),
+        Some(_) if polled => Err("nothing queued, and not due to poll".into()),
+        _ => Err("nothing queued".into()),
     }
+}
+
+/// Whether a partner polled every `minutes` is due at `now` (Unix
+/// seconds), its latest session having begun at `last` (if it has had
+/// one), allowing [`POLL_GRACE_SECS`].
+fn poll_due(minutes: u64, last: Option<i64>, now: i64) -> bool {
+    let every = i64::try_from(minutes.saturating_mul(60)).unwrap_or(i64::MAX);
+    last.is_none_or(|t| now.saturating_sub(t).saturating_add(POLL_GRACE_SECS) >= every)
 }
 
 /// `ax25 PORT CALL`: the partner's BBS, straight over AX.25 on one of the
@@ -1230,6 +1287,152 @@ mod tests {
     async fn history(fwd: &super::Forwarder, call: &str) -> Vec<ferrite_store::SessionRecord> {
         let f = ferrite_store::SessionFilter { partner: Some(call.into()), ..Default::default() };
         fwd.store.read(move |s| s.sessions(&f, 0, 10)).await.unwrap().unwrap().0
+    }
+
+    /// #20: a poll falls due its minutes after the latest session began,
+    /// less a minute's grace for the time a round's call takes to begin.
+    #[test]
+    fn a_poll_is_due_its_minutes_after_the_latest_session() {
+        use super::poll_due;
+        let now = 1_000_000;
+        assert!(poll_due(60, None, now), "none yet");
+        assert!(poll_due(60, Some(now - 7200), now));
+        assert!(poll_due(60, Some(now - 3600), now));
+        assert!(poll_due(60, Some(now - 3540), now), "a minute's grace");
+        assert!(!poll_due(60, Some(now - 3539), now));
+        assert!(!poll_due(60, Some(now + 10), now), "the clock went back");
+        assert!(!poll_due(u64::MAX, Some(0), now), "no overflow");
+    }
+
+    /// #20: whether a round calls a partner: within its hours, for mail
+    /// queued, or with nothing queued once its `poll_minutes` have gone by
+    /// since its latest session either way.
+    #[tokio::test]
+    async fn a_round_calls_for_mail_queued_or_a_poll_due() {
+        use super::{Why, due};
+        use ferrite_store::Direction;
+        let fwd = forwarder("Q1ABC", &[("Q3DEF", "telnet 192.0.2.1:23")]);
+        let mut p = fwd.routes.get().partner[0].clone();
+        let noon: jiff::Timestamp = "2027-01-01T12:00:00Z".parse().unwrap();
+        let began = |direction, minutes_ago: i64| {
+            let store = fwd.store.clone();
+            let at = noon.as_second() - minutes_ago * 60;
+            async move {
+                store
+                    .call(move |s| s.session_started("Q3DEF", direction, "", false, at))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+        };
+        assert_eq!(due(&fwd.store, &p, noon).await, Err("nothing queued".into()));
+        p.poll_minutes = Some(60);
+        assert_eq!(due(&fwd.store, &p, noon).await, Ok(Why::Poll), "never had a session");
+        let waits = super::Partner { connect: vec![], ..p.clone() };
+        let not_polled = Err("nothing queued".into());
+        assert_eq!(due(&fwd.store, &waits, noon).await, not_polled, "it waits to be called");
+        began(Direction::Call, 61).await;
+        assert_eq!(due(&fwd.store, &p, noon).await, Ok(Why::Poll));
+        p.hours = Some("00-06".into());
+        assert_eq!(due(&fwd.store, &p, noon).await, Err("outside hours 00-06".into()));
+        p.hours = Some("10-13".into());
+        assert_eq!(due(&fwd.store, &p, noon).await, Ok(Why::Poll));
+        // It called in since: it has had its turn.
+        began(Direction::Answer, 30).await;
+        let not_yet = Err("nothing queued, and not due to poll".into());
+        assert_eq!(due(&fwd.store, &p, noon).await, not_yet);
+        post_tech(&fwd, b"For Q3DEF.\r\n").await;
+        assert_eq!(due(&fwd.store, &p, noon).await, Ok(Why::Queued));
+        p.hours = Some("00-06".into());
+        assert_eq!(due(&fwd.store, &p, noon).await, Err("outside hours 00-06".into()));
+    }
+
+    /// #20 through the scheduler: a partner with `poll_minutes` and nothing
+    /// queued for it is called at a round, and what it has for us comes;
+    /// the rounds after find its session too recent, and don't call again.
+    /// One without it isn't called at all.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_polled_partner_is_called_with_nothing_queued_for_it() {
+        assert_eq!(calls_in_rounds(Some(60)).await, 1);
+        assert_eq!(calls_in_rounds(None).await, 0);
+    }
+
+    /// Runs the scheduler for 1.5 seconds of rounds 100 ms apart, with Q3DEF
+    /// (polled every `poll` minutes, if at all) holding a bulletin for us
+    /// and nothing queued for it; how many times it was called, once what
+    /// each call did has been checked.
+    async fn calls_in_rounds(poll: Option<u64>) -> usize {
+        use ferrite_mailbox::Terminal;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let far = Arc::new(forwarder("Q3DEF", &[("Q1ABC", "telnet 192.0.2.1:23")]));
+        post_tech(&far, b"Waiting at the partner.\r\n").await;
+        let called = Arc::new(AtomicUsize::new(0));
+        let partner = {
+            let (far, called) = (far.clone(), called.clone());
+            tokio::spawn(async move {
+                loop {
+                    let (s, _) = listener.accept().await.unwrap();
+                    called.fetch_add(1, Ordering::SeqCst);
+                    let mut t = super::TelnetTerminal::new(s, "far");
+                    t.write_text("login: ").await.unwrap();
+                    t.read_line().await.unwrap();
+                    t.write_text("Password: ").await.unwrap();
+                    t.read_line().await.unwrap();
+                    t.write_text(&format!("{}\n>\n", ferrite_fwd::sid::ours())).await.unwrap();
+                    let sid = super::Sid::parse(&t.read_line().await.unwrap().unwrap()).unwrap();
+                    far.answer(&mut t, "Q1ABC", &sid).await.unwrap();
+                }
+            })
+        };
+
+        let near = Arc::new(forwarder("Q1ABC", &[("Q3DEF", "telnet 192.0.2.1:23")]));
+        let config: ferrite_config::Config =
+            toml::from_str("[station]\ncallsign = 'Q1ABC'").unwrap();
+        let registry = Arc::new(crate::registry::Registry::new("t".into(), &config));
+        registry.set_forward_sessions(near.sessions.clone());
+        let mut partners = near.routes.get().partner.clone();
+        partners[0].connect = vec![format!("telnet {addr}")];
+        partners[0].poll_minutes = poll;
+        let login =
+            ferrite_config::ForwardLogin { login: "Q1ABC".into(), password: Some("pw".into()) };
+        let settings = crate::reload::ForwardSettings {
+            generation: 0,
+            partners,
+            logins: [("Q3DEF".to_string(), login)].into(),
+            interval: std::time::Duration::from_millis(100),
+            max_sessions: 1,
+            session_limit: std::time::Duration::from_secs(60),
+            source: None,
+        };
+        let sched = super::Scheduler {
+            fwd: near.clone(),
+            node: None,
+            settings: super::Live::new(settings),
+            registry: registry.clone(),
+            isolated: false,
+        };
+        let (_kick, kicks) = tokio::sync::mpsc::channel(4);
+        let (stop, stopping) = tokio::sync::watch::channel(false);
+        let running = tokio::spawn(super::scheduler(sched, kicks, stopping));
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        stop.send(true).unwrap();
+        running.await.unwrap();
+        partner.abort();
+
+        let rows = history(&near, "Q3DEF").await;
+        let calls = called.load(Ordering::SeqCst);
+        assert_eq!(rows.len(), calls, "each call recorded: {rows:?}");
+        if calls > 0 {
+            // A session with nothing to send isn't a failure.
+            assert_eq!((rows[0].outcome, rows[0].counts.sent), (ferrite_store::Outcome::Ok, 0));
+            assert_eq!(rows[0].counts.received, 1);
+            let stored = first_in_tech(&near).await;
+            assert!(String::from_utf8_lossy(&stored).contains("Waiting at the partner."));
+        }
+        calls
     }
 
     /// A silent partner (Q2XYZ, listed first) and a working one (Q3DEF),

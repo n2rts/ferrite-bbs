@@ -201,6 +201,19 @@ in while ferrite is calling it (the calls cross), the incoming session is
 answered, but only takes the partner's mail: ferrite's own call offers
 ferrite's, and owns what it has offered (`forwarding.crossed_call`).
 
+Each forwarding round (`[forward] interval_minutes`), ferrite calls the
+partners that have mail queued, within their `hours`. A partner that has
+mail for this station but never calls in would otherwise wait until mail
+goes its way. Give it `poll_minutes` in `routes.toml`, and it's also called
+with nothing queued once that long has gone by since its latest session,
+called or calling in, connected or not (`forwarding.polling`); not one
+with no connect line, which waits to be called. The check
+is made at each round, so the calls come at the first round after, and
+never more often than the rounds; `check-config` says so, with a warning
+if `poll_minutes` is less than `interval_minutes`. A session with nothing
+to move is recorded like any other, and ends well. A reload takes a
+change at the next round.
+
 **TLS.** If you use `[tls]`, the daemon can't read `/etc/letsencrypt/live`.
 Have certbot copy the files to it on each renewal, with a deploy hook in
 `/etc/letsencrypt/renewal-hooks/deploy/ferrite-bbs`:
@@ -643,8 +656,9 @@ CRITICAL; one this user may not ask is UNKNOWN (the check is set up wrong).
 | `restart` | a configuration change that waits for a restart | warning when there is one |
 
 `--warn` and `--crit` change a mode's thresholds. ferrite calls a partner
-only when mail is waiting for it, so a last session hours ago is normal;
-`partners` watches the waiting mail instead. Queue counts and held mail are
+only when mail is waiting for it (or every `poll_minutes`, where a partner
+has it), so a last session hours ago is normal; `partners` watches the
+waiting mail instead. Queue counts and held mail are
 read each forwarding round (`[forward] interval_minutes`), so they can be
 that far behind. An idle AXIP link shows
 `disconnected` in `status`, so `links` goes by when the neighbor was last

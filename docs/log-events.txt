@@ -113,6 +113,7 @@ forwarding.offer_not_understood
 forwarding.offered
 forwarding.offered_to_us
 forwarding.offers_released
+forwarding.polling
 forwarding.queue_counts_readable
 forwarding.queue_counts_unreadable
 forwarding.received
