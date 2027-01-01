@@ -248,6 +248,21 @@ pub(crate) async fn test_radio(
     fwd: Arc<Forwarder>,
     registry: Arc<crate::registry::Registry>,
 ) -> (NodeHandle, TestNeighbor, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+    test_radio_with_port(neighbor, mailbox, fwd, registry, false).await
+}
+
+/// [`test_radio`], and with `quick_link` its port's T1 is a second with
+/// one retry, so a direct call nobody answers is given up in 3 seconds
+/// (the SABM, its retry a second later, and then the backoff's 2), and a
+/// late answer to it is told to let go for 2 seconds after (two T1s).
+#[cfg(test)]
+pub(crate) async fn test_radio_with_port(
+    neighbor: &str,
+    mailbox: Arc<Context>,
+    fwd: Arc<Forwarder>,
+    registry: Arc<crate::registry::Registry>,
+    quick_link: bool,
+) -> (NodeHandle, TestNeighbor, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let cfg: NetRom =
         toml::from_str("call = 'Q1ABC-7'\nalias = 'QABC'\ntimeout_seconds = 1\nretries = 1")
@@ -260,6 +275,7 @@ pub(crate) async fn test_radio(
     .unwrap();
     let resolver: Resolver =
         Arc::new(|_, _| Box::pin(async { Err(io::Error::other("no lookups in tests")) }));
+    let port = if quick_link { Axip { t1_ms: 1000, retries: 1, ..port } } else { port };
     let (stop, rx) = watch::channel(false);
     let (handle, radio) =
         start_with(resolver, &cfg, &[port], None, mailbox, fwd, registry, rx).await.unwrap();
@@ -283,6 +299,43 @@ pub(crate) struct TestNeighbor {
 
 #[cfg(test)]
 impl TestNeighbor {
+    /// Waits (up to 4 seconds) for the station's next frame to this
+    /// neighbor, a direct AX.25 call's, and checks it's `kind`, polled.
+    /// What the neighbor says from then on goes to the station's call
+    /// (Q1ABC), not the node's: a direct call is the station's.
+    pub(crate) async fn expect_direct(&mut self, kind: Unnumbered) {
+        let mut buf = [0u8; 2048];
+        let local = Address::parse("Q1ABC").unwrap();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let (n, from) = self.socket.recv_from(&mut buf).await.unwrap();
+                let f = Frame::decode_with_fcs(&buf[..n]).unwrap();
+                if f.source == local && f.dest == self.call {
+                    assert_eq!(f.control, Control::U { kind, pf: true });
+                    self.at = Some(from);
+                    self.node = local;
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the expected direct AX.25 frame");
+    }
+
+    /// Answers the station's direct call with `kind`, a response, final.
+    pub(crate) async fn reply_direct(&self, kind: Unnumbered) {
+        let f = Frame {
+            dest: self.node.clone(),
+            source: self.call.clone(),
+            digis: vec![],
+            command: false,
+            control: Control::U { kind, pf: true },
+            pid: None,
+            info: vec![],
+        };
+        self.socket.send_to(&f.encode_with_fcs(), self.at.unwrap()).await.unwrap();
+    }
+
     /// The next NET/ROM packet the node sends within `within`, if one comes.
     pub(crate) async fn next(&mut self, within: Duration) -> Option<Packet> {
         let until = tokio::time::Instant::now() + within;
@@ -7125,6 +7178,73 @@ mod tests {
         d.settle_credits();
         assert!(d.credits.is_empty());
         assert!(d.node.backlog(circuit) <= OUTPUT_ALLOWANCE, "kept for its last words, no more");
+    }
+
+    /// The driver wakes for a closing circuit's DRAIN_STALL itself: with
+    /// nothing else due (no NET/ROM or link timer until after the test),
+    /// a circuit closing choked with a byte outstanding, whose stall is
+    /// backdated to end in 350 ms, is disconnected on the wire then: not
+    /// before, and not only once some other timer wakes the driver.
+    #[tokio::test]
+    async fn an_idle_driver_wakes_to_end_a_stalled_closing_circuit() {
+        let far = Address::parse("Q2XYZ-7").unwrap();
+        let (mut d, mut cmds, peer) = direct(&far).await;
+        let mut n = Neighbor { node: d.node.call.clone(), call: far, ns: 0, nr: 0 };
+        let (c, id, mut terminal) = call_over(&mut d, &mut n, &peer).await;
+        terminal.write_bytes(b"x").await.unwrap();
+        drop(terminal);
+        pump(&mut d, &mut cmds).await;
+        assert_eq!(said(&n.heard(&peer).await), "x");
+        // Acknowledge AX.25, leave the NET/ROM byte outstanding.
+        let busy = Packet {
+            index: c,
+            id,
+            flags: ferrite_netrom::wire::CHOKE,
+            ..n.packet(Opcode::InfoAck)
+        };
+        n.send(&mut d, &busy).await;
+        assert_eq!(d.node.closing(), vec![(c, 1)]);
+        // A quiet link, with no delayed link acknowledgement pending.
+        let _ = heard(&peer).await;
+        for l in d.links.values_mut() {
+            let _ = l.tick(Instant::now() + Duration::from_millis(500));
+        }
+        let due = Instant::now() + Duration::from_millis(350);
+        d.draining_circuits.get_mut(&c).unwrap().1 = due - DRAIN_STALL;
+        let limit = due + Duration::from_secs(2);
+        assert!(d.node.next_deadline().unwrap() > limit);
+        assert!(d.links.values().filter_map(Link::next_deadline).all(|t| t > limit));
+        let (_tx, resolved) = mpsc::unbounded_channel();
+        let (_frames_tx, frames) = mpsc::channel(1);
+        let (_broadcast_tx, broadcasts) = mpsc::channel(1);
+        let (_stop, stopped) = watch::channel(false);
+        let radio = tokio::spawn(d.run(
+            cmds,
+            frames,
+            broadcasts,
+            resolved,
+            Duration::from_secs(900),
+            stopped,
+        ));
+        let arrived = tokio::time::timeout_at(limit.into(), async {
+            let mut buf = [0u8; 2048];
+            loop {
+                let (n, _) = peer.recv_from(&mut buf).await.unwrap();
+                let f = Frame::decode_with_fcs(&buf[..n]).unwrap();
+                // To the far end's numbers for the circuit (call_over's).
+                if let Some(p) = Packet::decode(&f.info)
+                    && p.opcode == Opcode::DisconnectRequest
+                    && (p.index, p.id) == (3, 4)
+                {
+                    break Instant::now();
+                }
+            }
+        })
+        .await;
+        radio.abort();
+        let _ = radio.await;
+        let at = arrived.expect("driver slept through the circuit's own drain deadline");
+        assert!(at >= due, "cut off early");
     }
 
     /// #28's other side: a NET/ROM circuit closing after its session is

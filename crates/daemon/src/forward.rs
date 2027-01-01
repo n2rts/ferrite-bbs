@@ -1400,6 +1400,22 @@ mod tests {
     /// once.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_late_radio_answer_after_the_fallback_starts_nothing() {
+        fallback_with_late_answer(false).await;
+    }
+
+    /// F08 straight over AX.25: the first connect line is a direct call,
+    /// on a port with a short T1 and one retry. The SABM and its retry go
+    /// unanswered, and only once the link has given up does the next line
+    /// reach the partner by telnet. The far end's UA comes late, while that
+    /// session runs: it's disconnected (DISC) and starts nothing, as above.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_direct_answer_after_the_fallback_starts_nothing() {
+        fallback_with_late_answer(true).await;
+    }
+
+    /// F08, the first line a NET/ROM call or, with `direct`, a direct one.
+    async fn fallback_with_late_answer(direct: bool) {
+        use ferrite_ax25::Unnumbered;
         use ferrite_mailbox::Terminal;
         use ferrite_netrom::{Opcode, Packet};
         use std::sync::Arc;
@@ -1408,7 +1424,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let far = Arc::new(forwarder("Q3DEF", &[("Q1ABC", "telnet 192.0.2.1:23")]));
-        let (reached, is_reached) = tokio::sync::oneshot::channel();
+        let (reached, mut is_reached) = tokio::sync::oneshot::channel();
         let (open_gate, gate) = tokio::sync::oneshot::channel::<()>();
         let partner = {
             let far = far.clone();
@@ -1440,10 +1456,17 @@ mod tests {
             None,
             Default::default(),
         ));
-        let (radio, mut neighbor, stop_radio, _) =
-            crate::node::test_radio("Q3DEF-7", mailbox, near.clone(), registry.clone()).await;
+        let (radio, mut neighbor, stop_radio, task) = crate::node::test_radio_with_port(
+            "Q3DEF-7",
+            mailbox,
+            near.clone(),
+            registry.clone(),
+            direct,
+        )
+        .await;
         let mut partners = near.routes.get().partner.clone();
-        partners[0].connect = vec!["netrom Q3DEF-7".into(), format!("telnet {addr}")];
+        let first_line = if direct { "ax25 TO-NEIGHBOR Q3DEF-7" } else { "netrom Q3DEF-7" };
+        partners[0].connect = vec![first_line.into(), format!("telnet {addr}")];
         let login =
             ferrite_config::ForwardLogin { login: "Q1ABC".into(), password: Some("pw".into()) };
         let settings = crate::reload::ForwardSettings {
@@ -1469,33 +1492,50 @@ mod tests {
         kick.send(None).await.unwrap();
 
         // The radio call: asked for, and again, and never answered.
-        let first = neighbor.next(within).await.expect("the call");
-        assert_eq!(first.opcode, Opcode::ConnectRequest);
-        let retry = neighbor.next(within).await.expect("its retry");
-        assert_eq!(
-            (retry.opcode, retry.index, retry.id),
-            (Opcode::ConnectRequest, first.index, first.id)
-        );
+        let first = if direct {
+            neighbor.expect_direct(Unnumbered::Sabm).await;
+            neighbor.expect_direct(Unnumbered::Sabm).await;
+            // The link gives up 2 seconds after its retry; not before.
+            let early =
+                tokio::time::timeout(std::time::Duration::from_secs(1), &mut is_reached).await;
+            assert!(early.is_err(), "the next line waits for the link to give up");
+            None
+        } else {
+            let first = neighbor.next(within).await.expect("the call");
+            assert_eq!(first.opcode, Opcode::ConnectRequest);
+            let retry = neighbor.next(within).await.expect("its retry");
+            assert_eq!(
+                (retry.opcode, retry.index, retry.id),
+                (Opcode::ConnectRequest, first.index, first.id)
+            );
+            Some(first)
+        };
         // Given up, and the next line reaches the partner, under its guard.
         tokio::time::timeout(within, is_reached).await.unwrap().unwrap();
         assert_eq!(near.sessions.list(), ["Q3DEF"]);
 
         // The radio's answer, late: told to let go, and nothing more.
-        let late = Packet {
-            origin: neighbor.call.clone(),
-            dest: neighbor.node.clone(),
-            ttl: 10,
-            index: first.index,
-            id: first.id,
-            tx: 3,
-            rx: 4,
-            opcode: Opcode::ConnectAck,
-            flags: 0,
-            payload: vec![4],
-        };
-        neighbor.send(&late).await;
-        let disc = neighbor.next(within).await.expect("a disconnect");
-        assert_eq!((disc.opcode, disc.index, disc.id), (Opcode::DisconnectRequest, 3, 4));
+        if let Some(first) = first {
+            let late = Packet {
+                origin: neighbor.call.clone(),
+                dest: neighbor.node.clone(),
+                ttl: 10,
+                index: first.index,
+                id: first.id,
+                tx: 3,
+                rx: 4,
+                opcode: Opcode::ConnectAck,
+                flags: 0,
+                payload: vec![4],
+            };
+            neighbor.send(&late).await;
+            let disc = neighbor.next(within).await.expect("a disconnect");
+            assert_eq!((disc.opcode, disc.index, disc.id), (Opcode::DisconnectRequest, 3, 4));
+        } else {
+            neighbor.reply_direct(Unnumbered::Ua).await;
+            neighbor.expect_direct(Unnumbered::Disc).await;
+            neighbor.reply_direct(Unnumbered::Ua).await;
+        }
         let quiet = neighbor.next(std::time::Duration::from_millis(500)).await;
         assert!(quiet.is_none(), "nothing more over the radio: {quiet:?}");
         assert_eq!(near.sessions.list(), ["Q3DEF"], "still the one session");
@@ -1528,6 +1568,7 @@ mod tests {
         stop.send(true).unwrap();
         running.await.unwrap();
         stop_radio.send(true).unwrap();
+        tokio::time::timeout(within, task).await.unwrap().unwrap();
     }
 
     /// A NET/ROM circuit the test answers as the partner: our numbers for
