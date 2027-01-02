@@ -208,11 +208,12 @@ by, whatever is queued for it (`forward kick CALL` still tries it, and
 its session says why it can't). A partner that has mail for this station
 but never calls in would otherwise wait until mail goes its way. Give it
 `poll_minutes` in `routes.toml`, and it's also called with nothing queued
-once that long has gone by since its latest session, called or calling
-in, connected or not (`forwarding.polling`). The check is made at each
-round, so the calls come at the first round after, and never more often
-than the rounds; `check-config` says so, with a warning if `poll_minutes`
-is less than `interval_minutes`. It allows a second for each minute
+once that long has gone by since its latest session began, called or
+calling in, connected or not (`forwarding.polling`): a session longer
+than that can be followed by a poll at the next round. The check is made
+at each round, so the calls come at the first round after, and never
+more often than the rounds; `check-config` says so, with a warning if
+`poll_minutes` is less than `interval_minutes`. It allows a second for each minute
 polled, up to a minute, for the time a round's call takes to begin: a
 poll every 60 minutes with 30-minute rounds comes every hour, not every
 90 minutes, and a short poll keeps its wait. A poll that has to wait for

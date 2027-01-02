@@ -1298,10 +1298,16 @@ mod tests {
 
     /// A partner that logs us in and forwards, with ferrite's own code.
     async fn working_partner() -> std::net::SocketAddr {
+        working_partner_and_far().await.0
+    }
+
+    /// [`working_partner`], and its forwarder, for what it was sent.
+    async fn working_partner_and_far() -> (std::net::SocketAddr, std::sync::Arc<super::Forwarder>) {
         use ferrite_mailbox::Terminal;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let far = forwarder("Q3DEF", &[("Q1ABC", "telnet 192.0.2.1:23")]);
+        let kept = std::sync::Arc::new(forwarder("Q3DEF", &[("Q1ABC", "telnet 192.0.2.1:23")]));
+        let far = kept.clone();
         tokio::spawn(async move {
             let (s, _) = listener.accept().await.unwrap();
             let mut t = super::TelnetTerminal::new(s, "far");
@@ -1313,7 +1319,7 @@ mod tests {
             let sid = super::Sid::parse(&t.read_line().await.unwrap().unwrap()).unwrap();
             far.answer(&mut t, "Q1ABC", &sid).await.unwrap();
         });
-        addr
+        (addr, kept)
     }
 
     /// The sessions recorded with `call`, newest first.
@@ -1322,13 +1328,24 @@ mod tests {
         fwd.store.read(move |s| s.sessions(&f, 0, 10)).await.unwrap().unwrap().0
     }
 
-    /// #20: a poll due at its round, waiting behind another call for the
-    /// one slot, while the partner calls in and finishes (`incoming`), or a
-    /// reload turns polling off (`disable`); how many calls were made.
-    async fn poll_waiting_for_a_slot(incoming: bool, disable: bool) -> usize {
+    /// What happens while a poll waits for its slot.
+    enum WhileWaiting {
+        Nothing,
+        /// The partner calls in and finishes.
+        Incoming,
+        /// A reload turns polling off.
+        Disable,
+        /// A bulletin is queued for the partner.
+        QueueMail,
+    }
+
+    /// #20: a poll due at its round waits behind another call for the one
+    /// slot while `change` happens; how many calls were made. One with mail
+    /// queued meanwhile is checked to have delivered it, and once only.
+    async fn poll_waiting_for_a_slot(change: WhileWaiting) -> usize {
         use ferrite_store::Direction;
         use std::sync::Arc;
-        let addr = working_partner().await;
+        let (addr, far) = working_partner_and_far().await;
         let fwd = Arc::new(forwarder("Q1ABC", &[("Q3DEF", &format!("telnet {addr}"))]));
         let mut p = fwd.routes.get().partner[0].clone();
         p.poll_minutes = Some(120);
@@ -1368,7 +1385,7 @@ mod tests {
             _ = &mut pending => panic!("it went ahead without a slot"),
             _ = std::future::ready(()) => {}
         }
-        if incoming {
+        if matches!(change, WhileWaiting::Incoming) {
             let guard = fwd.sessions.begin("Q3DEF").unwrap();
             let rec =
                 crate::history::begin(&fwd.store, "Q3DEF", Direction::Answer, "telnet", false)
@@ -1376,17 +1393,36 @@ mod tests {
             rec.end(&Ok(()), &ferrite_fwd::Summary::default(), None, true).await;
             drop(guard);
         }
-        if disable {
+        if matches!(change, WhileWaiting::Disable) {
             let mut changed = (*settings.get()).clone();
             changed.generation += 1;
             changed.partners[0].poll_minutes = None;
             settings.set(changed);
         }
+        let queued = if matches!(change, WhileWaiting::QueueMail) {
+            post_tech(&fwd, b"Queued while waiting for the slot.\r\n").await;
+            let mut keys =
+                fwd.store.read(|s| s.queue_keys("Q3DEF", None, 2)).await.unwrap().unwrap();
+            assert_eq!(keys.len(), 1);
+            keys.pop()
+        } else {
+            None
+        };
         drop(blocker);
         pending.await;
         assert!(!super::lock(&calling).contains("Q3DEF"), "no longer waiting or calling");
         assert!(!fwd.sessions.contains("Q3DEF"));
         let rows = history(&fwd, "Q3DEF").await;
+        if let Some(key) = queued {
+            assert_eq!(rows.len(), 1);
+            assert_eq!((rows[0].outcome, rows[0].counts.sent), (ferrite_store::Outcome::Ok, 1));
+            let state = fwd.store.read(move |s| s.delivery_state(&key)).await.unwrap().unwrap();
+            assert_eq!(state.as_deref(), Some("sent"));
+            let stored = first_in_tech(&far).await;
+            assert!(
+                String::from_utf8_lossy(&stored).contains("Queued while waiting for the slot.")
+            );
+        }
         rows.into_iter().filter(|r| r.direction == Direction::Call).count()
     }
 
@@ -1394,18 +1430,27 @@ mod tests {
     /// and isn't made if the partner called in meanwhile: it had its turn.
     #[tokio::test]
     async fn a_waiting_poll_isnt_made_once_the_partner_has_called_in() {
-        assert_eq!(poll_waiting_for_a_slot(true, false).await, 0);
+        assert_eq!(poll_waiting_for_a_slot(WhileWaiting::Incoming).await, 0);
     }
 
     /// #20: decided again by its round's settings, as the round's other
     /// calls are (F112): a reload meanwhile counts from the next round.
     #[tokio::test]
     async fn a_waiting_poll_keeps_its_rounds_settings() {
-        assert_eq!(poll_waiting_for_a_slot(false, true).await, 1);
+        assert_eq!(poll_waiting_for_a_slot(WhileWaiting::Disable).await, 1);
+    }
+
+    /// #20: a poll that waited while mail was queued for the partner is an
+    /// ordinary call once it has its slot: the one call delivers it, and
+    /// the delivery is recorded as sent.
+    #[tokio::test]
+    async fn a_waiting_poll_delivers_what_was_queued_meanwhile() {
+        assert_eq!(poll_waiting_for_a_slot(WhileWaiting::QueueMail).await, 1);
     }
 
     /// #20: a poll says so in the log (`forwarding.polling`), with its
-    /// partner, in its session's span.
+    /// partner, in its session's span; one that became an ordinary call
+    /// while it waited doesn't.
     #[tokio::test]
     #[ignore = "reads the process-wide log ring; run on its own"]
     async fn a_poll_is_logged_with_its_partner_and_session() {
@@ -1420,13 +1465,33 @@ mod tests {
             ..Default::default()
         };
         let after = crate::logring::query(&query).0.first().map(|l| l.seq);
-        assert_eq!(poll_waiting_for_a_slot(false, false).await, 1);
+        assert_eq!(poll_waiting_for_a_slot(WhileWaiting::Nothing).await, 1);
         let lines = crate::logring::query(&crate::logring::Query { after, ..query }).0;
         assert_eq!(lines.len(), 1, "{lines:?}");
         // (The ring's event filter is a prefix.)
         assert_eq!(lines[0].event, "forwarding.polling");
         assert!(lines[0].spans.iter().any(|(k, v)| k == "session" && !v.is_empty()));
         assert!(lines[0].fields.iter().any(|(k, v)| k == "partner" && v == "Q3DEF"));
+
+        // One that became an ordinary call, mail having been queued while
+        // it waited, doesn't say it's polling; its session's end line shows
+        // the log had this call too.
+        let mut query = crate::logring::Query {
+            event: Some("forwarding.".into()),
+            limit: 100,
+            ..Default::default()
+        };
+        query.after = crate::logring::query(&query).0.first().map(|l| l.seq);
+        assert_eq!(poll_waiting_for_a_slot(WhileWaiting::QueueMail).await, 1);
+        let (lines, more) = crate::logring::query(&query);
+        assert!(!more);
+        assert!(
+            lines.iter().any(|l| l.event == "forwarding.session_ended"
+                && l.fields.iter().any(|(k, v)| k == "partner" && v == "Q3DEF")
+                && l.fields.iter().any(|(k, v)| k == "sent" && v == "1")),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.event == "forwarding.polling"), "{lines:?}");
     }
 
     /// #20: a poll falls due its minutes after the latest session began,

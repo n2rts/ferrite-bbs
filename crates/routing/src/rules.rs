@@ -165,9 +165,10 @@ pub struct Partner {
     /// Call this partner every so many minutes within its hours, whether or
     /// not anything is queued for it, so it gets its turn to send what it
     /// has for this station: for a partner that doesn't call in itself.
-    /// Counted from the latest session with it either way (called or
-    /// calling in, connected or not), and looked at each forwarding round,
-    /// so no more often than those. Off when not set.
+    /// Counted from when the latest session with it began, either way
+    /// (called or calling in, connected or not), so a session longer than
+    /// that can be followed by a poll at the next round; looked at each
+    /// forwarding round, so no more often than those. Off when not set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poll_minutes: Option<u64>,
     /// How to connect: `netrom Q2XYZ-7`, `ax25 PORT Q2XYZ` (straight over

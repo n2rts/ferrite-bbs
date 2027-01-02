@@ -73,7 +73,8 @@ hours = "00-23"
 # Called each forwarding round that has mail queued for it. A partner that
 # doesn't call in itself can also be called every so many minutes (within
 # its hours) with nothing queued, for its turn to send what it has for us:
-# counted from its latest session either way, at the first round after.
+# counted from when its latest session either way began (so a long one
+# can be followed by a poll at the next round), at the first round after.
 # poll_minutes = 120
 connect = "netrom Q2XYZ-7"
 # Or alternates, tried in order on each call until one connects (a NET/ROM
