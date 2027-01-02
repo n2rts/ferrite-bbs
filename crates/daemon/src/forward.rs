@@ -208,6 +208,17 @@ pub async fn scheduler(
                 continue;
             }
             let call = p.call.to_uppercase();
+            // One with no connect line waits to be called: a round, or a
+            // kick of everyone, would only record a failure each time ("no
+            // connect line"), one more in a row. A kick naming it tries.
+            if only.is_none() && p.connects().next().is_none() {
+                tracing::debug!(
+                    event = "forwarding.not_calling", partner = %call,
+                    reason = "no connect line: waits to be called",
+                    "forwarding: not calling",
+                );
+                continue;
+            }
             if lock(&calling).contains(&call) {
                 tracing::debug!(
                     event = "forwarding.not_calling_call_pending", partner = %call,
@@ -658,8 +669,7 @@ async fn due(store: &StoreHandle, p: &Partner, now: jiff::Timestamp) -> Result<W
         }
     }
     let call = p.call.to_uppercase();
-    // One that waits to be called isn't polled.
-    let polled = p.poll_minutes.is_some() && p.connects().next().is_some();
+    let polled = p.poll_minutes.is_some();
     let read = store
         .read(move |s| {
             if s.has_queued(&call)? {
@@ -672,9 +682,9 @@ async fn due(store: &StoreHandle, p: &Partner, now: jiff::Timestamp) -> Result<W
     let Ok(Ok((queued, last))) = read else { return Err("store unavailable".into()) };
     match p.poll_minutes {
         _ if queued => Ok(Why::Queued),
-        Some(minutes) if polled && poll_due(minutes, last, now.as_second()) => Ok(Why::Poll),
-        Some(_) if polled => Err("nothing queued, and not due to poll".into()),
-        _ => Err("nothing queued".into()),
+        Some(minutes) if poll_due(minutes, last, now.as_second()) => Ok(Why::Poll),
+        Some(_) => Err("nothing queued, and not due to poll".into()),
+        None => Err("nothing queued".into()),
     }
 }
 
@@ -1328,9 +1338,6 @@ mod tests {
         assert_eq!(due(&fwd.store, &p, noon).await, Err("nothing queued".into()));
         p.poll_minutes = Some(60);
         assert_eq!(due(&fwd.store, &p, noon).await, Ok(Why::Poll), "never had a session");
-        let waits = super::Partner { connect: vec![], ..p.clone() };
-        let not_polled = Err("nothing queued".into());
-        assert_eq!(due(&fwd.store, &waits, noon).await, not_polled, "it waits to be called");
         began(Direction::Call, 61).await;
         assert_eq!(due(&fwd.store, &p, noon).await, Ok(Why::Poll));
         p.hours = Some("00-06".into());
@@ -1433,6 +1440,66 @@ mod tests {
             assert!(String::from_utf8_lossy(&stored).contains("Waiting at the partner."));
         }
         calls
+    }
+
+    /// A partner with no connect line waits to be called: rounds with mail
+    /// queued for it, and a kick of everyone, don't try to call it (each
+    /// try would fail, "no connect line", and count as a failure in a row).
+    /// A kick naming it does, and its session says why it can't.
+    #[tokio::test]
+    async fn a_partner_that_waits_to_be_called_isnt_called() {
+        use std::sync::Arc;
+        let near = Arc::new(forwarder("Q1ABC", &[("Q3DEF", "telnet 192.0.2.1:23")]));
+        post_tech(&near, b"For Q3DEF, when it calls.\r\n").await;
+        let config: ferrite_config::Config =
+            toml::from_str("[station]\ncallsign = 'Q1ABC'").unwrap();
+        let registry = Arc::new(crate::registry::Registry::new("t".into(), &config));
+        let mut partners = near.routes.get().partner.clone();
+        partners[0].connect = vec![];
+        partners[0].poll_minutes = Some(1);
+        let settings = crate::reload::ForwardSettings {
+            generation: 0,
+            partners,
+            logins: Default::default(),
+            interval: std::time::Duration::from_millis(100),
+            max_sessions: 1,
+            session_limit: std::time::Duration::from_secs(60),
+            source: None,
+        };
+        let sched = super::Scheduler {
+            fwd: near.clone(),
+            node: None,
+            settings: super::Live::new(settings),
+            registry: registry.clone(),
+            isolated: false,
+        };
+        let (kick, kicks) = tokio::sync::mpsc::channel(4);
+        let (stop, stopping) = tokio::sync::watch::channel(false);
+        let running = tokio::spawn(super::scheduler(sched, kicks, stopping));
+        let pause = || tokio::time::sleep(std::time::Duration::from_millis(500));
+        pause().await;
+        kick.send(None).await.unwrap();
+        pause().await;
+        let rows = history(&near, "Q3DEF").await;
+        assert!(rows.is_empty(), "not called by rounds or a kick of everyone: {rows:?}");
+
+        kick.send(Some("q3def".into())).await.unwrap();
+        let rows = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let rows = history(&near, "Q3DEF").await;
+                if rows.first().is_some_and(|r| r.ended_at.is_some()) {
+                    break rows;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the kick naming it calls it");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].outcome, ferrite_store::Outcome::Failed);
+        assert_eq!(rows[0].error.as_deref(), Some("no connect line"));
+        stop.send(true).unwrap();
+        running.await.unwrap();
     }
 
     /// A silent partner (Q2XYZ, listed first) and a working one (Q3DEF),

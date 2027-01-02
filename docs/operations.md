@@ -202,17 +202,19 @@ answered, but only takes the partner's mail: ferrite's own call offers
 ferrite's, and owns what it has offered (`forwarding.crossed_call`).
 
 Each forwarding round (`[forward] interval_minutes`), ferrite calls the
-partners that have mail queued, within their `hours`. A partner that has
-mail for this station but never calls in would otherwise wait until mail
-goes its way. Give it `poll_minutes` in `routes.toml`, and it's also called
-with nothing queued once that long has gone by since its latest session,
-called or calling in, connected or not (`forwarding.polling`); not one
-with no connect line, which waits to be called. The check
-is made at each round, so the calls come at the first round after, and
-never more often than the rounds; `check-config` says so, with a warning
-if `poll_minutes` is less than `interval_minutes`. A session with nothing
-to move is recorded like any other, and ends well. A reload takes a
-change at the next round.
+partners that have mail queued, within their `hours`. A partner with no
+connect line waits to be called: rounds and a kick of everyone pass it
+by, whatever is queued for it (`forward kick CALL` still tries it, and
+its session says why it can't). A partner that has mail for this station
+but never calls in would otherwise wait until mail goes its way. Give it
+`poll_minutes` in `routes.toml`, and it's also called with nothing queued
+once that long has gone by since its latest session, called or calling
+in, connected or not (`forwarding.polling`). The check is made at each
+round, so the calls come at the first round after, and never more often
+than the rounds; `check-config` says so, with a warning if `poll_minutes`
+is less than `interval_minutes`. A session with nothing to move is
+recorded like any other, and ends well. A reload takes a change at the
+next round.
 
 **TLS.** If you use `[tls]`, the daemon can't read `/etc/letsencrypt/live`.
 Have certbot copy the files to it on each renewal, with a deploy hook in
