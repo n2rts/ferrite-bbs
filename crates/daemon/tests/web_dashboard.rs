@@ -391,6 +391,55 @@ async fn what_waited_and_was_held_is_charted_from_the_samples() {
     assert!(c.contains(">no sample<"), "{c}");
 }
 
+/// Nothing sampled in the range says so; sampled with only email
+/// waiting (its queue named in any case), nothing waited for partners.
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_with_only_email_is_empty_but_was_sampled() {
+    let (addr, store, _) = server().await;
+    let op = login(addr, "Q1ABC").await;
+    store.call(|s| s.prune_samples(i64::MAX)).await.unwrap().unwrap();
+    let waiting = |r: &str| {
+        r.split_once("id=\"waiting\"").unwrap().1.split_once("</figure>").unwrap().0.to_owned()
+    };
+    let (_, r) = request(addr, "GET", "/sysop?range=24h", &op, "").await;
+    assert!(waiting(&r).contains("Nothing sampled in this time."));
+    store
+        .call(|s| s.record_samples(now(), &[("held".into(), 0), ("queued:smtp".into(), 5)]))
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, r) = request(addr, "GET", "/sysop?range=24h", &op, "").await;
+    assert!(waiting(&r).contains("Nothing waited for partners in this time."));
+}
+
+/// A restart within the five minutes samples the same time again: what
+/// waited then is the later observation's, never added to the earlier's
+/// (no one time had more than five in the queues no partner has).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_time_sampled_again_doesnt_add_up_two_observations() {
+    let (addr, store, _) = server().await;
+    let op = login(addr, "Q1ABC").await;
+    store
+        .call(|s| {
+            s.prune_samples(i64::MAX)?;
+            let at = now() / 300 * 300;
+            s.replace_samples(at, &[("held".into(), 0), ("queued:Q7AAA".into(), 4)])?;
+            s.replace_samples(at, &[("held".into(), 0), ("queued:Q8BBB".into(), 5)])
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, r) = request(addr, "GET", "/sysop?range=24h", &op, "").await;
+    let chart = r.split_once("id=\"waiting\"").unwrap().1.split_once("</figure>").unwrap().0;
+    assert!(chart.contains("Other"));
+    let most = chart
+        .split("<td class=\"num\">")
+        .skip(1)
+        .filter_map(|s| s.split('<').next()?.parse::<i64>().ok())
+        .max();
+    assert_eq!(most, Some(5), "the two queues were never nonempty at the same time");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_partners_page_has_its_history() {
     let (addr, _store, _fake) = server().await;

@@ -37,7 +37,9 @@ pub fn live_values(registry: &Registry, mailbox: &Context) -> Vec<(String, i64)>
 }
 
 /// Samples every [`SAMPLE_EVERY`] until `stop`, at times on its multiples
-/// (so two samples are never moments apart). One that can't be written is
+/// (so two samples are never moments apart), each time all of it at once:
+/// a restart within the interval samples the same time again, and the new
+/// observation replaces the old one whole. One that can't be written is
 /// said once and tried at the next.
 pub async fn sample(
     store: StoreHandle,
@@ -63,7 +65,7 @@ pub async fn sample(
                     values.push((format!("queued:{queue}"), n));
                 }
                 values.push(("held".into(), s.held_summary()?.iter().map(|h| h.1).sum()));
-                s.record_samples(at, &values)
+                s.replace_samples(at, &values)
             })
             .await;
         let error = match written {
@@ -91,7 +93,8 @@ mod tests {
 
     /// The first sample is taken at once, at a multiple of the interval:
     /// what waits for each queue, what's held, connections, nodes known,
-    /// and each link with its port's frames.
+    /// and each link with its port's frames; in place of all an earlier
+    /// run of the daemon sampled at that time.
     #[tokio::test]
     async fn the_numbers_are_sampled() {
         let mut store = Store::open_in_memory().unwrap();
@@ -105,6 +108,15 @@ mod tests {
                 tx.queue_forward(m, "Q2XYZ")
             })
             .unwrap();
+        // What a run before a restart sampled at this time (and the next,
+        // should the test cross into it): a queue since emptied, a port
+        // since gone.
+        let every = SAMPLE_EVERY.as_secs() as i64;
+        let at = jiff::Timestamp::now().as_second().div_euclid(every) * every;
+        let before = [("queued:OLD".into(), 4), ("up:GONE".into(), 1), ("held".into(), 0)];
+        for t in [at, at + every] {
+            store.record_samples(t, &before).unwrap();
+        }
         let handle = StoreHandle::spawn(store);
         let config: ferrite_config::Config =
             toml::from_str("[station]\ncallsign = 'Q1ABC'").unwrap();
@@ -133,13 +145,21 @@ mod tests {
         let mut got = Vec::new();
         for _ in 0..200 {
             got = handle.read(|s| s.samples("", 0)).await.unwrap().unwrap();
-            if !got.is_empty() {
+            if got.iter().any(|s| s.metric == "queued:Q2XYZ") {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let value = |m: &str| got.iter().find(|s| s.metric == m).map(|s| s.value);
         assert_eq!(value("queued:Q2XYZ"), Some(1), "{got:?}");
+        let stamp = got.iter().find(|s| s.metric == "queued:Q2XYZ").unwrap().at;
+        let mut then: Vec<&str> =
+            got.iter().filter(|s| s.at == stamp).map(|s| s.metric.as_str()).collect();
+        then.sort_unstable();
+        assert_eq!(
+            then,
+            ["held", "nodes", "queued:Q2XYZ", "rx:AXIP-1", "sessions", "tx:AXIP-1", "up:AXIP-1"]
+        );
         assert_eq!((value("held"), value("sessions"), value("nodes")), (Some(0), Some(0), Some(1)));
         assert_eq!(
             (value("up:AXIP-1"), value("rx:AXIP-1"), value("tx:AXIP-1")),

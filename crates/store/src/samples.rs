@@ -17,9 +17,26 @@ pub struct Sample {
 
 impl Store {
     /// Records `values` as sampled at `at`; a metric already sampled then
-    /// keeps the newer value.
+    /// keeps the newer value, and the others their own.
     pub fn record_samples(&mut self, at: i64, values: &[(String, i64)]) -> Result<()> {
+        self.write_samples(at, values, false)
+    }
+
+    /// Records `values` as everything sampled at `at`, in place of whatever
+    /// was sampled then: one time is one observation, so a metric not in
+    /// `values` (a queue that emptied) had none. A restart within the
+    /// sampler's interval samples the same time again, and a queue the
+    /// earlier observation saw would otherwise be added to queues the later
+    /// one saw, as if both had waited at once.
+    pub fn replace_samples(&mut self, at: i64, values: &[(String, i64)]) -> Result<()> {
+        self.write_samples(at, values, true)
+    }
+
+    fn write_samples(&mut self, at: i64, values: &[(String, i64)], replace: bool) -> Result<()> {
         self.transaction(|tx| {
+            if replace {
+                tx.tx.execute("DELETE FROM stat_samples WHERE at = ?1", params![at])?;
+            }
             for (metric, value) in values {
                 tx.tx.execute(
                     "INSERT INTO stat_samples (metric, at, value) VALUES (?1, ?2, ?3) \
@@ -74,5 +91,31 @@ mod tests {
         assert!(s.samples("queue:", 0).unwrap().is_empty(), "a prefix, not a pattern");
         assert_eq!(s.prune_samples(300).unwrap(), 3);
         assert_eq!(s.samples("", 0).unwrap().len(), 2);
+    }
+
+    /// A time sampled again is the later observation alone, whatever the
+    /// earlier one had; other times keep theirs.
+    #[test]
+    fn a_time_sampled_again_is_replaced_whole() {
+        let mut s = Store::open_in_memory().unwrap();
+        let v = |pairs: &[(&str, i64)]| {
+            pairs.iter().map(|(m, v)| (m.to_string(), *v)).collect::<Vec<_>>()
+        };
+        let before = v(&[("queued:Q2XYZ", 4), ("up:AXIP-9", 1), ("held", 1)]);
+        s.replace_samples(100, &before).unwrap();
+        s.replace_samples(400, &before).unwrap();
+        s.replace_samples(700, &before).unwrap();
+        s.replace_samples(400, &v(&[("queued:Q3DEF", 5), ("held", 0)])).unwrap();
+        let all = s.samples("", 0).unwrap();
+        let at = |t: i64| {
+            let mut m: Vec<_> =
+                all.iter().filter(|x| x.at == t).map(|x| (x.metric.as_str(), x.value)).collect();
+            m.sort();
+            m
+        };
+        assert_eq!(at(400), [("held", 0), ("queued:Q3DEF", 5)]);
+        for t in [100, 700] {
+            assert_eq!(at(t), [("held", 1), ("queued:Q2XYZ", 4), ("up:AXIP-9", 1)], "at {t}");
+        }
     }
 }

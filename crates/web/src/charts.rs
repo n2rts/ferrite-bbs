@@ -485,12 +485,16 @@ fn draw_lines(c: &TimeChart<'_>, seen: Option<&[Vec<bool>]>) -> String {
             })
             .collect();
         let summary: Vec<String> = rows.iter().map(|(name, v, _)| format!("{name} {v}")).collect();
+        // Within the chart: with few points, the band around either end
+        // would reach past it, over the chart beside (the SVG's overflow
+        // is visible), and take its pointer.
+        let x = x_of(i);
+        let left = (x - band / 2.0).max(0.0);
+        let width = (x + band / 2.0).min(W) - left;
         let _ = write!(
             out,
-            "<rect class=\"hit\" data-x=\"{:.1}\" x=\"{:.1}\" y=\"{TOP}\" width=\"{band:.1}\" height=\"{ph}\"{}{}>\
+            "<rect class=\"hit\" data-x=\"{x:.1}\" x=\"{left:.1}\" y=\"{TOP}\" width=\"{width:.1}\" height=\"{ph}\"{}{}>\
              <title>{}: {}</title></rect>",
-            x_of(i),
-            x_of(i) - band / 2.0,
             tip(&long, &rows),
             if n <= FOCUSABLE { " tabindex=\"0\"" } else { "" },
             esc(&long),
@@ -835,6 +839,32 @@ mod tests {
 
     fn series(name: &str, slot: usize, values: &[i64]) -> Series {
         Series { name: name.into(), slot: Slot::nth(slot), values: values.to_vec() }
+    }
+
+    /// With two points, each hover band is within the chart, around its
+    /// point, not over the chart beside it.
+    #[test]
+    fn line_hit_boxes_stay_inside_their_chart() {
+        let c = chart(vec![series("Q3DEF", 0, &[4, 5])]);
+        let svg = readings(&c, &[vec![true, true]]);
+        let mut count = 0;
+        for hit in svg.split("<rect class=\"hit\"").skip(1) {
+            let attr = |name: &str| -> f64 {
+                hit.split_once(&format!(" {name}=\""))
+                    .unwrap()
+                    .1
+                    .split('"')
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            };
+            let (left, width, point) = (attr("x"), attr("width"), attr("data-x"));
+            assert!(left >= 0.0 && left + width <= W, "{left} + {width} exceeds the viewBox");
+            assert!(left <= point && point <= left + width && width > 0.0);
+            count += 1;
+        }
+        assert_eq!(count, 2);
     }
 
     #[test]
