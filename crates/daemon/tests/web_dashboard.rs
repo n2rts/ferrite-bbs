@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use ferrite_mailbox::Context;
 use ferrite_routing::{Routes, Station};
 use ferrite_store::{
-    Direction, NewMessage, Outcome, SessionCounts, SessionEnd, Store, StoreHandle, UserRecord,
+    Direction, NewMessage, Outcome, Sample, SessionCounts, SessionEnd, Store, StoreHandle,
+    UserRecord,
 };
 use ferrite_web::insights::{
     EventCount, Insights, Link, Listener, LogLevel, LogLine, LogQuery, Snapshot,
@@ -454,8 +455,8 @@ async fn a_time_sampled_again_doesnt_add_up_two_observations() {
         .call(|s| {
             s.prune_samples(i64::MAX)?;
             let at = now() / 300 * 300;
-            s.replace_samples(at, &[("held".into(), 0), ("queued:Q7AAA".into(), 4)])?;
-            s.replace_samples(at, &[("held".into(), 0), ("queued:Q8BBB".into(), 5)])
+            s.replace_samples(at, &[("held".into(), 0), ("queued:Q7AAA".into(), 4)], &[])?;
+            s.replace_samples(at, &[("held".into(), 0), ("queued:Q8BBB".into(), 5)], &[])
         })
         .await
         .unwrap()
@@ -469,6 +470,89 @@ async fn a_time_sampled_again_doesnt_add_up_two_observations() {
         .filter_map(|s| s.split('<').next()?.parse::<i64>().ok())
         .max();
     assert_eq!(most, Some(5), "the two queues were never nonempty at the same time");
+}
+
+/// #6: the warnings and errors logged, over time, as the daemon counted
+/// them: each hour's sum, a restart's and the stop's added in. An hour
+/// nobody counted in is a gap, never a zero (from the review of the
+/// uncommitted change); counted zeros are drawn as such, and before the
+/// first count nothing is drawn.
+#[tokio::test(flavor = "multi_thread")]
+async fn warnings_and_errors_are_charted_as_counted() {
+    let (addr, store, _) = server().await;
+    let op = login(addr, "Q1ABC").await;
+    let logged = |at: i64, w: i64, e: i64| {
+        vec![
+            Sample { metric: "warnings".into(), at, value: w },
+            Sample { metric: "errors".into(), at, value: e },
+        ]
+    };
+    let chart = |r: &str| {
+        r.split_once("id=\"logged\"").unwrap().1.split_once("</figure>").unwrap().0.to_owned()
+    };
+    let hour = now() / 3600 * 3600;
+    store
+        .call(move |s| {
+            s.prune_samples(i64::MAX)?;
+            // Three hours ago, two samplings; two hours ago, none; an hour
+            // ago, one, then a restart's at the same time, then a stop's,
+            // with what was logged in the five minutes after.
+            let held = [("held".to_string(), 0)];
+            let (three, one) = (hour - 3 * 3600, hour - 3600);
+            s.replace_samples(three, &held, &logged(three, 2, 1))?;
+            s.replace_samples(three + 300, &held, &logged(three + 300, 3, 0))?;
+            s.replace_samples(one, &held, &logged(one, 0, 1))?;
+            s.replace_samples(one, &held, &logged(one, 2, 0))?;
+            s.add_counts(&logged(one + 300, 1, 0))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let (status, r) = request(addr, "GET", "/sysop?range=24h", &op, "").await;
+    assert_eq!(status, 200, "{r}");
+    let c = chart(&r);
+    assert!(c.contains("<h3>Warnings and errors</h3>"), "{c}");
+    assert!(c.contains("sampled every 5 minutes, per hour, UTC"), "{c}");
+    assert!(c.contains("10 logged in all, at most 6 in one period"), "{c}");
+    let head = c.find("<th class=\"num\">Warnings</th><th class=\"num\">Errors</th>");
+    assert!(head.is_some(), "{c}");
+    let cells: Vec<&str> =
+        c.split("<td class=\"num\">").skip(1).filter_map(|c| c.split('<').next()).collect();
+    // Warnings, errors, and both, from three hours ago to this one.
+    assert_eq!(
+        cells,
+        [
+            "5",
+            "1",
+            "6",
+            "no sample",
+            "no sample",
+            "no sample",
+            "3",
+            "1",
+            "4",
+            "no sample",
+            "no sample",
+            "no sample"
+        ],
+        "{c}"
+    );
+    assert!(c.contains("Warnings\tno sample\ts1\nErrors\tno sample\ts2"), "{c}");
+
+    store
+        .call(move |s| {
+            s.prune_samples(i64::MAX)?;
+            s.replace_samples(hour, &[], &logged(hour, 0, 0))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, r) = request(addr, "GET", "/sysop?range=24h", &op, "").await;
+    assert!(chart(&r).contains(">0</td>"), "a sampled zero");
+    assert!(!chart(&r).contains(">no sample<"));
+    store.call(|s| s.prune_samples(i64::MAX)).await.unwrap().unwrap();
+    let (_, r) = request(addr, "GET", "/sysop?range=24h", &op, "").await;
+    assert!(chart(&r).contains("Nothing sampled in this time."), "{r}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

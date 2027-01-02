@@ -201,6 +201,8 @@ pub(crate) async fn overview(
                     s.samples("queued:", start)?,
                     s.samples(sampled::TICK, start)?,
                     s.samples("sessions", start)?,
+                    s.samples("warnings", start)?,
+                    s.samples("errors", start)?,
                 ),
             ))
         })
@@ -216,7 +218,7 @@ pub(crate) async fn overview(
         unconfirmed,
         strips,
         areas,
-        (queued_samples, held_samples, session_samples),
+        (queued_samples, held_samples, session_samples, warning_samples, error_samples),
     ) = match got {
         Ok(g) => g,
         Err(r) => return r,
@@ -323,8 +325,9 @@ pub(crate) async fn overview(
         charts::bars("areas", "Busiest areas", range.label(), "messages", &areas),
     );
 
-    // What waited, what was held, and who was connected, over time, from
-    // the samples (kept 35 days, so a longer range starts at the first).
+    // What waited, what was held, who was connected, and the warnings and
+    // errors logged, over time, from the samples (kept 35 days, so a
+    // longer range starts at the first).
     let ticks: Vec<i64> = held_samples.iter().map(|s| s.at).collect();
     let note = sampled::note(&format!("most at once {}", range.note()));
     let sampled_chart = |id, title, r: &sampled::Readings, unit, empty| TimeChart {
@@ -368,10 +371,36 @@ pub(crate) async fn overview(
         b.step,
         n,
     );
+    // Counted in the five minutes each was logged in, with every five
+    // minutes the daemon sampled, zero or not: a bucket with none had
+    // nobody counting (the daemon stopped, or crashed before writing what
+    // it had), so it's a gap, never a zero, and a chart of zeros is drawn
+    // as one.
+    let counted_times: Vec<i64> = warning_samples.iter().map(|s| s.at).collect();
+    let logged = sampled::readings(
+        vec![
+            (
+                "Warnings".into(),
+                charts::Slot::S(1),
+                sampled::summed(&warning_samples, start, b.step, n),
+            ),
+            (
+                "Errors".into(),
+                charts::Slot::S(2),
+                sampled::summed(&error_samples, start, b.step, n),
+            ),
+        ],
+        &counted_times,
+        start,
+        b.step,
+        n,
+    );
+    let logged_note = sampled::note(range.note());
     let _ = write!(
         body,
         "<div class=\"grid two section\"><section class=\"card\">{}</section>\
-         <section class=\"card\">{}</section><section class=\"card\">{}</section></div>",
+         <section class=\"card\">{}</section><section class=\"card\">{}</section>\
+         <section class=\"card\">{}</section></div>",
         charts::readings(
             &sampled_chart(
                 "waiting",
@@ -393,6 +422,13 @@ pub(crate) async fn overview(
         charts::readings(
             &sampled_chart("connected", "Connected", &connected, "sessions", none_sampled),
             &connected.seen
+        ),
+        charts::sampled_columns(
+            &TimeChart {
+                note: &logged_note,
+                ..sampled_chart("logged", "Warnings and errors", &logged, "logged", none_sampled)
+            },
+            &logged.seen
         ),
     );
 

@@ -237,11 +237,12 @@ fn has(seen: Option<&[Vec<bool>]>, j: usize, i: usize) -> bool {
     seen.is_none_or(|seen| seen.get(j).and_then(|s| s.get(i)).copied().unwrap_or(false))
 }
 
-/// The table of a chart over time. Counts get a total for each period;
-/// readings (shares, levels) don't add up, so they get none.
-fn time_table(c: &TimeChart<'_>, seen: Option<&[Vec<bool>]>) -> String {
+/// The table of a chart over time. Counts get a total for each period
+/// (where every series has one); readings (shares, levels) don't add up,
+/// so they get none.
+fn time_table(c: &TimeChart<'_>, seen: Option<&[Vec<bool>]>, counts: bool) -> String {
     let n = c.series.first().map_or(0, |s| s.values.len());
-    let totals = seen.is_none() && c.series.len() > 1;
+    let totals = counts && c.series.len() > 1;
     let mut head = vec!["Period".to_string()];
     head.extend(c.series.iter().map(|s| s.name.clone()));
     if totals {
@@ -261,7 +262,11 @@ fn time_table(c: &TimeChart<'_>, seen: Option<&[Vec<bool>]>) -> String {
                 r.push(count(v));
             }
             if totals {
-                r.push(count(total));
+                r.push(if (0..c.series.len()).all(|j| has(seen, j, i)) {
+                    count(total)
+                } else {
+                    NO_SAMPLE.into()
+                });
             }
             r
         })
@@ -278,7 +283,22 @@ fn empty(c: &TimeChart<'_>) -> Option<String> {
 
 /// Stacked columns, one per bucket: how much, and from where.
 pub(crate) fn columns(c: &TimeChart<'_>) -> String {
-    if let Some(e) = empty(c) {
+    draw_columns(c, None)
+}
+
+/// Stacked columns of what was counted only at times (the warnings logged,
+/// while the daemon ran): `seen[j][i]` says whether series `j` was counted
+/// in bucket `i`. A bucket without has no column, and says "no sample" in
+/// its tooltip and table, never a zero; a chart counted all zeros is drawn,
+/// not said to have nothing, so a zero is told from a time not counted.
+pub(crate) fn sampled_columns(c: &TimeChart<'_>, seen: &[Vec<bool>]) -> String {
+    draw_columns(c, Some(seen))
+}
+
+fn draw_columns(c: &TimeChart<'_>, seen: Option<&[Vec<bool>]>) -> String {
+    if seen.is_none_or(|rows| !rows.iter().flatten().any(|v| *v))
+        && let Some(e) = empty(c)
+    {
         return e;
     }
     let n = c.series.first().map_or(0, |s| s.values.len());
@@ -328,24 +348,36 @@ pub(crate) fn columns(c: &TimeChart<'_>) -> String {
         let rows: Vec<(&str, String, Slot)> = c
             .series
             .iter()
-            .map(|s| (s.name.as_str(), count(s.values.get(i).copied().unwrap_or(0)), s.slot))
+            .enumerate()
+            .map(|(j, s)| {
+                let v = if has(seen, j, i) {
+                    count(s.values.get(i).copied().unwrap_or(0))
+                } else {
+                    NO_SAMPLE.into()
+                };
+                (s.name.as_str(), v, s.slot)
+            })
             .collect();
+        let label = if (0..c.series.len()).all(|j| has(seen, j, i)) {
+            format!("{} {}", count(*total), c.unit)
+        } else {
+            NO_SAMPLE.into()
+        };
         let _ = write!(
             out,
             "<rect class=\"hit\" x=\"{:.1}\" y=\"{TOP}\" width=\"{band:.1}\" height=\"{ph}\"{}{}>\
-             <title>{}: {} {}</title></rect>",
+             <title>{}: {}</title></rect>",
             LEFT + band * i as f64,
             tip(&long, &rows),
             if n <= FOCUSABLE { " tabindex=\"0\"" } else { "" },
             esc(&long),
-            count(*total),
-            esc(c.unit),
+            esc(&label),
         );
     }
     x_axis(&mut out, n, x_of, |i| bucket_names(c.start + i as i64 * c.step, c.step).0);
     out.push_str("</svg>");
     let names: Vec<(&str, Slot)> = c.series.iter().map(|s| (s.name.as_str(), s.slot)).collect();
-    let inner = format!("{out}{}{}", legend(&names, false), time_table(c, None));
+    let inner = format!("{out}{}{}", legend(&names, false), time_table(c, seen, true));
     figure(c.id, c.title, c.note, &inner)
 }
 
@@ -504,7 +536,7 @@ fn draw_lines(c: &TimeChart<'_>, seen: Option<&[Vec<bool>]>) -> String {
     x_axis(&mut out, n, x_of, |i| bucket_names(c.start + i as i64 * c.step, c.step).0);
     out.push_str("</svg>");
     let names: Vec<(&str, Slot)> = c.series.iter().map(|s| (s.name.as_str(), s.slot)).collect();
-    let inner = format!("{out}{}{}", legend(&names, true), time_table(c, seen));
+    let inner = format!("{out}{}{}", legend(&names, true), time_table(c, seen, false));
     figure(c.id, c.title, c.note, &inner)
 }
 

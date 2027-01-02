@@ -2,7 +2,9 @@
 //! samples the daemon takes every few minutes: each bucket's most at any
 //! one sample, since what waits comes and goes between them (a mean over a
 //! day would flatten a queue that filled and drained to nothing). A bucket
-//! nothing was sampled in is a gap, never a zero.
+//! nothing was sampled in is a gap, never a zero. And the warnings and
+//! errors logged, which the daemon counts between its samplings: each
+//! bucket's sum.
 
 use std::collections::BTreeMap;
 
@@ -61,6 +63,24 @@ pub(crate) fn peak<'a>(
     for (t, v) in at {
         if let Some(Some(most)) = index(t, start, step, n).map(|i| &mut out[i]) {
             *most = (*most).max(v);
+        }
+    }
+    out
+}
+
+/// How many `samples` counted in each bucket (what was counted between
+/// samplings, such as the warnings logged): their sum; none in a bucket
+/// with no sample, when nothing was counting.
+pub(crate) fn summed<'a>(
+    samples: impl IntoIterator<Item = &'a Sample>,
+    start: i64,
+    step: i64,
+    n: usize,
+) -> Vec<Option<i64>> {
+    let mut out = vec![None; n];
+    for s in samples {
+        if let Some(i) = index(s.at, start, step, n) {
+            *out[i].get_or_insert(0) += s.value;
         }
     }
     out
@@ -177,6 +197,14 @@ mod tests {
             ]
         );
         assert!(waiting(&partners, &[], &ticks, 0, 3600, 1).is_empty(), "nothing waited");
+    }
+
+    /// What was counted is summed in each bucket; one with nothing
+    /// counted is none, not a zero.
+    #[test]
+    fn counts_are_summed_in_each_bucket() {
+        let s = [sample("warnings", 0, 2), sample("warnings", 300, 3), sample("warnings", 3600, 0)];
+        assert_eq!(summed(&s, 0, 3600, 3), [Some(5), Some(0), None]);
     }
 
     /// Drawn from the first bucket sampled; none sampled, nothing drawn.

@@ -688,10 +688,18 @@ listeners, the store worker, a pending restart), today's numbers, what
 waits and what's held, traffic over 24 hours to a year (per hour, day, or
 week, UTC), and over the same range what waited for each partner, what
 was held, and who was connected, each the most at once in the hour, day,
-or week (from the samples below, so a longer range starts at the first
-one), each partner's state and latest sessions with a Call now button,
-the warnings and errors since the start, the radio links, and the places
-for connections in use. `/sysop/partners/CALL` is one partner's history,
+or week, and the warnings and errors logged in each (from the samples
+below, so a longer range starts at the first one), each partner's state
+and latest sessions with a Call now button, the warnings and errors
+since the start, the radio links, and the places for connections in
+use. The warnings and errors are counted in the five minutes each was
+logged in, and written with the samples; a time with no count (the
+daemon wasn't running, or crashed before writing what it had) says "no
+sample" in the chart's table and tooltip, never zero. A crash loses what
+wasn't written yet: everything since the last write that worked, which
+is up to 5 minutes' worth unless writes were failing. A stop writes
+what's left, once (if that write fails, it isn't tried again), and
+anything shutting down logs after it isn't counted. `/sysop/partners/CALL` is one partner's history,
 with what waited for it over time, `/sysop/sessions` every forwarding
 session, called or answered, with what it did and why one failed.
 `/sysop/node` is the
