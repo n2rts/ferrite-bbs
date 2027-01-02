@@ -222,7 +222,7 @@ pub(crate) async fn overview(
         Err(r) => return r,
     };
     let snap = snapshot(&web);
-    let mut body = ui::updated(now);
+    let mut body = ui::updated(now, Some("all but the charts: reload the page for new ones"));
     body.push_str(&called_notice(q.called.as_deref(), &calls));
 
     // Health.
@@ -408,8 +408,9 @@ pub(crate) async fn overview(
         now,
     ));
 
-    // What went wrong, the radio, and room.
-    body.push_str("<div class=\"grid section\">");
+    // What went wrong, the radio, and room: live, like the numbers above
+    // that count them.
+    body.push_str("<div class=\"grid section\" id=\"status-details\" data-live=\"30\">");
     body.push_str(&events_card(&snap, now));
     body.push_str(&links_card(&snap, now));
     body.push_str(&capacity_card(&snap));

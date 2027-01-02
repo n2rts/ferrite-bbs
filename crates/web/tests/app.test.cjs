@@ -118,18 +118,32 @@ test("a refresh that fails says so until one works", async () => {
   assert.equal(p.notice.hidden, true, "nothing to say at first");
   await p.refresh(503, "busy");
   assert.equal(p.notice.hidden, false);
-  assert.match(p.notice.textContent, /Not up to date: this is the page as of \d\d:\d\d UTC/);
+  assert.equal(p.notice.textContent, "Not up to date: trying again every 30 seconds.");
   assert.deepEqual(p.replaced, []);
   await p.refresh(200, "all");
   assert.deepEqual(p.replaced, ["log"]);
   assert.equal(p.notice.hidden, true);
 });
 
+test("the server's Updated line goes with the sections, never alone, and no notice has a time", async () => {
+  const ids = ["updated", "health", "kpis", "partners", "status-details"];
+  const p = page(ids);
+  await p.refresh(503, "");
+  assert.deepEqual(p.replaced, []);
+  assert.doesNotMatch(p.notice.textContent, /\d\d:\d\d/);
+  await p.refresh(200, "all");
+  assert.deepEqual(p.replaced, ids);
+  assert.equal(p.notice.hidden, true);
+  await p.refresh(200, "updated");
+  assert.deepEqual(p.replaced, ids, "the time alone, without its sections, isn't shown");
+  assert.doesNotMatch(p.notice.textContent, /\d\d:\d\d/);
+});
+
 test("a page without its section says it changed", async () => {
   const p = page();
   await p.refresh(200, "something else");
   assert.equal(p.notice.hidden, false);
-  assert.match(p.notice.textContent, /page has changed/);
+  assert.equal(p.notice.textContent, "This page has changed: reload it to see it as it is now.");
   assert.deepEqual(p.replaced, []);
 });
 
@@ -153,7 +167,7 @@ test("a refresh that takes too long is given up, and the next one goes", async (
   p.giveUp();
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(p.notice.hidden, false);
-  assert.match(p.notice.textContent, /UTC/);
+  assert.equal(p.notice.textContent, "Not up to date: trying again every 30 seconds.");
   await p.refresh(200, "all");
   assert.equal(p.fetches, 2);
   assert.deepEqual(p.replaced, ["log"]);

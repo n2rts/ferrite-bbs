@@ -707,11 +707,16 @@ the last 5,000 since the daemon started, and the last 1,000 warnings and
 errors apart, as `[log]` filters them; the journal keeps the rest.
 
 The overview, the node page, and the newest page of the logs say above
-their live parts when those are as of ("Updated 17:57:12Z"). With scripts
-on, the live parts refresh every 30 seconds, and that time with them.
-A refresh that fails or takes over 25 seconds leaves them as they were,
-with a notice above them saying since when, until one works. Signed out
-in the meantime, the page is loaded again, which goes to the login.
+their live parts when those are as of, by the server's clock ("Updated
+17:57:12Z"), and what isn't live. With scripts on, the live parts
+refresh every 30 seconds, and that time with them: on the overview, all
+but the charts (health, today's numbers, partners, warnings and errors,
+radio links, and places for connections); on the node page, the ports
+(reload it for the charts, the node table, and who's been heard); the
+newest log lines. A refresh that fails or takes over 25 seconds leaves
+them, and that time, as they were, with a notice above them until one
+works. Signed out in the meantime, the page is loaded again, which goes
+to the login.
 
 `/station` is the station page: traffic, the partners and how they're
 doing, and the node's neighbors. Logged-in users see it; with `[web]

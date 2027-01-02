@@ -78,7 +78,7 @@ pub(crate) async fn logs(
     // matches nothing yet shows what comes to match it.
     let live = q.before.is_none();
     let updated =
-        if live { ui::updated(jiff::Timestamp::now().as_second()) } else { String::new() };
+        if live { ui::updated(jiff::Timestamp::now().as_second(), None) } else { String::new() };
     let mut body = format!(
         "{updated}<form class=\"card form wide\" method=\"get\" action=\"/sysop/logs\"><div class=\"field-row\">{}\
          <label class=\"field\"><span>Event</span><input name=\"event\" value=\"{}\" placeholder=\"forwarding.\" spellcheck=\"false\">\

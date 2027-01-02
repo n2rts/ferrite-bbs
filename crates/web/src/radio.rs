@@ -109,7 +109,7 @@ pub(crate) async fn node(
     let heard = web.mailbox.heard.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let ports: Vec<String> = snap.links.iter().map(|l| l.port.clone()).collect();
     // The ports, now.
-    let mut body = ui::updated(now);
+    let mut body = ui::updated(now, Some("the ports only: reload the page for the rest"));
     if snap.links.is_empty() {
         body.push_str("<div class=\"card\" id=\"ports\" data-live=\"30\"><p class=\"empty\">No AXIP ports: the node isn't running.</p></div>");
     } else {

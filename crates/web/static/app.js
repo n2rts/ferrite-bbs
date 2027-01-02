@@ -99,21 +99,22 @@
   // 30 seconds, and not while the tab is hidden. The old one stays, dimmed,
   // until the new one is in. A refresh that fails, takes too long, or
   // comes back without every section leaves them all as they were, and
-  // says so above them until one works; signed out (the server sends the
-  // fetch elsewhere), the page is loaded again, and the server says where
-  // to go. Every live section is on its page whatever it holds, so one
-  // missing means the page isn't what it was: reload it to see it now.
+  // says so above them until one works, with no time of its own: the
+  // time they're as of is the server's, on its Updated line (the first
+  // live section, just below), never the browser's clock, which needn't
+  // agree. Signed out (the server sends the fetch elsewhere), the page is
+  // loaded again, and the server says where to go. Every live section is
+  // on its page whatever it holds, so one missing means the page isn't
+  // what it was: reload it to see it now.
   var live = document.querySelectorAll("[data-live][id]");
   if (live.length) {
     var every = Math.max(30, Number(live[0].getAttribute("data-live")) || 30) * 1000;
     var busy = false;
-    var shownAt = new Date();
     var stale = document.createElement("p");
     stale.className = "alert warn";
     stale.setAttribute("role", "status");
     stale.hidden = true;
     live[0].before(stale);
-    var utc = function (d) { return d.toISOString().slice(11, 16) + " UTC"; };
     window.setInterval(function () {
       if (busy || document.hidden) return;
       busy = true;
@@ -143,14 +144,12 @@
             live[i].replaceWith(node);
             return node;
           });
-          shownAt = new Date();
           stale.hidden = true;
         })
         .catch(function (e) {
           stale.textContent = e && e.message === "changed"
-            ? "This page has changed since " + utc(shownAt) + ": reload it to see it as it is now."
-            : "Not up to date: this is the page as of " + utc(shownAt) + ". Trying again every " +
-              every / 1000 + " seconds.";
+            ? "This page has changed: reload it to see it as it is now."
+            : "Not up to date: trying again every " + every / 1000 + " seconds.";
           stale.hidden = false;
         })
         .finally(function () {
