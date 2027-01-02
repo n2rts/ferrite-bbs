@@ -212,9 +212,15 @@ once that long has gone by since its latest session, called or calling
 in, connected or not (`forwarding.polling`). The check is made at each
 round, so the calls come at the first round after, and never more often
 than the rounds; `check-config` says so, with a warning if `poll_minutes`
-is less than `interval_minutes`. A session with nothing to move is
-recorded like any other, and ends well. A reload takes a change at the
-next round.
+is less than `interval_minutes`. It allows a second for each minute
+polled, up to a minute, for the time a round's call takes to begin: a
+poll every 60 minutes with 30-minute rounds comes every hour, not every
+90 minutes, and a short poll keeps its wait. A poll that has to wait for
+a slot (`[forward] max_sessions`) is decided again once it has one, and
+isn't made if the partner has called in meanwhile. A session with
+nothing to move is recorded like any other, and ends well. A reload
+takes a change at the next round; calls already waiting keep their
+round's settings.
 
 **TLS.** If you use `[tls]`, the daemon can't read `/etc/letsencrypt/live`.
 Have certbot copy the files to it on each renewal, with a deploy hook in

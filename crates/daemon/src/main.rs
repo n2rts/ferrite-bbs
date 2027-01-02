@@ -557,7 +557,8 @@ fn check_config(config_path: PathBuf, database: bool) -> anyhow::Result<ExitCode
                         // often than those come.
                         if let Some(m) = p.poll_minutes {
                             let round = loaded.config.forward.interval_minutes.max(1);
-                            if ways.iter().any(Result::is_ok) {
+                            let callable = ways.iter().any(Result::is_ok);
+                            if callable {
                                 say!("            polled every {m} minutes, mail or not");
                             } else {
                                 eprintln!(
@@ -566,7 +567,7 @@ fn check_config(config_path: PathBuf, database: bool) -> anyhow::Result<ExitCode
                                     p.call
                                 );
                             }
-                            if m < round {
+                            if callable && m < round {
                                 eprintln!(
                                     "warning: partner {}: poll_minutes = {m} is less than \
                                      [forward] interval_minutes = {round}: partners are looked \

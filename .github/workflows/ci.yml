@@ -34,8 +34,10 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --all-targets --locked
-      # Ignored in the run above: it needs a process-wide log subscriber.
+      # Ignored in the run above, and run on their own: they need a
+      # process-wide log subscriber, or read the process-wide log ring.
       - run: cargo test --locked -p ferrite-daemon --lib -- --ignored --exact node::tests::a_late_confirmation_after_the_slot_is_reused_is_recorded_once
+      - run: cargo test --locked -p ferrite-daemon --lib -- --ignored --exact forward::tests::a_poll_is_logged_with_its_partner_and_session
 
   # Dependency licenses, advisories, and sources (see deny.toml).
   deny:

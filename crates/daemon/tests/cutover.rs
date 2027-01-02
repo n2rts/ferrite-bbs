@@ -151,6 +151,12 @@ fn check_config_says_how_each_partner_is_reached() {
     let (out, err) = write(named, "[[partner]]\ncall = 'Q3DEF'\npoll_minutes = 60\n");
     assert!(err.contains("warning: partner Q3DEF: poll_minutes does nothing"), "{err}");
     assert!(!out.contains("polled"), "{out}");
+    let (_, err) = write(
+        &format!("{named}[forward]\ninterval_minutes = 180\n"),
+        "[[partner]]\ncall = 'Q3DEF'\npoll_minutes = 60\n",
+    );
+    assert!(err.contains("poll_minutes does nothing"), "{err}");
+    assert!(!err.contains("so it's polled every"), "{err}");
 }
 
 /// A lost phone: the operator removes an account's one-time codes, and

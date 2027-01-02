@@ -286,7 +286,26 @@ impl CallOne {
         use tracing::Instrument;
         let call = self.partner.call.to_uppercase();
         let slot = self.slots.take(|| self.settings.get().max_sessions).await;
-        // It may have called in while this call waited.
+        // A poll that waited for its slot is decided again, still by its
+        // round's settings (F112): the partner may have called in and had
+        // its turn meanwhile. Mail queued since makes it an ordinary call.
+        let poll = if self.poll {
+            match due(&self.fwd.store, &self.partner, jiff::Timestamp::now()).await {
+                Ok(why) => why == Why::Poll,
+                Err(why) => {
+                    tracing::debug!(
+                        event = "forwarding.not_calling", partner = %call, reason = %why,
+                        "forwarding: not calling",
+                    );
+                    drop(slot);
+                    lock(&self.calling).remove(&call);
+                    return;
+                }
+            }
+        } else {
+            false
+        };
+        // It may have called in while this call waited, and be in session.
         let result = match self.fwd.sessions.begin(&call) {
             None => {
                 tracing::debug!(
@@ -301,7 +320,7 @@ impl CallOne {
                 // The session's span covers the time limit and the summary
                 // too, so they're logged with its session number.
                 let session_span = ferrite_fwd::session_span(&call, "call");
-                if self.poll {
+                if poll {
                     session_span.in_scope(|| {
                         tracing::info!(
                             event = "forwarding.polling", partner = %call,
@@ -653,9 +672,11 @@ enum Why {
     Poll,
 }
 
-/// The slack a poll has: a round's call begins a little after the round
-/// does, so without it a partner polled every so many rounds' worth of
-/// minutes would be called a round late each time.
+/// The most slack a poll has: a round's call begins a little after the
+/// round does, so without any a partner polled every so many rounds' worth
+/// of minutes would be called a round late each time. It's a second for
+/// each minute polled, up to this: a whole minute would leave a poll every
+/// minute or two no wait at all after the latest session.
 const POLL_GRACE_SECS: i64 = 60;
 
 /// Whether a round at `now` calls `p`, and why; or why not.
@@ -690,10 +711,12 @@ async fn due(store: &StoreHandle, p: &Partner, now: jiff::Timestamp) -> Result<W
 
 /// Whether a partner polled every `minutes` is due at `now` (Unix
 /// seconds), its latest session having begun at `last` (if it has had
-/// one), allowing [`POLL_GRACE_SECS`].
+/// one), less a second's grace for each of its minutes, up to
+/// [`POLL_GRACE_SECS`].
 fn poll_due(minutes: u64, last: Option<i64>, now: i64) -> bool {
     let every = i64::try_from(minutes.saturating_mul(60)).unwrap_or(i64::MAX);
-    last.is_none_or(|t| now.saturating_sub(t).saturating_add(POLL_GRACE_SECS) >= every)
+    let grace = POLL_GRACE_SECS.min(every / 60);
+    last.is_none_or(|t| now.saturating_sub(t).saturating_add(grace) >= every)
 }
 
 /// `ax25 PORT CALL`: the partner's BBS, straight over AX.25 on one of the
@@ -1299,8 +1322,116 @@ mod tests {
         fwd.store.read(move |s| s.sessions(&f, 0, 10)).await.unwrap().unwrap().0
     }
 
+    /// #20: a poll due at its round, waiting behind another call for the
+    /// one slot, while the partner calls in and finishes (`incoming`), or a
+    /// reload turns polling off (`disable`); how many calls were made.
+    async fn poll_waiting_for_a_slot(incoming: bool, disable: bool) -> usize {
+        use ferrite_store::Direction;
+        use std::sync::Arc;
+        let addr = working_partner().await;
+        let fwd = Arc::new(forwarder("Q1ABC", &[("Q3DEF", &format!("telnet {addr}"))]));
+        let mut p = fwd.routes.get().partner[0].clone();
+        p.poll_minutes = Some(120);
+        let config: ferrite_config::Config =
+            toml::from_str("[station]\ncallsign = 'Q1ABC'").unwrap();
+        let registry = Arc::new(crate::registry::Registry::new("t".into(), &config));
+        let login =
+            ferrite_config::ForwardLogin { login: "Q1ABC".into(), password: Some("pw".into()) };
+        let settings = super::Live::new(crate::reload::ForwardSettings {
+            generation: 0,
+            partners: vec![p.clone()],
+            logins: [("Q3DEF".to_string(), login)].into(),
+            interval: std::time::Duration::from_secs(1800),
+            max_sessions: 1,
+            session_limit: std::time::Duration::from_secs(5),
+            source: None,
+        });
+        let slots = Arc::new(super::Slots::default());
+        let blocker = slots.take(|| 1).await;
+        let calling = Arc::new(std::sync::Mutex::new(["Q3DEF".to_string()].into()));
+        let now = jiff::Timestamp::now();
+        assert_eq!(super::due(&fwd.store, &p, now).await, Ok(super::Why::Poll));
+        let call = super::CallOne {
+            fwd: fwd.clone(),
+            node: None,
+            registry,
+            settings: settings.clone(),
+            slots,
+            calling: calling.clone(),
+            partner: p,
+            logins: settings.get(),
+            poll: true,
+        };
+        let pending = call.run();
+        tokio::pin!(pending);
+        tokio::select! { biased;
+            _ = &mut pending => panic!("it went ahead without a slot"),
+            _ = std::future::ready(()) => {}
+        }
+        if incoming {
+            let guard = fwd.sessions.begin("Q3DEF").unwrap();
+            let rec =
+                crate::history::begin(&fwd.store, "Q3DEF", Direction::Answer, "telnet", false)
+                    .await;
+            rec.end(&Ok(()), &ferrite_fwd::Summary::default(), None, true).await;
+            drop(guard);
+        }
+        if disable {
+            let mut changed = (*settings.get()).clone();
+            changed.generation += 1;
+            changed.partners[0].poll_minutes = None;
+            settings.set(changed);
+        }
+        drop(blocker);
+        pending.await;
+        assert!(!super::lock(&calling).contains("Q3DEF"), "no longer waiting or calling");
+        assert!(!fwd.sessions.contains("Q3DEF"));
+        let rows = history(&fwd, "Q3DEF").await;
+        rows.into_iter().filter(|r| r.direction == Direction::Call).count()
+    }
+
+    /// #20: a poll that waited for a slot is decided again once it has one,
+    /// and isn't made if the partner called in meanwhile: it had its turn.
+    #[tokio::test]
+    async fn a_waiting_poll_isnt_made_once_the_partner_has_called_in() {
+        assert_eq!(poll_waiting_for_a_slot(true, false).await, 0);
+    }
+
+    /// #20: decided again by its round's settings, as the round's other
+    /// calls are (F112): a reload meanwhile counts from the next round.
+    #[tokio::test]
+    async fn a_waiting_poll_keeps_its_rounds_settings() {
+        assert_eq!(poll_waiting_for_a_slot(false, true).await, 1);
+    }
+
+    /// #20: a poll says so in the log (`forwarding.polling`), with its
+    /// partner, in its session's span.
+    #[tokio::test]
+    #[ignore = "reads the process-wide log ring; run on its own"]
+    async fn a_poll_is_logged_with_its_partner_and_session() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(crate::logring::Layer),
+        );
+        let query = crate::logring::Query {
+            event: Some("forwarding.polling".into()),
+            text: Some("Q3DEF".into()),
+            limit: 100,
+            ..Default::default()
+        };
+        let after = crate::logring::query(&query).0.first().map(|l| l.seq);
+        assert_eq!(poll_waiting_for_a_slot(false, false).await, 1);
+        let lines = crate::logring::query(&crate::logring::Query { after, ..query }).0;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        // (The ring's event filter is a prefix.)
+        assert_eq!(lines[0].event, "forwarding.polling");
+        assert!(lines[0].spans.iter().any(|(k, v)| k == "session" && !v.is_empty()));
+        assert!(lines[0].fields.iter().any(|(k, v)| k == "partner" && v == "Q3DEF"));
+    }
+
     /// #20: a poll falls due its minutes after the latest session began,
-    /// less a minute's grace for the time a round's call takes to begin.
+    /// less a second's grace for each of them (up to a minute), for the
+    /// time a round's call takes to begin: a short poll keeps its wait.
     #[test]
     fn a_poll_is_due_its_minutes_after_the_latest_session() {
         use super::poll_due;
@@ -1310,6 +1441,12 @@ mod tests {
         assert!(poll_due(60, Some(now - 3600), now));
         assert!(poll_due(60, Some(now - 3540), now), "a minute's grace");
         assert!(!poll_due(60, Some(now - 3539), now));
+        for (minutes, grace) in [(1, 1), (2, 2), (31, 31), (120, 60)] {
+            let every = minutes as i64 * 60;
+            assert!(poll_due(minutes, Some(now - every + grace), now), "{minutes}");
+            assert!(!poll_due(minutes, Some(now - every + grace + 1), now), "{minutes}");
+        }
+        assert!(!poll_due(1, Some(now), now), "not at once");
         assert!(!poll_due(60, Some(now + 10), now), "the clock went back");
         assert!(!poll_due(u64::MAX, Some(0), now), "no overflow");
     }
