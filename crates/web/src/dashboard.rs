@@ -222,7 +222,8 @@ pub(crate) async fn overview(
         Err(r) => return r,
     };
     let snap = snapshot(&web);
-    let mut body = called_notice(q.called.as_deref(), &calls);
+    let mut body = ui::updated(now);
+    body.push_str(&called_notice(q.called.as_deref(), &calls));
 
     // Health.
     body.push_str(&health(&snap, now));
@@ -325,7 +326,7 @@ pub(crate) async fn overview(
     // What waited, what was held, and who was connected, over time, from
     // the samples (kept 35 days, so a longer range starts at the first).
     let ticks: Vec<i64> = held_samples.iter().map(|s| s.at).collect();
-    let note = format!("most at once, {}", range.note());
+    let note = sampled::note(&format!("most at once {}", range.note()));
     let sampled_chart = |id, title, r: &sampled::Readings, unit, empty| TimeChart {
         id,
         title,
@@ -826,7 +827,7 @@ pub(crate) async fn partner(
         b.step,
         n,
     );
-    let note = format!("most at once, {}", range.note());
+    let note = sampled::note(&format!("most at once {}", range.note()));
     let waited_chart = TimeChart {
         id: "partner-waiting",
         title: "Waiting for it",

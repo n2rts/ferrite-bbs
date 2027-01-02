@@ -73,8 +73,14 @@ pub(crate) async fn logs(
         s.push_str("</select></label>");
         s
     };
+    // The newest page follows the log as it grows, an older one stays: the
+    // lines and the link to older ones change together, and a filter that
+    // matches nothing yet shows what comes to match it.
+    let live = q.before.is_none();
+    let updated =
+        if live { ui::updated(jiff::Timestamp::now().as_second()) } else { String::new() };
     let mut body = format!(
-        "<form class=\"card form wide\" method=\"get\" action=\"/sysop/logs\"><div class=\"field-row\">{}\
+        "{updated}<form class=\"card form wide\" method=\"get\" action=\"/sysop/logs\"><div class=\"field-row\">{}\
          <label class=\"field\"><span>Event</span><input name=\"event\" value=\"{}\" placeholder=\"forwarding.\" spellcheck=\"false\">\
          <span class=\"hint\">A component, or the start of an event's name.</span></label>\
          <label class=\"field\"><span>Text</span><input type=\"search\" name=\"q\" value=\"{}\" placeholder=\"a call, an address, a BID\"></label></div>\
@@ -83,10 +89,7 @@ pub(crate) async fn logs(
         esc(&q.event),
         esc(&q.q),
     );
-    // The newest page follows the log as it grows, an older one stays: the
-    // lines and the link to older ones change together, and a filter that
-    // matches nothing yet shows what comes to match it.
-    let live = if q.before.is_none() { " data-live=\"30\"" } else { "" };
+    let live = if live { " data-live=\"30\"" } else { "" };
     let _ = write!(body, "<div id=\"log\"{live}>");
     if lines.is_empty() {
         body.push_str(

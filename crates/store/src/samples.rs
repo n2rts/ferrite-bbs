@@ -3,9 +3,15 @@
 //! each radio link up or down and the frames through its port. A metric
 //! is a name (`queued:Q2XYZ`, `up:AXIP-1`), a time, and a value.
 
+use std::time::Duration;
+
 use rusqlite::params;
 
 use crate::{Result, Store};
+
+/// How often the daemon samples (its `sampler`), and so the finest the
+/// samples go: the web's charts of them say so.
+pub const SAMPLE_EVERY: Duration = Duration::from_secs(300);
 
 /// One sampled value.
 #[derive(Debug, Clone, PartialEq, Eq)]

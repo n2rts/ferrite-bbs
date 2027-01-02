@@ -496,6 +496,18 @@ pub(crate) fn day(t: i64, now: i64) -> String {
     format!("<time datetime=\"{date}\">{word}</time>")
 }
 
+/// When a page's live sections are as of, `now`, to the second: `Updated
+/// 17:57:12Z`. First in the page's body, under its title (and so before
+/// the first of them): it's live itself, so a refresh brings the new time
+/// with the new sections, and app.js says above it when one can't be had.
+pub(crate) fn updated(now: i64) -> String {
+    let t = jiff::Timestamp::from_second(now).unwrap_or_default();
+    format!(
+        "<p class=\"updated\" id=\"updated\" data-live=\"30\">Updated <time datetime=\"{t}\">{}</time></p>",
+        t.strftime("%H:%M:%SZ")
+    )
+}
+
 /// A `<time>` element: the UTC time, with how long ago as its title.
 pub(crate) fn when(t: i64, now: i64) -> String {
     let iso = jiff::Timestamp::from_second(t).map(|t| t.to_string()).unwrap_or_default();

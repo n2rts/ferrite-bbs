@@ -5,7 +5,6 @@
 //! `history::prune` removes older ones.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use ferrite_mailbox::Context;
 use ferrite_store::StoreHandle;
@@ -13,8 +12,9 @@ use tokio::sync::watch;
 
 use crate::registry::Registry;
 
-/// How often the numbers are sampled.
-pub const SAMPLE_EVERY: Duration = Duration::from_secs(300);
+/// How often the numbers are sampled (the store's, so the web's charts
+/// can say it).
+pub use ferrite_store::SAMPLE_EVERY;
 
 /// How long samples are kept, in days.
 pub const SAMPLES_DAYS: i64 = 35;
@@ -90,6 +90,7 @@ pub async fn sample(
 mod tests {
     use super::*;
     use ferrite_store::{NewMessage, Store};
+    use std::time::Duration;
 
     /// The first sample is taken at once, at a multiple of the interval:
     /// what waits for each queue, what's held, connections, nodes known,

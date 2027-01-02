@@ -108,9 +108,32 @@ fn now() -> i64 {
     jiff::Timestamp::now().as_second()
 }
 
+/// Where a page's "Updated" line is, having checked it's first in the
+/// body, under the title, and so the first of the page's live sections
+/// (app.js says above it when a refresh fails), and gives the time now, to
+/// the second.
+fn updated(page: &str) -> usize {
+    let open = "<p class=\"updated\" id=\"updated\" data-live=\"30\">Updated <time datetime=\"";
+    let at = page.find(open).expect("an Updated line");
+    assert_eq!(block(page, "<div class=\"page-head\">").1, at, "under the title: {page}");
+    assert_eq!(page.find("data-live"), Some(at + open.find("data-live").unwrap()), "{page}");
+    let iso = page[at + open.len()..].split('"').next().unwrap();
+    let t: jiff::Timestamp = iso.parse().unwrap();
+    let time = format!("{open}{iso}\">{}</time></p>", t.strftime("%H:%M:%SZ"));
+    assert!(page[at..].starts_with(&time), "{page}");
+    assert!((now() - t.as_second()).abs() <= 5, "{iso}");
+    at
+}
+
 /// The `<div>` with `id`, from its start to its end.
 fn div<'a>(page: &'a str, id: &str) -> &'a str {
-    let start = page.find(&format!("<div id=\"{id}\"")).expect(id);
+    let (start, end) = block(page, &format!("<div id=\"{id}\""));
+    &page[start..end]
+}
+
+/// Where the `<div>` that `open` starts begins and ends.
+fn block(page: &str, open: &str) -> (usize, usize) {
+    let start = page.find(open).expect(open);
     let mut depth = 0;
     let mut at = start;
     loop {
@@ -125,7 +148,7 @@ fn div<'a>(page: &'a str, id: &str) -> &'a str {
                 depth -= 1;
                 at = close + 6;
                 if depth == 0 {
-                    return &page[start..at];
+                    return (start, at);
                 }
             }
         }
@@ -301,10 +324,12 @@ async fn the_overview_shows_health_numbers_traffic_and_partners() {
     assert_eq!(status, 200, "{r}");
     // Health, from the daemon.
     assert!(r.contains("<span class=\"status good\">Ready</span>"), "{r}");
-    // The parts that change by the minute refresh themselves (app.js).
+    // The parts that change by the minute refresh themselves (app.js),
+    // and the time they're as of with them.
     for part in ["health", "kpis", "partners"] {
         assert!(r.contains(&format!("id=\"{part}\" data-live=\"30\"")), "{part}: {r}");
     }
+    assert!(updated(&r) < r.find("id=\"health\"").unwrap(), "{r}");
     assert!(r.contains("1 of 1 listeners up"), "{r}");
     // Today's numbers, from the store.
     assert!(
@@ -363,7 +388,10 @@ async fn what_waited_and_was_held_is_charted_from_the_samples() {
     for title in ["Waiting for partners", "Held", "Connected"] {
         assert!(r.contains(&format!("<h3>{title}</h3>")), "{title}: {r}");
     }
-    assert!(r.contains("most at once, per hour, UTC"), "{r}");
+    for id in ["waiting", "held", "connected"] {
+        let c = chart(&r, id);
+        assert!(c.contains("sampled every 5 minutes, most at once per hour, UTC"), "{c}");
+    }
     let waiting = chart(&r, "waiting");
     assert_eq!(most(&waiting), Some(5), "{waiting}");
     assert!(waiting.contains("Q3DEF"), "{waiting}");
@@ -384,7 +412,9 @@ async fn what_waited_and_was_held_is_charted_from_the_samples() {
         .unwrap();
     let (_, r) = request(addr, "GET", "/sysop/partners/q3def?range=24h", &op, "").await;
     assert!(r.contains("<h3>Waiting for it</h3>"), "{r}");
-    assert_eq!(most(&chart(&r, "partner-waiting")), Some(5));
+    let c = chart(&r, "partner-waiting");
+    assert_eq!(most(&c), Some(5));
+    assert!(c.contains("sampled every 5 minutes, most at once per hour, UTC"), "{c}");
     let (_, r) = request(addr, "GET", "/sysop/partners/q2xyz?range=24h", &op, "").await;
     let c = chart(&r, "partner-waiting");
     assert_eq!(most(&c), Some(0), "sampled, nothing waiting: {c}");
@@ -542,6 +572,7 @@ async fn the_newest_log_page_refreshes_with_its_link_and_when_empty() {
     let op = login(addr, "Q1ABC").await;
     let (_, r) = request(addr, "GET", "/sysop/logs", &op, "").await;
     assert_eq!(r.matches("<div").count(), r.matches("</div>").count(), "each closed: {r}");
+    assert!(updated(&r) < r.find("<div id=\"log\"").unwrap(), "{r}");
     let live = div(&r, "log");
     assert!(live.starts_with("<div id=\"log\" data-live=\"30\">"), "{live}");
     assert!(live.contains("forwarding.connected"), "{live}");
@@ -566,8 +597,10 @@ async fn the_node_page_shows_the_ports_and_their_history() {
     assert!(r.contains("<td class=\"num\">1,234</td><td class=\"num\">987</td>"), "frames: {r}");
     assert!(r.contains("<td class=\"num\">56.8K</td><td class=\"num\">43.2K</td>"), "bytes: {r}");
     assert!(r.contains("id=\"ports\" data-live=\"30\""), "{r}");
+    assert!(updated(&r) < r.find("id=\"ports\"").unwrap(), "{r}");
     // Over time: the counters' rises (60 + 60 + 80 in, half that out).
     assert!(r.contains("<h3>Frames through each port</h3>"), "{r}");
+    assert_eq!(r.matches("sampled every 5 minutes, per hour, UTC").count(), 3, "each chart: {r}");
     let table = &r[r.find("id=\"port-frames\"").unwrap()..];
     let table = &table[table.find("<details").unwrap()..table.find("</details>").unwrap()];
     let total: i64 = table

@@ -17,6 +17,21 @@ use crate::traffic::slot_of;
 /// it, so one without a reading then had nothing.
 pub(crate) const TICK: &str = "held";
 
+/// A chart of samples' note: how often they're taken, then `what` each
+/// point is (`per hour, UTC`).
+pub(crate) fn note(what: &str) -> String {
+    format!("sampled every {}, {what}", every(ferrite_store::SAMPLE_EVERY.as_secs()))
+}
+
+/// An interval of `secs`, in words: `5 minutes`, `minute`, `90 seconds`.
+fn every(secs: u64) -> String {
+    match (secs / 60, secs % 60) {
+        (1, 0) => "minute".into(),
+        (m, 0) => format!("{m} minutes"),
+        _ => format!("{secs} seconds"),
+    }
+}
+
 /// Bucket `t` falls in, of `n` from `start`, if any.
 fn index(t: i64, start: i64, step: i64, n: usize) -> Option<usize> {
     let i = (t - start).div_euclid(step);
@@ -174,5 +189,13 @@ mod tests {
         assert_eq!(r.seen, [vec![true, true]]);
         let r = readings(named, &[], 0, 3600, 3);
         assert!(!r.sampled && r.series[0].values.is_empty());
+    }
+
+    /// The note says how often, in minutes when it's whole ones.
+    #[test]
+    fn the_interval_is_said_in_words() {
+        assert_eq!(note("per hour, UTC"), "sampled every 5 minutes, per hour, UTC");
+        let said: Vec<String> = [60, 300, 90, 30].into_iter().map(every).collect();
+        assert_eq!(said, ["minute", "5 minutes", "90 seconds", "30 seconds"]);
     }
 }

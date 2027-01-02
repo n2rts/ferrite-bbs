@@ -108,9 +108,8 @@ pub(crate) async fn node(
     let nodes = web.mailbox.nodes.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let heard = web.mailbox.heard.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let ports: Vec<String> = snap.links.iter().map(|l| l.port.clone()).collect();
-    let mut body = String::new();
-
     // The ports, now.
+    let mut body = ui::updated(now);
     if snap.links.is_empty() {
         body.push_str("<div class=\"card\" id=\"ports\" data-live=\"30\"><p class=\"empty\">No AXIP ports: the node isn't running.</p></div>");
     } else {
@@ -205,10 +204,11 @@ pub(crate) async fn node(
     };
     let (uptime, uptime_seen) = readings(uptime);
     let (known, known_seen) = readings(known);
+    let note = crate::sampled::note(range.note());
     let chart = |id, title, series, unit, empty| TimeChart {
         id,
         title,
-        note: range.note(),
+        note: &note,
         start: start + skip as i64 * b.step,
         step: b.step,
         series,

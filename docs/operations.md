@@ -701,11 +701,14 @@ of the time each link was up, and the NET/ROM nodes known, from numbers
 the daemon samples every 5 minutes and keeps 35 days (a time with no
 sample, such as while the daemon was stopped, is a gap and says "no
 sample", never a link down); then the node table and who's been heard.
+Each chart drawn from these samples says how often they're taken.
 `/sysop/logs` has the latest log lines, by level, component, and text:
 the last 5,000 since the daemon started, and the last 1,000 warnings and
 errors apart, as `[log]` filters them; the journal keeps the rest.
 
-With scripts on, the live parts of these pages refresh every 30 seconds.
+The overview, the node page, and the newest page of the logs say above
+their live parts when those are as of ("Updated 17:57:12Z"). With scripts
+on, the live parts refresh every 30 seconds, and that time with them.
 A refresh that fails or takes over 25 seconds leaves them as they were,
 with a notice above them saying since when, until one works. Signed out
 in the meantime, the page is loaded again, which goes to the login.

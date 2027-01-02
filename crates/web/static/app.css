@@ -206,6 +206,9 @@ hr { border: 0; border-top: 1px solid var(--border); margin: 1.5em 0; }
 }
 .page-head h1 { margin: 0; overflow-wrap: anywhere; }
 .page-head .sub { color: var(--ink-2); margin: 0.25rem 0 0; font-size: 0.9rem; }
+.updated { color: var(--ink-2); margin: 0 0 1.25rem; font-size: 0.85rem; }
+/* Under the title as its last line; a notice between them moves it down. */
+.page-head + .updated { margin-top: -1rem; }
 .crumbs { font-size: 0.85rem; color: var(--ink-2); margin-bottom: 0.25rem; }
 .footer { color: var(--muted); font-size: 0.8rem; margin-top: 3rem; }
 
