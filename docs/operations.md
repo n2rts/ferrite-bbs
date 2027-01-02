@@ -686,11 +686,15 @@ check and the daemon should be the same build.
 The web's sysop pages show it at a glance: `/sysop` has the health (ready,
 listeners, the store worker, a pending restart), today's numbers, what
 waits and what's held, traffic over 24 hours to a year (per hour, day, or
-week, UTC), each partner's state and latest sessions with a Call now
-button, the warnings and errors since the start, the radio links, and the
-places for connections in use. `/sysop/partners/CALL` is one partner's
-history, `/sysop/sessions` every forwarding session, called or
-answered, with what it did and why one failed. `/sysop/node` is the
+week, UTC), and over the same range what waited for each partner, what
+was held, and who was connected, each the most at once in the hour, day,
+or week (from the samples below, so a longer range starts at the first
+one), each partner's state and latest sessions with a Call now button,
+the warnings and errors since the start, the radio links, and the places
+for connections in use. `/sysop/partners/CALL` is one partner's history,
+with what waited for it over time, `/sysop/sessions` every forwarding
+session, called or answered, with what it did and why one failed.
+`/sysop/node` is the
 node: each AXIP port's link, neighbor, and frames and bytes in and out,
 and over the last day, week, or month the traffic on each port, how much
 of the time each link was up, and the NET/ROM nodes known, from numbers

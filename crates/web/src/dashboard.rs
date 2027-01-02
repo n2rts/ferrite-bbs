@@ -14,6 +14,7 @@ use serde::Deserialize;
 
 use crate::charts::{self, Mark, TimeChart};
 use crate::insights::Snapshot;
+use crate::sampled;
 use crate::traffic::{self, Range};
 use crate::ui::{self, Nav, Page};
 use crate::{Login, Web, esc, seg};
@@ -196,6 +197,11 @@ pub(crate) async fn overview(
                 s.forward_unresolved(ferrite_routing::SMTP_QUEUE)?.len(),
                 strips,
                 s.area_traffic(start, 8)?,
+                (
+                    s.samples("queued:", start)?,
+                    s.samples(sampled::TICK, start)?,
+                    s.samples("sessions", start)?,
+                ),
             ))
         })
         .await;
@@ -210,6 +216,7 @@ pub(crate) async fn overview(
         unconfirmed,
         strips,
         areas,
+        (queued_samples, held_samples, session_samples),
     ) = match got {
         Ok(g) => g,
         Err(r) => return r,
@@ -313,6 +320,79 @@ pub(crate) async fn overview(
         charts::columns(&outbound),
         charts::columns(&kinds),
         charts::bars("areas", "Busiest areas", range.label(), "messages", &areas),
+    );
+
+    // What waited, what was held, and who was connected, over time, from
+    // the samples (kept 35 days, so a longer range starts at the first).
+    let ticks: Vec<i64> = held_samples.iter().map(|s| s.at).collect();
+    let note = format!("most at once, {}", range.note());
+    let sampled_chart = |id, title, r: &sampled::Readings, unit, empty| TimeChart {
+        id,
+        title,
+        note: &note,
+        start: r.start,
+        step: b.step,
+        series: r.series.clone(),
+        unit,
+        empty,
+    };
+    let none_sampled = "Nothing sampled in this time.";
+    let waited = sampled::readings(
+        sampled::waiting(&calls, &queued_samples, &ticks, start, b.step, n),
+        &ticks,
+        start,
+        b.step,
+        n,
+    );
+    let held_over_time = sampled::readings(
+        vec![(
+            "Held".into(),
+            charts::Slot::S(1),
+            sampled::peak(&ticks, &held_samples, start, b.step, n),
+        )],
+        &ticks,
+        start,
+        b.step,
+        n,
+    );
+    let session_times: Vec<i64> = session_samples.iter().map(|s| s.at).collect();
+    let connected = sampled::readings(
+        vec![(
+            "Connected".into(),
+            charts::Slot::S(1),
+            sampled::peak(&session_times, &session_samples, start, b.step, n),
+        )],
+        &session_times,
+        start,
+        b.step,
+        n,
+    );
+    let _ = write!(
+        body,
+        "<div class=\"grid two section\"><section class=\"card\">{}</section>\
+         <section class=\"card\">{}</section><section class=\"card\">{}</section></div>",
+        charts::readings(
+            &sampled_chart(
+                "waiting",
+                "Waiting for partners",
+                &waited,
+                "messages",
+                if waited.sampled {
+                    "Nothing waited for partners in this time."
+                } else {
+                    none_sampled
+                },
+            ),
+            &waited.seen
+        ),
+        charts::readings(
+            &sampled_chart("held", "Held", &held_over_time, "messages", none_sampled),
+            &held_over_time.seen
+        ),
+        charts::readings(
+            &sampled_chart("connected", "Connected", &connected, "sessions", none_sampled),
+            &connected.seen
+        ),
     );
 
     // Partners.
@@ -661,10 +741,11 @@ pub(crate) async fn partner(
                 s.forward_waiting()?.into_iter().find(|w| w.0 == c),
                 list,
                 total,
+                (s.samples(&format!("queued:{c}"), start)?, s.samples(sampled::TICK, start)?),
             ))
         })
         .await;
-    let (history, totals, forwarded, starts, waiting, list, total) = match got {
+    let (history, totals, forwarded, starts, waiting, list, total, (queued, ticks)) = match got {
         Ok(g) => g,
         Err(r) => return r,
     };
@@ -734,9 +815,32 @@ pub(crate) async fn partner(
         unit: "messages",
         empty: "Nothing exchanged in this time.",
     };
+    // What waited for it, over time, from the samples (its queue's alone:
+    // the prefix would take a longer call's too).
+    let ticks: Vec<i64> = ticks.iter().map(|s| s.at).collect();
+    let own = queued.iter().filter(|s| s.metric.strip_prefix("queued:") == Some(call.as_str()));
+    let waited = sampled::readings(
+        vec![("Waiting".into(), charts::Slot::S(1), sampled::peak(&ticks, own, start, b.step, n))],
+        &ticks,
+        start,
+        b.step,
+        n,
+    );
+    let note = format!("most at once, {}", range.note());
+    let waited_chart = TimeChart {
+        id: "partner-waiting",
+        title: "Waiting for it",
+        note: &note,
+        start: waited.start,
+        step: b.step,
+        series: waited.series.clone(),
+        unit: "messages",
+        empty: "Nothing sampled in this time.",
+    };
     let _ = write!(
         body,
-        "<div class=\"grid two\"><section class=\"card\">{}</section><section class=\"card\">{}</section></div></div>",
+        "<div class=\"grid two\"><section class=\"card\">{}</section><section class=\"card\">{}</section>\
+         <section class=\"card\">{}</section></div></div>",
         charts::lines(&chart),
         charts::heatmap(
             "partner-hours",
@@ -745,6 +849,7 @@ pub(crate) async fn partner(
             "sessions",
             &traffic::hour_grid(&starts)
         ),
+        charts::readings(&waited_chart, &waited.seen),
     );
     let _ = write!(body, "<h2 class=\"section\">Sessions</h2>");
     body.push_str(&sessions_table(&list, false, now));

@@ -216,20 +216,23 @@ async fn server() -> (SocketAddr, StoreHandle, Arc<Fake>) {
     );
     session(&store, "Q3DEF", Direction::Answer, t - 900, Outcome::Ok, true, None, 2);
     // Samples, as the sampler takes them: a port's counters rising, its
-    // link up, and the nodes known.
-    for (i, (rx, up)) in [(100, 1), (160, 1), (220, 0), (300, 1)].into_iter().enumerate() {
+    // link up, the nodes known, who's connected, what's held, and what
+    // waits for Q3DEF (a queue with nothing in it has no reading).
+    let readings = [(100, 1, 1, 0, 2), (160, 1, 2, 1, 0), (220, 0, 0, 1, 5), (300, 1, 1, 0, 1)];
+    for (i, (rx, up, sessions, held, queued)) in readings.into_iter().enumerate() {
         let at = (t - 3 * 3600 + i as i64 * 1800) / 300 * 300;
-        store
-            .record_samples(
-                at,
-                &[
-                    ("rx:AXIP-1".to_string(), rx),
-                    ("tx:AXIP-1".to_string(), rx / 2),
-                    ("up:AXIP-1".to_string(), up),
-                    ("nodes".to_string(), 12),
-                ],
-            )
-            .unwrap();
+        let mut values = vec![
+            ("rx:AXIP-1".to_string(), rx),
+            ("tx:AXIP-1".to_string(), rx / 2),
+            ("up:AXIP-1".to_string(), up),
+            ("nodes".to_string(), 12),
+            ("sessions".to_string(), sessions),
+            ("held".to_string(), held),
+        ];
+        if queued > 0 {
+            values.push(("queued:Q3DEF".to_string(), queued));
+        }
+        store.record_samples(at, &values).unwrap();
     }
     let handle = StoreHandle::spawn(store);
     let cx = Arc::new(Context::new(
@@ -334,6 +337,58 @@ async fn the_overview_shows_health_numbers_traffic_and_partners() {
     _fake.broken.store(true, std::sync::atomic::Ordering::Relaxed);
     let (_, r) = request(addr, "GET", "/sysop", &op, "").await;
     assert!(r.contains("<span class=\"status critical\">Not ready</span>"), "{r}");
+}
+
+/// #6: what waited for each partner, what was held, and who was
+/// connected, over time from the samples: each hour's most at one sample,
+/// a queue sampled empty a zero, an hour not sampled no sample.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_waited_and_was_held_is_charted_from_the_samples() {
+    let (addr, store, _fake) = server().await;
+    let op = login(addr, "Q1ABC").await;
+    let chart = |r: &str, id: &str| {
+        let c = &r[r.find(&format!("id=\"{id}\"")).expect(id)..];
+        c[..c.find("</details>").unwrap()].to_string()
+    };
+    let cells = |c: &str| -> Vec<String> {
+        c.split("<td class=\"num\">")
+            .skip(1)
+            .filter_map(|c| c.split('<').next())
+            .map(str::to_string)
+            .collect()
+    };
+    let most = |c: &str| cells(c).iter().filter_map(|v| v.parse::<i64>().ok()).max();
+    let (status, r) = request(addr, "GET", "/sysop?range=24h", &op, "").await;
+    assert_eq!(status, 200, "{r}");
+    for title in ["Waiting for partners", "Held", "Connected"] {
+        assert!(r.contains(&format!("<h3>{title}</h3>")), "{title}: {r}");
+    }
+    assert!(r.contains("most at once, per hour, UTC"), "{r}");
+    let waiting = chart(&r, "waiting");
+    assert_eq!(most(&waiting), Some(5), "{waiting}");
+    assert!(waiting.contains("Q3DEF"), "{waiting}");
+    assert!(!waiting.contains("Q2XYZ"), "only a partner that had anything: {waiting}");
+    assert!(cells(&waiting).last().is_some_and(|c| c == "no sample"), "this hour: {waiting}");
+    assert_eq!(most(&chart(&r, "held")), Some(1));
+    assert_eq!(most(&chart(&r, "connected")), Some(2));
+
+    // Each partner's own: one with nothing waiting is at zero where sampled,
+    // and a queue whose name only begins with the partner's isn't its.
+    store
+        .call(|s| {
+            let at = s.samples("held", 0)?[0].at;
+            s.record_samples(at, &[("queued:Q3DEFX".to_string(), 9)])
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, r) = request(addr, "GET", "/sysop/partners/q3def?range=24h", &op, "").await;
+    assert!(r.contains("<h3>Waiting for it</h3>"), "{r}");
+    assert_eq!(most(&chart(&r, "partner-waiting")), Some(5));
+    let (_, r) = request(addr, "GET", "/sysop/partners/q2xyz?range=24h", &op, "").await;
+    let c = chart(&r, "partner-waiting");
+    assert_eq!(most(&c), Some(0), "sampled, nothing waiting: {c}");
+    assert!(c.contains(">no sample<"), "{c}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

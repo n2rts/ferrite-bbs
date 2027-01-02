@@ -40,6 +40,7 @@ pub mod insights;
 mod logs;
 mod mail;
 mod radio;
+mod sampled;
 mod station;
 mod sysop;
 mod traffic;
